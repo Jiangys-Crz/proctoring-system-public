@@ -1,0 +1,76 @@
+services:
+  judge-data-init:
+    image: busybox:1.37.0
+    user: "0:0"
+    restart: "no"
+    volumes:
+      - judge-data:/judge-data
+    command: ["sh", "-c", "chown 1000:1000 /judge-data && chmod 700 /judge-data"]
+
+  native-judge:
+    build:
+      context: ../..
+      dockerfile: deployment/native-judge/Dockerfile
+    init: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp]
+    mem_limit: 400m
+    pids_limit: 128
+    environment:
+      NATIVE_JUDGE_REQUIRE_TOKEN: "1"
+      NATIVE_JUDGE_TOKEN: ${NATIVE_JUDGE_TOKEN:?set a unique NATIVE_JUDGE_TOKEN for this judge node}
+    depends_on:
+      judge-data-init:
+        condition: service_completed_successfully
+      judge-sandbox:
+        condition: service_started
+    volumes:
+      - judge-data:/judge-data
+    networks: [judge-api, judge-execution]
+    ports:
+      - "127.0.0.1:${NATIVE_JUDGE_HOST_PORT:-4037}:4037"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          fetch('http://127.0.0.1:4037/health', { headers: {
+          authorization: 'Bearer ' + process.env.NATIVE_JUDGE_TOKEN } })
+          .then(response => { if (!response.ok) process.exit(1); })
+          .catch(() => process.exit(1))
+      interval: 5s
+      timeout: 4s
+      start_period: 10s
+      retries: 6
+
+  judge-sandbox:
+    build:
+      context: ../..
+      dockerfile: deployment/native-judge/Dockerfile.sandbox
+      args:
+        DEBIAN_MIRROR: ${DEBIAN_MIRROR:-https://deb.debian.org/debian}
+        DEBIAN_SECURITY_MIRROR: ${DEBIAN_SECURITY_MIRROR:-https://deb.debian.org/debian-security}
+    init: true
+    restart: unless-stopped
+    privileged: true
+    cgroup: host
+    shm_size: 128mb
+    mem_limit: 1100m
+    depends_on:
+      judge-data-init:
+        condition: service_completed_successfully
+    volumes:
+      - judge-data:/judge-data:ro
+    networks: [judge-execution]
+
+volumes:
+  judge-data:
+
+networks:
+  judge-api:
+  judge-execution:
+    internal: true

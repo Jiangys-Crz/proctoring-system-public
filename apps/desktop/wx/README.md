@@ -135,7 +135,7 @@ pnpm --filter @cwnupaa/proctor-desktop dist:mac:arm64
 pnpm --filter @cwnupaa/proctor-desktop dist:mac:x64
 ```
 
-默认打包目录为 `apps/desktop/release/wx-wkwebview`。Apple Silicon 的文件名为 `proctor-<版本>-mac-arm64.dmg`，Intel 的文件名为 `proctor-<版本>-mac-x64.dmg`。本地包使用临时签名。正式签名可通过 `PROCTOR_MAC_SIGN_IDENTITY` 指定 Developer ID，公证另行完成。发布后台分别选择 WKWebView 的两个 Mac 架构，运行时标记为 `wx-wkwebview`。
+默认打包目录为 `apps/desktop/release/wx-wkwebview`。Apple Silicon 的文件名为 `proctor-<版本>-mac-arm64.dmg`，Intel 的文件名为 `proctor-<版本>-mac-x64.dmg`。正式分发时设置 `PROCTOR_MAC_SIGN_IDENTITY` 为 Developer ID Application 证书，并以 `PROCTOR_MAC_NOTARY_PROFILE` 指定预先保存在钥匙串中的 notarytool 配置。打包完成后会等待 Apple 公证、装订和验证公证票据，再替换输出文件。临时签名的应用每次构建都可能需要重新授权。发布后台分别选择 WKWebView 的两个 Mac 架构，运行时标记为 `wx-wkwebview`。 [Apple 签名身份](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) · [Apple macOS 公证](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
 - `mac/main.mm` 运行 wxWidgets 与 AppKit 消息循环。主界面沿用桌面渲染资源，屏幕采集使用 ScreenCaptureKit，摄像头和麦克风使用 WebKit 与系统权限。屏幕覆盖、参考窗口、文件保存和快捷键由原生宿主管理。
 - 屏幕采集通过应用内本地 HTTP 接口交付二进制 JPEG。内容未变化时复用上一帧。控屏窗口通过私有资源地址只读取当前图片，多屏布局变化时复用已有窗口。考试分区切换时保留 HTTP 缓存。

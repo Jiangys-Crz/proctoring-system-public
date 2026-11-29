@@ -7,7 +7,7 @@ import { memo, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowDown, ArrowUp, CheckCircle2, Code2, FileQuestion, LoaderCircle, Plus, Trash2, X } from 'lucide-react';
 import { parseObjectiveContent } from '@cwnupaa/proctor-shared';
-import { AUTHORING_LIMITS, objectiveQuestionMarkdown, programmingStatementTemplate, questionKindLabel, validateProblemDraft,
+import { AUTHORING_LIMITS, objectiveDraftMarkdown, objectiveQuestionMarkdown, programmingStatementTemplate, questionKindLabel, validateProblemDraft,
   type AuthoringIssue, type AuthoringQuestion, type AuthoringTest, type ProblemDraft, type QuestionKind } from '@/lib/problem-authoring';
 import { MarkdownComposer, MarkdownContent } from './MarkdownComposer';
 import { HydroProblemStatement } from './HydroProblemStatement';
@@ -150,7 +150,7 @@ export function ProblemCreateDialog({ open, onClose, onSaved, editing }: { open:
   if (!open || typeof document === 'undefined') return null;
   const items = draft?.kind === 'objective' ? draft.questions : draft?.tests || [];
   const total = items.reduce((sum, item) => sum + (Number.isFinite(item.score) ? item.score : 0), 0);
-  const previewContent = !preview ? '' : draft?.kind === 'objective' ? draft.questions.map(objectiveQuestionMarkdown).join('\n---\n\n') : draft?.content || '';
+  const previewContent = !preview ? '' : draft?.kind === 'objective' ? objectiveDraftMarkdown(draft) : draft?.content || '';
   return createPortal(<div className={`modal-backdrop management-dialog ${styles.backdrop}`} onMouseDown={event => { if (event.target === event.currentTarget) close(); }}>
     <section ref={dialog} tabIndex={-1} className={`modal-panel ${styles.dialog}`} role="dialog" aria-modal="true" aria-labelledby="create-problem-title" onKeyDown={event => {
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (testDraft) closeTest(); else close(); }
@@ -186,6 +186,11 @@ export function ProblemCreateDialog({ open, onClose, onSaved, editing }: { open:
                 <details className={styles.singlePreview}><summary>预览本小题（不显示标准答案）</summary><ObjectivePreview content={objectiveQuestionMarkdown(q, index)} /></details>
               </section>)}
               {fieldError('questions')}
+              {draft.closingMarkdown !== undefined ? <div className={styles.field}>
+                <span>题组补充说明</span>
+                <MarkdownComposer rows={5} value={draft.closingMarkdown} maxLength={AUTHORING_LIMITS.text} disabled={locked} onChange={closingMarkdown => setDraft({ ...draft, closingMarkdown })} />
+                {fieldError('closingMarkdown')}
+              </div> : null}
               <div><button className="button secondary" disabled={draft.questions.length >= AUTHORING_LIMITS.items} onClick={() => setAdding(!adding)}><Plus size={16} />添加题型</button>{adding ? <div className={styles.addMenu}>{(['multiple', 'single', 'boolean', 'fill'] as const).map(kind => <button className="button secondary" key={kind} onClick={() => { setDraft({ ...draft, questions: [...draft.questions, newQuestion(kind)] }); setAdding(false); }}>{questionKindLabel[kind]}</button>)}</div> : null}</div>
             </> : <>
               <div className={styles.field}><span>题目描述</span><MarkdownComposer value={draft.content} maxLength={AUTHORING_LIMITS.text} disabled={locked} rows={15} onChange={content => setDraft({ ...draft, content })} />{fieldError('content')}<small>公开样例请写入题面，例如成对的 input1／output1 代码块；后台测试点不会自动添加到题面。</small></div>

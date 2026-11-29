@@ -68,7 +68,7 @@
         return '已发起辅助功能授权，请在系统设置中允许当前客户端；返回后自动重新检测。';
       }
       const capabilities = await api.getSecurityCapabilities(hosts());
-      if (isWindows && capabilities.elevationStatus === 'unavailable') return '管理员权限检测失败，请重新安装完整客户端，并检查安全软件是否隔离了权限检测组件。';
+      if (isWindows && capabilities.elevationStatus === 'unavailable') return '暂时无法确认管理员权限。请重新检测，并确认安全软件允许客户端权限组件运行。';
       if (isWindows && !capabilities.elevated) return requestAdmin();
       if (target === 'admin') return '已以管理员身份运行。';
       const checks = {

@@ -1,4 +1,5 @@
 'use strict';
+const { createHash, timingSafeEqual } = require('node:crypto');
 const http = require('node:http');
 const fs = require('node:fs');
 const { mkdir, mkdtemp, rm, writeFile } = require('node:fs/promises');
@@ -11,6 +12,20 @@ const jobPrefix = 'run-';
 const maxRequestBytes = 72 * 1024 * 1024;
 const normalName = /^[^\\/:\u0000-\u001f\u007f]+$/;
 const sandboxHost = new URL(settings.sandbox_host);
+const token = process.env.NATIVE_JUDGE_TOKEN || '';
+const validToken = /^[A-Za-z0-9_-]{43,128}$/;
+if ((token || process.env.NATIVE_JUDGE_REQUIRE_TOKEN === '1') && !validToken.test(token)) {
+  throw new Error('NATIVE_JUDGE_TOKEN must be a 43–128 character Base64URL or hex secret');
+}
+const hashToken = value => createHash('sha256').update(value).digest();
+const tokenHash = token ? hashToken(token) : null;
+
+function authorized(request) {
+  if (!tokenHash) return true;
+  const header = request.headers.authorization;
+  const supplied = typeof header === 'string' && /^Bearer ([A-Za-z0-9_-]{43,128})$/i.exec(header);
+  return Boolean(supplied && timingSafeEqual(hashToken(supplied[1]), tokenHash));
+}
 
 function safeName(name) {
   return typeof name === 'string' && Buffer.byteLength(name) <= 255 && name.split('/').every(segment =>
@@ -112,16 +127,23 @@ async function evaluate({ id, lang, code, config, files }) {
 }
 
 let busy = false;
-const server = http.createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, async (request, response) => {
+const server = http.createServer({ requestTimeout: tokenHash ? 120_000 : 30_000, headersTimeout: 10_000 }, async (request, response) => {
   const json = (status, payload) => {
     response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     response.end(JSON.stringify(payload));
   };
-  if (request.method === 'GET' && request.url === '/health') {
+  const health = request.method === 'GET' && request.url === '/health';
+  const judge = request.method === 'POST' && request.url === '/judge';
+  if (!health && !judge) return json(404, { error: 'Not found' });
+  if (!authorized(request)) {
+    response.setHeader('WWW-Authenticate', 'Bearer');
+    response.setHeader('Connection', 'close');
+    return json(401, { error: 'Unauthorized' });
+  }
+  if (health) {
     const ready = await sandboxReady().catch(() => false);
     return json(ready ? 200 : 503, { ready });
   }
-  if (request.method !== 'POST' || request.url !== '/judge') return json(404, { error: 'Not found' });
   if (busy) return json(503, { error: 'Judge is busy' });
   busy = true;
   try {

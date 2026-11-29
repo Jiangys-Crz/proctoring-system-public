@@ -1,13 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const desktop = fileURLToPath(new URL('../', import.meta.url));
 const { version, build: { productName } } = JSON.parse(readFileSync(join(desktop, 'package.json'), 'utf8'));
 const output = resolve(process.env.PROCTOR_DESKTOP_DIST || join(desktop, 'release', 'wx-wkwebview'));
-const identity = process.env.PROCTOR_MAC_SIGN_IDENTITY || '-';
+const identity = process.env.PROCTOR_MAC_SIGN_IDENTITY?.trim() || '-';
+const notaryProfile = process.env.PROCTOR_MAC_NOTARY_PROFILE?.trim();
 const run = (command, args) => execFileSync(command, args, { cwd: desktop, stdio: 'inherit' });
 const entitlements = 'entitlements.mac.plist';
 
@@ -35,10 +35,14 @@ function signLegacyRuntime(runtime, sign) {
 
 export function assembleMacDmg(build, arch) {
   if (process.platform !== 'darwin' || !['arm64', 'x64'].includes(arch)) throw new Error('无效的 Mac 安装包架构');
-  const stage = mkdtempSync(join(tmpdir(), 'proctor-wk-'));
+  if (notaryProfile && identity === '-') throw new Error('Apple 公证需要 PROCTOR_MAC_SIGN_IDENTITY 指定的 Developer ID Application 证书');
+  mkdirSync(output, { recursive: true });
+  const stage = mkdtempSync(join(output, '.proctor-wk-'));
   try {
+    const payload = join(stage, 'payload');
+    mkdirSync(payload);
     const appName = `${productName}.app`;
-    const app = join(stage, appName);
+    const app = join(payload, appName);
     run('/usr/bin/ditto', [join(build, 'mac', appName), app]);
     const sign = ['--force', '--sign', identity];
     if (identity !== '-') sign.push('--options', 'runtime', '--timestamp');
@@ -46,11 +50,20 @@ export function assembleMacDmg(build, arch) {
     run('codesign', [...sign, join(app, 'Contents/Resources/ffmpeg/ffmpeg')]);
     run('codesign', [...sign, '--entitlements', entitlements, app]);
     run('codesign', ['--verify', '--deep', '--strict', '--all-architectures', app]);
-    symlinkSync('/Applications', join(stage, 'Applications'));
-    mkdirSync(output, { recursive: true });
+    symlinkSync('/Applications', join(payload, 'Applications'));
     const file = join(output, `proctor-${version}-mac-${arch}.dmg`);
-    run('hdiutil', ['create', '-ov', '-fs', 'HFS+', '-format', 'UDZO', '-volname', productName, '-srcfolder', stage, file]);
-    if (identity !== '-') run('codesign', ['--force', '--timestamp', '--sign', identity, file]);
+    const image = join(stage, `proctor-${version}-mac-${arch}.dmg`);
+    run('hdiutil', ['create', '-fs', 'HFS+', '-format', 'UDZO', '-volname', productName, '-srcfolder', payload, image]);
+    if (identity !== '-') run('codesign', ['--force', '--timestamp', '--sign', identity, image]);
+    if (notaryProfile) {
+      const result = JSON.parse(execFileSync('/usr/bin/xcrun', [
+        'notarytool', 'submit', image, '--keychain-profile', notaryProfile, '--wait', '--output-format', 'json',
+      ], { cwd: desktop, stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8' }));
+      if (result.status !== 'Accepted') throw new Error(`Apple 公证未通过。提交编号 ${result.id}，状态 ${result.status}`);
+      run('/usr/bin/xcrun', ['stapler', 'staple', image]);
+      run('/usr/bin/xcrun', ['stapler', 'validate', image]);
+    }
+    renameSync(image, file);
     return file;
   } finally {
     rmSync(stage, { recursive: true, force: true });

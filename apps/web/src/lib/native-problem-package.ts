@@ -69,7 +69,7 @@ function zipPath(path: string) {
   return fail(`题包中包含不安全的路径 ${path.slice(0, 100)}`);
 }
 
-function objectiveDraft(title: string, content: string, config: Record<string, unknown>): ProblemDraft | undefined {
+export function importedObjectiveDraft(title: string, content: string, config: Record<string, unknown>): ProblemDraft | undefined {
   if (config.type !== 'objective' || !record(config.answers)) return;
   if (content.startsWith('{') && !content.startsWith('{{')) {
     try {
@@ -105,8 +105,7 @@ function objectiveDraft(title: string, content: string, config: Record<string, u
     } else return;
     prompt = '';
   }
-  if (prompt.trim()) return; // Preserve standalone text following the last answer control.
-  const draft: ProblemDraft = { kind: 'objective', title, questions };
+  const draft: ProblemDraft = { kind: 'objective', title, questions, ...(prompt.trim() ? { closingMarkdown: prompt } : {}) };
   return validateProblemDraft(draft).length ? undefined : draft;
 }
 
@@ -193,7 +192,7 @@ function packageProblem(files: Map<string, Uint8Array>, prefix: string): Package
   }
   const problemFiles = [...result.values()];
   if (problemFiles.reduce((total, file) => total + file.content.length, 0) > MAX_PROBLEM_BYTES) fail(`${title} 的附件和测试数据超过 48 MiB`);
-  const draft = objectiveDraft(title, content, config);
+  const draft = importedObjectiveDraft(title, content, config);
   const score = problemFullScore({ config }) ?? 100;
   return { sourceId, pid, title, tags, difficulty, content, config, files: problemFiles, score, draft };
 }

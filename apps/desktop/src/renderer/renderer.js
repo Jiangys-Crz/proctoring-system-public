@@ -1011,7 +1011,7 @@ function setOnly(id) {
 function setCheck(id, ok, text) {
   const el = $(id);
   if (id === 'serverCheck') {
-    el.textContent = text;
+    if (el.textContent !== text) el.textContent = text;
     el.classList.toggle('ok', ok === true);
     el.classList.toggle('bad', ok === false);
     return;
@@ -1019,7 +1019,8 @@ function setCheck(id, ok, text) {
   const label = id === 'screenCheck' ? '屏幕检测' : id === 'cameraCheck' ? '摄像头与麦克风检测' : '系统检查';
   // Keep the failure and in-progress details. Permission flags alone cannot
   // override a failed hardware/VM check or turn "checking" into "passed".
-  el.textContent = text || `${label}：${ok === true ? '已通过' : ok === null ? '检测中' : '未通过'}`;
+  const message = text || `${label}：${ok === true ? '已通过' : ok === null ? '检测中' : '未通过'}`;
+  if (el.textContent !== message) el.textContent = message;
   el.classList.toggle('ok', ok === true);
   el.classList.toggle('bad', ok === false);
 }
@@ -1277,9 +1278,10 @@ function screenAuthorized(permissions) {
 function mediaAuthorized(permissions, target) {
   const status = permissions?.media?.[target];
   if (['denied', 'restricted'].includes(status)) return false;
+  if (target === 'camera' && cameraCaptureLive()) return true;
   const result = state.mediaProbeResults[target];
-  if (result && (!result.ok || Date.now() - result.observedAt < 30_000)) return result.ok;
-  return status === 'granted' || target === 'camera' && cameraCaptureLive();
+  if (result && Date.now() - result.observedAt < 30_000) return result.ok;
+  return status === 'granted';
 }
 
 function cameraAuthorized(permissions) {
@@ -1346,20 +1348,23 @@ function setPreviewStream(videoId, stream) {
 }
 
 function updateLocalPreviews() {
+  const screenLive = screenCaptureLive();
+  const cameraLive = cameraCaptureLive();
   const policy = window.proctorCapturePolicy(state.session, state.requirements, {
-    screen: screenCaptureLive(), camera: cameraCaptureLive()
+    screen: screenLive, camera: cameraLive
   });
-  setPreviewStream('screenPreview', policy.previewScreen ? state.screenStream : null);
-  setPreviewStream('cameraPreview', policy.previewCamera ? state.cameraStream : null);
-  $('screenPreviewTile').classList.toggle('hidden', !policy.previewScreen);
-  $('cameraPreviewTile').classList.toggle('hidden', !policy.previewCamera);
   const hasPreview = policy.previewScreen || policy.previewCamera;
   const novaWaiting = isBrowserExam() && !$('novaJudgeWaiting').classList.contains('hidden');
-  $('monitorPreview').classList.toggle('hidden', !hasPreview || state.monitorPreviewHidden || novaWaiting);
+  const previewVisible = hasPreview && !state.monitorPreviewHidden && !novaWaiting;
+  setPreviewStream('screenPreview', previewVisible && policy.previewScreen ? state.screenStream : null);
+  setPreviewStream('cameraPreview', previewVisible && policy.previewCamera ? state.cameraStream : null);
+  $('screenPreviewTile').classList.toggle('hidden', !policy.previewScreen);
+  $('cameraPreviewTile').classList.toggle('hidden', !policy.previewCamera);
+  $('monitorPreview').classList.toggle('hidden', !previewVisible);
   $('monitorPreviewRestore').classList.toggle('hidden', !hasPreview || !state.monitorPreviewHidden || novaWaiting);
   $('monitorPreview').classList.toggle('single', policy.previewScreen !== policy.previewCamera);
-  setPreviewStatus('screenPreviewStatus', screenCaptureLive() ? '实时采集中' : '未采集');
-  setPreviewStatus('cameraPreviewStatus', cameraCaptureLive() ? '实时采集中' : '未采集');
+  setPreviewStatus('screenPreviewStatus', screenLive ? '实时采集中' : '未采集');
+  setPreviewStatus('cameraPreviewStatus', cameraLive ? '实时采集中' : '未采集');
 }
 
 function placeMonitorPreviewRestore(rect) {
@@ -1399,17 +1404,16 @@ function monitorPreviewPosition() {
   }
 }
 
-function placeMonitorPreview(left, top) {
+function placeMonitorPreview(left, top, size) {
   const preview = $('monitorPreview');
-  if (!preview) return;
-  const rect = preview.getBoundingClientRect();
-  const nextLeft = clamp(left, 0, Math.max(0, window.innerWidth - rect.width));
-  const nextTop = clamp(top, 0, Math.max(0, window.innerHeight - rect.height));
+  const bounds = size ?? preview.getBoundingClientRect();
+  const nextLeft = clamp(left, 0, Math.max(0, window.innerWidth - bounds.width));
+  const nextTop = clamp(top, 0, Math.max(0, window.innerHeight - bounds.height));
   preview.style.left = `${nextLeft}px`;
   preview.style.top = `${nextTop}px`;
   preview.style.right = 'auto';
   preview.style.bottom = 'auto';
-  localStorage.setItem('monitorPreviewPosition', JSON.stringify({ left: nextLeft, top: nextTop }));
+  return { left: nextLeft, top: nextTop };
 }
 
 function enableMonitorPreviewDrag() {
@@ -1421,35 +1425,45 @@ function enableMonitorPreviewDrag() {
     requestAnimationFrame(() => placeMonitorPreview(saved.left, saved.top));
   }
 
-  let dragging = false;
-  let offsetX = 0;
-  let offsetY = 0;
+  let drag = null;
+  let frame = 0;
+  const draw = () => {
+    frame = 0;
+    if (drag?.pending) {
+      drag.position = placeMonitorPreview(drag.pending.left, drag.pending.top, drag.rect);
+      drag.pending = null;
+    }
+  };
 
   preview.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || drag) return;
     if (event.target.closest('button')) return;
     const rect = preview.getBoundingClientRect();
-    dragging = true;
-    offsetX = event.clientX - rect.left;
-    offsetY = event.clientY - rect.top;
+    drag = { id: event.pointerId, rect, offsetX: event.clientX - rect.left, offsetY: event.clientY - rect.top, pending: null, position: null };
     preview.classList.add('dragging');
     preview.setPointerCapture?.(event.pointerId);
     event.preventDefault();
   });
 
   preview.addEventListener('pointermove', (event) => {
-    if (!dragging) return;
-    placeMonitorPreview(event.clientX - offsetX, event.clientY - offsetY);
+    if (drag?.id !== event.pointerId) return;
+    drag.pending = { left: event.clientX - drag.offsetX, top: event.clientY - drag.offsetY };
+    if (!frame) frame = requestAnimationFrame(draw);
   });
 
   const stopDragging = (event) => {
-    if (!dragging) return;
-    dragging = false;
+    if (drag?.id !== event.pointerId) return;
+    if (frame) cancelAnimationFrame(frame);
+    draw();
+    const position = drag.position;
+    drag = null;
     preview.classList.remove('dragging');
-    preview.releasePointerCapture?.(event.pointerId);
+    if (preview.hasPointerCapture?.(event.pointerId)) preview.releasePointerCapture(event.pointerId);
+    if (position) try { localStorage.setItem('monitorPreviewPosition', JSON.stringify(position)); } catch { /* Position still applies on this page. */ }
   };
   preview.addEventListener('pointerup', stopDragging);
   preview.addEventListener('pointercancel', stopDragging);
+  preview.addEventListener('lostpointercapture', stopDragging);
 
   window.addEventListener('resize', () => {
     if (state.monitorPreviewHidden) {
@@ -1471,12 +1485,14 @@ function enableMonitorPreviewRestoreDrag() {
   let moved = false;
   let pointerStartY = 0;
   let centerOffsetY = 0;
+  let centerY;
 
   restore.addEventListener('pointerdown', (event) => {
     if (event.button !== 0) return;
     const rect = restore.getBoundingClientRect();
     dragging = true;
     moved = false;
+    centerY = undefined;
     pointerStartY = event.clientY;
     centerOffsetY = event.clientY - (rect.top + rect.height / 2);
     restore.setPointerCapture?.(event.pointerId);
@@ -1487,16 +1503,16 @@ function enableMonitorPreviewRestoreDrag() {
     if (!dragging) return;
     if (Math.abs(event.clientY - pointerStartY) > 3) moved = true;
     if (!moved) return;
-    const centerY = clamp(event.clientY - centerOffsetY, 48, window.innerHeight - 48);
+    centerY = clamp(event.clientY - centerOffsetY, 48, window.innerHeight - 48);
     restore.style.top = `${centerY}px`;
-    localStorage.setItem('monitorPreviewRestoreTop', String(centerY));
   });
 
   const stopDragging = (event) => {
     if (!dragging) return;
     dragging = false;
     state.monitorPreviewRestoreDragged = moved;
-    restore.releasePointerCapture?.(event.pointerId);
+    if (restore.hasPointerCapture?.(event.pointerId)) restore.releasePointerCapture(event.pointerId);
+    if (moved && centerY !== undefined) try { localStorage.setItem('monitorPreviewRestoreTop', String(centerY)); } catch { /* The current position still applies. */ }
   };
   restore.addEventListener('pointerup', stopDragging);
   restore.addEventListener('pointercancel', (event) => {
@@ -1912,6 +1928,7 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
+let capabilityPanelMarkup = '';
 function renderCapabilityPanel(permissions, capabilities) {
   const rows = window.proctorPermissionRows(permissions, capabilities, {
     network: networkAccessOk(), networkDetail: networkAccessOk() ? '' : networkAccessDetail(),
@@ -1920,10 +1937,14 @@ function renderCapabilityPanel(permissions, capabilities) {
     microphone: mediaAuthorized(permissions, 'microphone'), microphoneDetail: state.mediaProbeResults.microphone?.reason
   });
   state.allPermissionsGranted = rows.every((row) => row.optional || row.granted);
-  $('capabilityPanel').innerHTML = rows.map((row) => {
+  const markup = rows.map((row) => {
     const busy = permissionRequestTarget === row.key;
     return `<div class="capability ${row.granted ? 'ok' : row.optional ? '' : 'bad'}${busy ? ' loading' : ''}" role="button" tabindex="0" aria-disabled="${Boolean(permissionRequestTarget)}" aria-busy="${busy}" data-permission="${escapeHtml(row.key)}"><strong>${escapeHtml(row.title)}</strong><span>${escapeHtml(row.label)}</span>${row.detail ? `<small>${escapeHtml(row.detail)}</small>` : ''}</div>`;
   }).join('');
+  if (capabilityPanelMarkup !== markup) {
+    $('capabilityPanel').innerHTML = markup;
+    capabilityPanelMarkup = markup;
+  }
   updateSetupButtons();
 }
 
@@ -2011,7 +2032,7 @@ async function requestRequiredPermissionsSequentially() {
   }
   if (permissions.platform === 'win32' && capabilities?.elevationStatus === 'unavailable') {
     $('adminRelaunchBtn').classList.add('hidden');
-    setPermissionHint('管理员权限检测失败，请重新安装完整客户端，并检查安全软件是否隔离了权限检测组件。');
+    setPermissionHint('暂时无法确认管理员权限。请重新检测，并确认安全软件允许客户端权限组件运行。');
   } else if (permissions.platform === 'win32' && capabilities && !capabilities.elevated) {
     $('adminRelaunchBtn').classList.remove('hidden');
     setPermissionHint('请关闭软件，右键点击客户端图标，选择“以管理员身份运行”后重新打开。');
@@ -2077,7 +2098,7 @@ async function readPermissionStatus(scope) {
       ? '本地网络：已授权，监考服务器可访问'
       : `本地网络：未授权或不可达；${networkAccessDetail()}`
   );
-  state.screenCaptureProbe = screenProbe.ok && state.mediaReady && state.screenCaptureProbe?.verifiedFrame
+  state.screenCaptureProbe = (screenProbe.ok || (screenCaptureLive() && screenAuthorized(permissions))) && state.mediaReady && state.screenCaptureProbe?.verifiedFrame
     ? state.screenCaptureProbe : screenProbe;
   if (state.systemReady) {
     const missingSystem = window.proctorPermissionRows(permissions, capabilities, { network: networkAccessOk() })
@@ -2173,7 +2194,7 @@ async function detectSystemPermissions() {
 
   if (permissions.platform === 'win32' && capabilities && !capabilities.elevated) {
     setCheck('systemCheck', false, capabilities.elevationStatus === 'unavailable'
-      ? '系统检查：管理员权限检测失败，请重新安装完整客户端并检查安全软件'
+      ? '系统检查：暂时无法确认管理员权限，请重新检测并检查安全软件'
       : '系统检查：请关闭软件，并使用“以管理员身份运行”重新启动');
     renderCapabilityPanel(permissions, capabilities);
     return false;
@@ -2993,12 +3014,13 @@ function updateBrowserTabLocation(tab, url, label) {
     if (tab.history.length > 60) tab.history.shift();
     tab.historyIndex = tab.history.length - 1;
   }
-  if (label) tab.label = label;
+  const labelChanged = Boolean(label && label !== tab.label);
+  if (labelChanged) tab.label = label;
   if (tab === state.activeBrowserTab) {
     updateBrowserAddress(url);
     updateBrowserHistoryButtons();
   }
-  renderBrowserTabs();
+  if (labelChanged) renderBrowserTabs();
 }
 
 async function loadBrowserTab(tab) {
@@ -4602,6 +4624,7 @@ async function openPermissionTarget(target) {
     if (current()) await refreshPermissionCards(message).catch(() => {
       if (!current()) return;
       refreshFailed = true;
+      capabilityPanelMarkup = '';
       setPermissionHint(message || '权限状态刷新失败，请再次点击卡片重试。');
     });
     for (const card of cards) {

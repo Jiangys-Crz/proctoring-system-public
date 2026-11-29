@@ -14,6 +14,8 @@
 
 本项目使用 Hydro 判题器和独立 Linux 沙箱执行代码。题库、提交、排队与成绩都保存在监考平台的 MySQL 中。
 
+多台判题机可分别运行工作服务和执行沙箱，再由监考后台派发任务。 [独立判题节点部署](../deployment/native-judge/README.md)
+
 当前判题镜像提供 C、C++、Python 3、PyPy3、Java、Pascal、JavaScript、Rust 和 Go。编程题按单任务 180 秒总测试时间与 768 MiB 单测试点内存额度评测。远程判题题型及仅远程执行的语言保留题包内容，在本地判题时返回不支持。提交答案题目前接受文本提交，HydroOJ 多文件 ZIP 作答未接入。
 
 ## 导入 HydroOJ 题包

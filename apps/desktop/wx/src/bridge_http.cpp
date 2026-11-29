@@ -289,7 +289,14 @@ HttpResponse Exchange(const HttpUrl& url, std::string_view method, const Json& h
     CheckNetwork(WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                      WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX) != FALSE, timeoutMs);
     if (status >= 300 && status < 400) throw NetworkFailure("请求不允许重定向");
-    if (expectDownload && status != 200) throw std::runtime_error("下载连接中断，请重试");
+    if (expectDownload) {
+        if (status != 200) throw NetworkFailure("安装包下载失败（HTTP " + std::to_string(status) + "）");
+        DWORD length = 0, lengthSize = sizeof(length);
+        if (WinHttpQueryHeaders(request.value, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX, &length, &lengthSize, WINHTTP_NO_HEADER_INDEX) && length != maxBytes) {
+            throw NetworkFailure("服务器返回的下载大小与发布信息不一致，请重新检查更新");
+        }
+    }
     DWORD headerSize = 0;
     std::string contentType;
     if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX,

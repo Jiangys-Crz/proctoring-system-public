@@ -33,10 +33,12 @@ run(['scripts/build-desktop.mjs']);
 const target = requested === 'pack' ? [platform === 'mac' ? '--mac' : '--win', '--dir'] : platform === 'mac' ? ['--mac', 'dmg'] : ['--win'];
 const origin = 'https://proctoring.example.test';
 const builder = require.resolve('electron-builder/cli.js');
+const macIdentity = process.env.PROCTOR_MAC_SIGN_IDENTITY?.trim() || '-';
+const macEntitlements = macIdentity === '-' ? 'entitlements.mac.adhoc.plist' : 'entitlements.mac.plist';
 const macSigning = [
-  '--config.mac.identity=-',
-  '--config.mac.entitlements=entitlements.mac.adhoc.plist',
-  '--config.mac.entitlementsInherit=entitlements.mac.adhoc.plist',
+  `--config.mac.identity=${macIdentity}`,
+  `--config.mac.entitlements=${macEntitlements}`,
+  `--config.mac.entitlementsInherit=${macEntitlements}`,
 ];
 for (const architecture of architectures) {
   const artifact = platform === 'mac'

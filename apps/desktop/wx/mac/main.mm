@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <Security/Security.h>
 
 #include "browser.hpp"
 #include "build_config.hpp"
@@ -95,6 +96,19 @@ NSDictionary<NSString*, NSArray*>* PrepareOverlayImages(Json& display, std::vect
     return [resources copy];
 }
 
+NSError* VerifyApplicationCopy(NSURL* candidate) {
+    SecStaticCodeRef code = nullptr;
+    auto status = SecStaticCodeCreateWithPath((__bridge CFURLRef)candidate, kSecCSDefaultFlags, &code);
+    CFErrorRef details = nullptr;
+    if (status == errSecSuccess) {
+        const SecCSFlags flags = kSecCSStrictValidate | kSecCSCheckAllArchitectures | kSecCSCheckNestedCode;
+        status = SecStaticCodeCheckValidityWithErrors(code, flags, nullptr, &details);
+        CFRelease(code);
+    }
+    if (details) return CFBridgingRelease(details);
+    return status == errSecSuccess ? nil : [NSError errorWithDomain:NSOSStatusErrorDomain code:status userInfo:nil];
+}
+
 bool EnsureInstallation() {
     if (!PROCTOR_PACKAGED) return true;
     auto* source = NSBundle.mainBundle.bundleURL.URLByResolvingSymlinksInPath;
@@ -125,19 +139,28 @@ bool EnsureInstallation() {
         destination = personal;
         target = personalTarget;
     }
-    const auto staging = destination.parent_path() / (".proctor-install-" + Utf8(NSUUID.UUID.UUIDString));
+    const bool replacing = [files fileExistsAtPath:target.path];
+    if (replacing && ![[NSBundle bundleWithURL:target].bundleIdentifier isEqualToString:NSBundle.mainBundle.bundleIdentifier]) {
+        wxMessageBox(W("安装位置已有其他应用。请在 Finder 中确认该位置后重试。"), W("无法安装监考客户端"), wxOK | wxICON_ERROR);
+        return false;
+    }
+    const auto staging = destination.parent_path() / (".proctor-install-" + Utf8(NSUUID.UUID.UUIDString) + ".app");
     auto* temporary = [NSURL fileURLWithPath:Ns(staging.string()) isDirectory:YES];
     NSError* error = nil;
     bool installed = [files copyItemAtURL:source toURL:temporary error:&error];
     if (installed) {
-        // Keep the old application in place until the complete copy is ready.
-        const bool replacing = [files fileExistsAtPath:target.path];
+        // Verify the entire staged copy before replacing the working version.
+        error = VerifyApplicationCopy(temporary);
+        installed = error == nil;
+    }
+    if (installed) {
         const int flags = replacing ? RENAME_SWAP : RENAME_EXCL;
         installed = renamex_np(staging.c_str(), destination.c_str(), flags) == 0;
+        if (!installed) error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
     }
     [files removeItemAtURL:temporary error:nullptr];
     if (!installed) {
-        wxMessageBox(W("请退出旧客户端，确认“应用程序”目录允许写入，再重新安装。\n") + W(Utf8(error.localizedDescription)),
+        wxMessageBox(W("未能完成替换。请确认旧客户端已退出，或将以下错误交给监考老师。\n") + W(Utf8(error.localizedDescription)),
             W("无法安装监考客户端"), wxOK | wxICON_ERROR);
         return false;
     }
@@ -210,7 +233,7 @@ public:
         try { return Open(); }
         catch (const std::exception& error) {
             Log("startup", error.what());
-            wxMessageBox(W("监考客户端组件加载失败。请联系监考老师检查日志及客户端安装。"), W(title), wxOK | wxICON_ERROR);
+            wxMessageBox(W("监考客户端未能启动。\n\n") + W(error.what()) + StartupLogLocation(), W(title), wxOK | wxICON_ERROR);
             Dispose();
             return false;
         }
@@ -789,7 +812,10 @@ private:
 
     void Failure(std::string_view name, int code) {
         Log(name, std::to_string(code));
-        wxMessageBox(W("客户端页面未能正常加载，请联系监考老师检查日志及客户端安装。"), W(title), wxOK | wxICON_ERROR, frame_);
+        wxMessageBox(W("客户端页面未能正常加载。请联系监考老师并提供启动日志。") + StartupLogLocation(), W(title), wxOK | wxICON_ERROR, frame_);
+    }
+    wxString StartupLogLocation() const {
+        return data_.empty() ? wxString{} : W("\n\n启动日志\n") + W((data_ / "startup.log").string());
     }
     void Log(std::string_view event, std::string_view detail) const {
         if (data_.empty()) return;

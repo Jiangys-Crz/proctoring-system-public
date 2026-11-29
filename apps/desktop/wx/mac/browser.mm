@@ -271,8 +271,11 @@ void Mask(ProctorClip* clip, const Json& list, NSRect guest) {
         }
     }
     clip.covers = covers;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     if (!covers.count) {
         clip.layer.mask = nil;
+        [CATransaction commit];
         return;
     }
     // The nonzero fill rule makes overlapping covers one excluded region.
@@ -285,10 +288,14 @@ void Mask(ProctorClip* clip, const Json& list, NSRect guest) {
     auto* path = CGPathCreateCopyBySubtractingPath(full, hidden, false);
     CGPathRelease(full);
     CGPathRelease(hidden);
-    auto* layer = [CAShapeLayer layer];
+    auto* layer = (CAShapeLayer*)clip.layer.mask;
+    if (!layer) {
+        layer = [CAShapeLayer layer];
+        clip.layer.mask = layer;
+    }
     layer.frame = clip.bounds;
     layer.path = path;
-    clip.layer.mask = layer;
+    [CATransaction commit];
     if (path) CGPathRelease(path);
 }
 } // namespace
@@ -645,7 +652,8 @@ void MacBrowser::Reset(bool resetLayout) {
 
 void MacBrowser::SetVisible(bool visible) {
     visible_ = visible;
-    if (referenceFrame_) referenceFrame_->Show(visible && !blocked_());
+    const auto showReference = visible && !blocked_();
+    if (referenceFrame_ && referenceFrame_->IsShown() != showReference) referenceFrame_->Show(showReference);
     Resize();
 }
 
@@ -684,11 +692,12 @@ void MacBrowser::Resize() {
         CancelDraftRestore();
         if (preparing) Reply(std::exchange(request_, 0), nullptr, "考试页面加载已取消");
     }
-    clip_.hidden = !visible_ || blocked || !attached_ || !ready_ || NSIsEmptyRect(rect);
-    if (clip_.hidden) {
-        CancelFileSelection(view_);
-        return;
+    const bool hide = !visible_ || blocked || !attached_ || !ready_ || NSIsEmptyRect(rect);
+    if (clip_.hidden != hide) {
+        clip_.hidden = hide;
+        if (hide) CancelFileSelection(view_);
     }
+    if (hide) return;
     auto frame = rect;
     if (!parent_.isFlipped) frame.origin.y = NSHeight(parent_.bounds) - NSMaxY(rect);
     if (!NSEqualRects(clip_.frame, frame)) clip_.frame = frame;

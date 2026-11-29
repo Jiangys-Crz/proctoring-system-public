@@ -7,6 +7,7 @@ import { DesktopReleasePanel } from './DesktopReleasePanel';
 import { LiveApiKeysPanel } from './LiveApiKeysPanel';
 import { ContestEventFeedSettings } from './ContestEventFeedSettings';
 import { ReactionBrandingPanel } from './ReactionBrandingPanel';
+import { NativeJudgeNodesPanel } from './NativeJudgeNodesPanel';
 
 interface ExternalLoginSettings {
   apiBase: string;
@@ -42,10 +43,12 @@ const externalFallback: ExternalLoginSettings = {
   appKey: ''
 };
 
+type Panel = 'external' | 'storage' | 'desktop' | 'live' | 'event-feed' | 'branding' | 'native-judge';
+
 export function SystemPageClient() {
   const [externalSettings, setExternalSettings] = useState<ExternalLoginSettings>(externalFallback);
   const [storageSettings, setStorageSettings] = useState<StorageSettings>(fallback);
-  const [openPanel, setOpenPanel] = useState<'external' | 'storage' | 'desktop' | 'live' | 'event-feed' | 'branding' | null>(null);
+  const [openPanel, setOpenPanel] = useState<Panel | null>(null);
   const [message, setMessage] = useState('');
   const [saving, setSaving] = useState('');
   const [isError, setIsError] = useState(false);
@@ -68,6 +71,7 @@ export function SystemPageClient() {
     const openLinkedPanel = () => {
       if (window.location.hash === '#reaction-branding') setOpenPanel('branding');
       if (window.location.hash === '#contest-event-feed') setOpenPanel('event-feed');
+      if (window.location.hash === '#native-judge') setOpenPanel('native-judge');
     };
     openLinkedPanel(); window.addEventListener('hashchange', openLinkedPanel);
     return () => window.removeEventListener('hashchange', openLinkedPanel);
@@ -109,7 +113,7 @@ export function SystemPageClient() {
     }
   }
 
-  function panelHeader(panel: 'external' | 'storage' | 'desktop' | 'live' | 'event-feed' | 'branding', title: string) {
+  function panelHeader(panel: Panel, title: string) {
     const open = openPanel === panel;
     return (
       <button className="collapse-header" onClick={() => setOpenPanel(open ? null : panel)}>
@@ -122,6 +126,11 @@ export function SystemPageClient() {
   return (
     <div className="grid management-page">
       {message ? <div className="card" role={isError ? 'alert' : 'status'} style={{ color: isError ? '#b42318' : 'var(--accent-2)' }}>{message}</div> : null}
+
+      <section className="card form" id="native-judge">
+        {panelHeader('native-judge', '判题机节点')}
+        {openPanel === 'native-judge' && <NativeJudgeNodesPanel />}
+      </section>
 
       <section className="card form">
         {panelHeader('desktop', '客户端发布与安装包管理')}

@@ -688,8 +688,9 @@ void Browser::ApplyBounds() {
     cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
     const auto previousWidth = appliedBounds_.right - appliedBounds_.left;
     const auto previousHeight = appliedBounds_.bottom - appliedBounds_.top;
+    const auto flags = SWP_NOACTIVATE | (guestWindowVisible_ ? SWP_NOZORDER : 0);
     if ((!guestWindowVisible_ || !EqualRect(&appliedBounds_, &bounds)) &&
-        SetWindowPos(guestWindow_, HWND_TOP, bounds.left, bounds.top, width, height, SWP_NOACTIVATE)) {
+        SetWindowPos(guestWindow_, HWND_TOP, bounds.left, bounds.top, width, height, flags)) {
         appliedBounds_ = bounds;
     }
     const bool clipped = !cuts.empty();

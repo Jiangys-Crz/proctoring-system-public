@@ -2,8 +2,8 @@ import { z } from 'zod';
 import { AuthError, requireSuperAdmin } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { fail, ok, options, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
-import { NativeProblemError, updateNativeProblem } from '@/lib/native-problems';
-import { hydroPidPattern } from '@/lib/native-problem-package';
+import { NativeProblemError, problemConfig, updateNativeProblem } from '@/lib/native-problems';
+import { hydroPidPattern, importedObjectiveDraft } from '@/lib/native-problem-package';
 import { validateProblemDraft, type ProblemDraft } from '@/lib/problem-authoring';
 
 const Edit = z.object({
@@ -31,9 +31,10 @@ export async function GET(_request: Request, context: Context) {
     if (!/^[1-9]\d{0,9}$/.test(id) || parsed > 2_147_483_647) return fail('题目不存在', 404);
     const problem = await prisma.nativeProblem.findFirst({ where: { id: parsed, archivedAt: null } });
     if (!problem?.revisionId) return fail('题目不存在', 404);
-    const revision = await prisma.nativeProblemRevision.findUniqueOrThrow({ where: { id: problem.revisionId }, select: { draft: true, content: true } });
+    const revision = await prisma.nativeProblemRevision.findUniqueOrThrow({ where: { id: problem.revisionId }, select: { draft: true, content: true, config: true } });
+    const draft = revision.draft ?? importedObjectiveDraft(problem.title, revision.content, problemConfig(revision.config)) ?? null;
     return ok({ id, revisionId: problem.revisionId, title: problem.title, pid: problem.pid || '', tags: problem.tags,
-      difficulty: problem.difficulty, content: revision.content, draft: revision.draft }, { headers: { 'Cache-Control': 'no-store' } });
+      difficulty: problem.difficulty, content: revision.content, draft }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) { return editError(error); }
 }
 

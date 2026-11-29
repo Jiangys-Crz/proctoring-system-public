@@ -475,15 +475,15 @@ struct NativeWindows::State {
     std::string Elevation() {
         const std::lock_guard lock(elevationMutex);
         if (elevated) return "elevated";
-        try {
-            const auto status = Run(resources / L"security/token-probe.exe", {std::to_wstring(GetCurrentProcessId())}, 10s).code;
-            if (status == 0) {
-                elevated = true;
-                return "elevated";
-            }
-            if (status == 10) return "standard";
-        } catch (...) { }
-        return "unavailable";
+        HANDLE rawToken = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken)) return "unavailable";
+        TOKEN_ELEVATION permission{};
+        DWORD size = 0;
+        const auto queried = GetTokenInformation(rawToken, TokenElevation, &permission, sizeof(permission), &size);
+        CloseHandle(rawToken);
+        if (!queried || size != sizeof(permission)) return "unavailable";
+        elevated = permission.TokenIsElevated != 0;
+        return elevated ? "elevated" : "standard";
     }
     ProcessEntries Processes() { return processWork([&] { return ReadProcesses(probe); }); }
     Json VmSignals() {
@@ -563,14 +563,22 @@ void NativeWindows::StopDomains() { state_->domains.Stop(); }
 std::string NativeWindows::ElevationStatus() { return state_->Elevation(); }
 
 bool NativeWindows::Relaunch() {
-    DWORD status;
-    try {
-        status = Run(state_->resources / L"security/elevate-client.exe", {ExecutablePath().wstring(), L"--proctor-elevated-relaunch"}, 120s,
-                     4 * 1024 * 1024, false).code;
-    } catch (...) { status = 20; }
-    if (status == 0) return true;
-    if (status == 10) return false;
-    throw std::runtime_error("管理员授权组件无法启动，请重新安装完整客户端或右键选择“以管理员身份运行”。");
+    const auto executable = ExecutablePath();
+    const auto directory = executable.parent_path();
+    const auto initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    SHELLEXECUTEINFOW launch{sizeof(launch)};
+    launch.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    launch.lpVerb = L"runas";
+    launch.lpFile = executable.c_str();
+    launch.lpParameters = L"--proctor-elevated-relaunch";
+    launch.lpDirectory = directory.c_str();
+    launch.nShow = SW_SHOWNORMAL;
+    const bool started = ShellExecuteExW(&launch) != FALSE;
+    const auto error = started ? ERROR_SUCCESS : GetLastError();
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    if (started) return true;
+    if (error == ERROR_CANCELLED) return false;
+    throw std::runtime_error("Windows 无法启动管理员授权（错误 " + std::to_string(error) + "）");
 }
 
 Json NativeWindows::Handle(std::string_view channel, const Json& args, std::string_view mode) {

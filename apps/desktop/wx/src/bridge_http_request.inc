@@ -174,7 +174,10 @@ void DownloadVerified(const HttpUrl& target, std::uint64_t size, std::string_vie
                     if (Clock::now() - last >= 200ms) { last = Clock::now(); progress(std::min(99.0, static_cast<double>(received) * 100.0 / static_cast<double>(size))); }
                 }, static_cast<std::size_t>(size), &stopping, true);
             file.close();
-            if (!file || received != size || Base64(hash.Finish()) != sha512) throw std::runtime_error("安装包校验失败，请重新下载");
+            if (!file) throw std::runtime_error("无法保存已下载的安装包，请检查磁盘空间和写入权限");
+            if (received != size) throw NetworkFailure("安装包未下载完整，请重新下载");
+            if (Base64(hash.Finish()) != sha512)
+                throw NetworkFailure("下载内容与发布校验值不一致，请重新检查更新或联系监考老师");
             return;
         } catch (const NetworkFailure&) { if (stopping || i == 1) throw; progress(0); }
     }

@@ -3,7 +3,7 @@ export type QuestionKind = 'single' | 'multiple' | 'boolean' | 'fill';
 export type AuthoringOption = { id: string; content: string };
 export type AuthoringQuestion = { id: string; kind: QuestionKind; content: string; score: number; options: AuthoringOption[]; answers: string[]; answerText: string; partialCredit?: boolean };
 export type AuthoringTest = { id: string; input: string; output: string; emptyInput: boolean; emptyOutput: boolean; score: number };
-export type ProblemDraft = { kind: 'objective'; title: string; questions: AuthoringQuestion[] }
+export type ProblemDraft = { kind: 'objective'; title: string; questions: AuthoringQuestion[]; closingMarkdown?: string }
     | { kind: 'programming'; title: string; content: string; timeMs: number; memoryMb: number; tests: AuthoringTest[] };
 export type AuthoringIssue = { path: string; message: string };
 export const AUTHORING_LIMITS = { items: 200, options: 26, score: 100, total: 100000, text: 200000, optionText: 20000, testText: 1024 * 1024 } as const;
@@ -34,6 +34,13 @@ export function validateProblemDraft(value: unknown): AuthoringIssue[] {
     text(value.title, 'title', '题目名称／题组标题', 200);
     let total = 0;
     if (value.kind === 'objective') {
+        if (value.closingMarkdown !== undefined) {
+            if (typeof value.closingMarkdown !== 'string') add('closingMarkdown', '题组补充说明格式无效');
+            else if (value.closingMarkdown.trim()) {
+                text(value.closingMarkdown, 'closingMarkdown', '题组补充说明', AUTHORING_LIMITS.text);
+                if (!closedCodeFences(value.closingMarkdown)) add('closingMarkdown', '题组补充说明的代码块未闭合');
+            }
+        }
         if (!Array.isArray(value.questions) || !value.questions.length || value.questions.length > AUTHORING_LIMITS.items) return [...issues, { path: 'questions', message: '题组须包含 1～200 个小题' }];
         const ids = new Set<string>();
         value.questions.forEach((q: unknown, i: number) => {
@@ -98,6 +105,12 @@ export function objectiveQuestionMarkdown(q: AuthoringQuestion, index: number) {
     }).join('\n');
     return `## ${index + 1}. ${questionKindLabel[q.kind]}（${q.score} 分）\n\n${q.content}\n\n{{ ${kind}(${index + 1}) }}${list}\n`;
 }
+
+export function objectiveDraftMarkdown(draft: Extract<ProblemDraft, { kind: 'objective' }>) {
+    const questions = draft.questions.map(objectiveQuestionMarkdown).join('\n---\n\n');
+    return draft.closingMarkdown?.trim() ? questions + '\n' + draft.closingMarkdown : questions;
+}
+
 export function compileProblemDraft(draft: ProblemDraft) {
     const issues = validateProblemDraft(draft);
     if (issues.length) throw new Error(issues.map(i => i.message).join('；'));
@@ -117,7 +130,7 @@ export function compileProblemDraft(draft: ProblemDraft) {
             answers[String(i + 1)] = [answer, q.score];
             total += q.score;
         });
-        content = draft.questions.map(objectiveQuestionMarkdown).join('\n---\n\n');
+        content = objectiveDraftMarkdown(draft);
         config = { type: 'objective', answers };
     } else {
         content = draft.content; // Preserve every input/output byte; never trim test data.

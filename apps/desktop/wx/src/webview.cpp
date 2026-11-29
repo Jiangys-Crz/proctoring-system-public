@@ -1,5 +1,6 @@
 #include "webview.hpp"
 #include "build_config.hpp"
+#include "native_windows_security.hpp"
 
 #include <fstream>
 #include <iterator>
@@ -138,8 +139,12 @@ Runtime::Runtime(const fs::path& executableDirectory)
 
 void Runtime::Create(const fs::path& profile, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler* callback, bool offline) const {
     fs::create_directories(profile);
-    std::wstring arguments = L"--disable-gpu --disable-gpu-shader-disk-cache --disable-background-timer-throttling "
+    std::wstring arguments = L"--disable-background-timer-throttling "
         L"--disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-logging";
+    static const auto release = native::OsRelease();
+    // Keep the legacy software compositor on Windows 7/8. Modern Windows
+    // lets Chromium select hardware acceleration or its own driver fallback.
+    if (offline || release.empty() || release.starts_with("6.")) arguments += L" --disable-gpu --disable-gpu-shader-disk-cache";
     if (offline) arguments += L" --no-proxy-server --host-resolver-rules=\"MAP * ~NOTFOUND\" --disable-background-networking";
     else arguments += L" --host-resolver-rules=\"MAP proctor-client.invalid ~NOTFOUND, MAP proctor-media.invalid ~NOTFOUND\"";
     // The loader reads overrides during this call on the STA. Set them from

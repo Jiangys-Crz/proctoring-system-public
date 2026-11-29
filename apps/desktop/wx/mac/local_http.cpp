@@ -80,8 +80,7 @@ LocalHttp::LocalHttp(const fs::path& renderer, const fs::path& data, DesktopMedi
     : renderer_(fs::canonical(renderer)), media_(media) {
     const auto portFile = data / "wk-shell-port";
     unsigned port = 0;
-    std::ifstream(portFile) >> port;
-    if (port > 65535 || (port && port < 1024)) throw std::runtime_error("客户端本地页面端口配置无效");
+    if (!(std::ifstream(portFile) >> port) || port > 65535 || port < 1024) port = 0;
     listener_ = socket(AF_INET, SOCK_STREAM, 0);
     if (listener_ < 0) throw std::runtime_error("无法启动客户端本地页面");
     try {
@@ -94,8 +93,17 @@ LocalHttp::LocalHttp(const fs::path& renderer, const fs::path& data, DesktopMedi
         address.sin_port = htons(static_cast<unsigned short>(port));
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         socklen_t size = sizeof(address);
-        if (bind(listener_, reinterpret_cast<sockaddr*>(&address), size) || listen(listener_, 32) ||
-            getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &size)) {
+        auto bound = bind(listener_, reinterpret_cast<sockaddr*>(&address), size);
+        // WebKit scopes saved sessions and pending uploads to this origin.
+        // Give a closing listener time to exit without changing that origin.
+        for (int retry = 0; bound != 0 && port && errno == EADDRINUSE && retry < 4; ++retry) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            bound = bind(listener_, reinterpret_cast<sockaddr*>(&address), size);
+        }
+        if (bound != 0 && port && errno == EADDRINUSE) {
+            throw std::runtime_error("客户端本地页面端口正被占用，请退出其他客户端窗口后重试");
+        }
+        if (bound != 0 || listen(listener_, 32) || getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &size)) {
             throw std::runtime_error("客户端本地页面端口不可用");
         }
         if (!port) {

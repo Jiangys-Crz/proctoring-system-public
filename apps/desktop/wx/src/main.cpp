@@ -435,7 +435,7 @@ private:
         if (status == "elevated") return true;
         if (status == "unavailable") {
             wxMessageDialog dialog(nullptr,
-                L"无法确认客户端的管理员权限。\n\n请重新安装完整客户端，并检查安全软件是否隔离了权限检测组件。检测失败不会被当作已授权。",
+                L"Windows 未能返回当前进程的管理员权限状态。\n\n请关闭客户端，右键选择“以管理员身份运行”。若仍然失败，请将启动日志交给监考老师。",
                 L"管理员权限检测失败", wxOK | wxICON_ERROR);
             dialog.SetOKLabel(L"关闭软件");
             dialog.ShowModal();
@@ -444,15 +444,16 @@ private:
         std::string result;
         for (;;) {
             const wxString text = result == "cancelled" ? L"已取消管理员授权，客户端尚未启动。"
-                : result == "failed" ? L"管理员授权组件未能启动。" : L"监考客户端需要管理员权限才能运行。";
+                : result == "failed" ? L"Windows 未能打开管理员授权窗口。" : L"监考客户端需要管理员权限才能运行。";
             wxMessageDialog dialog(nullptr, text + (result == "failed"
-                    ? L"\n\n可以关闭软件后右键选择“以管理员身份运行”。若仍然失败，请重新安装完整客户端并检查安全软件。"
+                    ? L"\n\n可以关闭软件后右键选择“以管理员身份运行”。若仍然失败，请将启动日志交给监考老师。"
                     : L"\n\n点击授权按钮后，请在 Windows 权限窗口中选择“是”或输入管理员账号和密码。授权成功后客户端会自动重新启动。"),
                 L"需要管理员权限", wxOK | wxCANCEL | wxICON_WARNING);
             dialog.SetOKCancelLabels(result.empty() ? L"申请管理员权限" : L"重试管理员授权", L"关闭软件");
             if (dialog.ShowModal() != wxID_OK) return false;
             CloseInstance();
             try { result = native_->Relaunch() ? "started" : "cancelled"; }
+            catch (const std::exception& error) { Log("administrator-relaunch-error", error.what()); result = "failed"; }
             catch (...) { result = "failed"; }
             Log("administrator-relaunch", result);
             if (result == "started" || !TakeInstance()) return false;
