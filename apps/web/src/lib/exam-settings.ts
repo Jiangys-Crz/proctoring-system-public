@@ -52,7 +52,7 @@ export function normalizeExamSettings(input: ExamSettingsInput) {
   const externalBoardEventId = input.externalBoardEventId?.trim() || null;
   const externalBoardBaseUrl = input.externalBoardBaseUrl?.trim() || 'https://www.example.org/api';
   if (input.externalBoardEnabled && !externalBoardEventId) throw new ExamSettingsError('开启外榜推送前，请填写 CWNUPAA 官网赛事 ID');
-  const contestRule = nova || input.contestRule === 'ACM' ? 'XCPC' as const : input.contestRule;
+  const contestRule = browser || input.contestRule === 'ACM' ? 'XCPC' as const : input.contestRule;
   const format = normalizeContestFormat({ ...input, contestRule });
   // Keep older exam-editor payloads working: the legacy "allowPrint" switch
   // represents physical printing until that editor is migrated to printMode.
