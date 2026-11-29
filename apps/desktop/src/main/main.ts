@@ -19,10 +19,10 @@ import { canRetryRequest, isClientPage, isTrustedClientFrame } from './ipc-polic
 import { ScreenControlWatcher, type ScreenControlIdentity } from './screen-control';
 import { readScreenControlImage, readScreenControlState } from './screen-control-network';
 import { ScreenControlWindows } from './screen-control-windows';
-import { ClientUpdater } from './client-updater';
+import { ClientUpdater, type UpdateFile } from './client-updater';
 import { contestDownloadAllowed, contestDownloadFilename } from './contest-download-policy';
 import { NsisUpdater } from 'electron-updater';
-import { downloadMacInstaller, readUpdateManifest } from './update-download';
+import { downloadMacInstaller, downloadWindowsInstaller, readUpdateManifest } from './update-download';
 import { chromiumPdfViewerResource, contestPageRequestAllowed } from './contest-page-policy';
 import { referenceLinkUrl, referenceNavigationAllowed, referenceRequestAllowed, referenceIsFile, referenceDownloadAllowed } from './reference-link-policy';
 import { startupFailureDetail, writeStartupDiagnostic } from './startup';
@@ -62,7 +62,9 @@ let hydroBrowserSessionId = '';
 let hydroBrowserAccessKey = '';
 // Only the browser request that followed an authorized PDF link may display
 // its signed storage response as a document. Entries die with the request.
-const hydroPdfRedirects = new Map<number, { scope: HydroBrowserScope; contentsId: number; url: string }>();
+type HydroPdfRedirect = { scope: HydroBrowserScope; contentsId: number; source: string; url: string };
+const hydroPdfRedirects = new Map<number, HydroPdfRedirect>();
+const hydroPdfDocuments = new Map<number, HydroPdfRedirect>();
 let novaJudgeClientAccessKey = '';
 let novaJudgeBackendOrigin = '';
 let novaJudgeLoginGeneration = 0;
@@ -87,17 +89,30 @@ function browserPageMayOpen(url: string) {
   return externalBrowserNavigationAllowed(url) || browserReferenceAllowed(url);
 }
 
-function hydroStoragePdfAddress(raw: string) {
-  if (!hydroBrowserScope || examBrowserBlocked(raw, examBrowserPolicy)) return false;
-  try {
-    const url = new URL(raw);
-    return url.origin === hydroBrowserScope.origin && url.pathname.startsWith('/fs/');
-  } catch { return false; }
+function hydroPdfAllowed(pdf: HydroPdfRedirect) {
+  return pdf.scope === hydroBrowserScope && externalBrowserNavigationAllowed(pdf.source)
+    && !examBrowserBlocked(pdf.url, examBrowserPolicy);
 }
 
-function sendBrowserTabAction(action: string, url?: string) {
+function isHydroPdfTarget(pdf: HydroPdfRedirect, url: string) {
+  return url === pdf.url || url.startsWith(`${pdf.url}#`);
+}
+
+function browserGuestAddress(contents: WebContents, url = contents.getURL()) {
+  const pdf = hydroPdfDocuments.get(contents.id);
+  if (pdf && isHydroPdfTarget(pdf, url)) {
+    return hydroPdfAllowed(pdf) ? pdf.source + url.slice(pdf.url.length) : '';
+  }
+  return browserPageMayOpen(url) ? url : '';
+}
+
+function browserOrigin(url: string) {
+  try { return new URL(url).origin; } catch { return ''; }
+}
+
+function sendBrowserTabAction(action: string, url?: string, guestId?: number) {
   if (examBrowserOpen && judgeBrowserOrigin() && !screenControlWatcher.isDisplaying && windowMode !== 'locked') {
-    mainWindow?.webContents.send('browser:tab-action', { action, url });
+    mainWindow?.webContents.send('browser:tab-action', { action, url, guestId });
   }
 }
 
@@ -146,10 +161,13 @@ const clientUpdater = new ClientUpdater({
     const updater = new NsisUpdater({ provider: 'generic', url });
     const origin = new URL(url).origin;
     updater.netSession.webRequest.onBeforeRequest((details, callback) => callback({ cancel: new URL(details.url).origin !== origin }));
+    updater.disableWebInstaller = true;
     // Pass the running application's actual location; custom installer paths
     // and per-machine installations must upgrade the existing installation.
     updater.installDirectory = path.dirname(app.getPath('exe'));
-    return updater;
+    return Object.assign(updater, {
+      downloadInstaller: (file: UpdateFile, progress: (percent: number) => void) => downloadWindowsInstaller(updater, file, origin, progress),
+    });
   },
   beforeInstall: () => windowMode === 'setup' && !screenControlWatcher.isDisplaying,
   readManifest: readUpdateManifest,
@@ -162,6 +180,7 @@ const clientUpdater = new ClientUpdater({
       detail: `当前安装位置：${bundle}\n\n客户端将先退出。请打开安装包中的新版客户端，选择“安装并重新打开”，完成后从“应用程序”启动。仅下载或打开安装包不会替换旧版本。`,
       buttons: ['打开安装包并退出', '稍后安装'], defaultId: 0, cancelId: 1 });
     if (choice.response !== 0) throw new Error('安装包已保存在本机。准备安装时，请重新点击更新');
+    if (windowMode !== 'setup' || screenControlWatcher.isDisplaying) throw new Error('请先结束当前考试或屏幕展示');
     const error = await shell.openPath(filename);
     if (error) throw new Error('安装包已下载，但无法打开，请重新尝试');
     if (bundle.toLowerCase().endsWith('.app')) shell.showItemInFolder(bundle);
@@ -1050,8 +1069,14 @@ function createWindow() {
       const navigatesAway = (input.alt && ['arrowleft', 'arrowright'].includes(key)) || (input.meta && ['[', ']'].includes(key));
       const changesWindowState = key === 'f11' || (input.meta && ['m', 'h'].includes(key)) || (input.alt && key === ' ');
       if (examBrowserOpen && judgeBrowserOrigin()) {
-        const tabAction = command && ({ t: 'new', w: 'close', tab: input.shift ? 'previous-tab' : 'next-tab' } as Record<string, string>)[key]
+        const tabAction = command && ({ t: input.shift ? 'reopen' : 'new', w: 'close', tab: input.shift ? 'previous-tab' : 'next-tab',
+          pagedown: 'next-tab', pageup: 'previous-tab' } as Record<string, string>)[key]
           || (navigatesAway && (key === 'arrowleft' || key === '[' ? 'back' : 'forward'));
+        if (command && !input.shift && !input.alt && /^[1-9]$/.test(key)) {
+          event.preventDefault();
+          sendBrowserTabAction('select', key);
+          return;
+        }
         if (tabAction) {
           event.preventDefault();
           sendBrowserTabAction(tabAction);
@@ -1067,8 +1092,9 @@ function createWindow() {
     });
     contents.setWindowOpenHandler((details) => {
       if (contestGuest && (novaJudgeScope || hydroBrowserScope)) {
+        if (details.postBody || screenControlWatcher.isDisplaying || windowMode === 'locked') return { action: 'deny' };
         if (externalBrowserFileUrl(details.url) && !browserReferenceAllowed(contents.getURL())) contents.downloadURL(details.url);
-        else if (browserPageMayOpen(details.url)) sendBrowserTabAction('open', details.url);
+        else if (browserPageMayOpen(details.url)) sendBrowserTabAction(details.disposition === 'background-tab' ? 'open-background' : 'open', details.url);
         return { action: 'deny' };
       }
       if (contestGuest) openRestrictedExternalWindow(details.url);
@@ -1077,7 +1103,7 @@ function createWindow() {
     contents.on('will-navigate', (event, url) => {
       if (contestGuest && judgeBrowserOrigin() && url !== 'about:blank') {
         const source = contents.getURL();
-        if (browserReferenceAllowed(url) && !browserReferenceAllowed(source)) {
+        if (browserReferenceAllowed(url) && browserOrigin(url) !== browserOrigin(source)) {
           event.preventDefault();
           sendBrowserTabAction('open', url);
           return;
@@ -1105,20 +1131,34 @@ function createWindow() {
       }
     });
     contents.on('will-redirect', (event, url, _inPlace, isMainFrame) => {
-      if (contestGuest && judgeBrowserOrigin() && isMainFrame && !browserPageMayOpen(url)
-        && ![...hydroPdfRedirects.values()].some(pdf => pdf.scope === hydroBrowserScope && pdf.contentsId === contents.id && pdf.url === url)) event.preventDefault();
+      if (!contestGuest || !judgeBrowserOrigin() || !isMainFrame) return;
+      if (screenControlWatcher.isDisplaying || windowMode === 'locked') { event.preventDefault(); return; }
+      const source = contents.getURL();
+      const sourceOrigin = browserOrigin(source);
+      if (sourceOrigin && sourceOrigin !== 'null' && sourceOrigin !== browserOrigin(url)
+        && (browserReferenceAllowed(url) || browserReferenceAllowed(source) && externalBrowserNavigationAllowed(url))) {
+        event.preventDefault();
+        sendBrowserTabAction('open', url);
+        return;
+      }
+      if (!browserPageMayOpen(url) && ![...hydroPdfRedirects.values()].some(pdf =>
+        pdf.contentsId === contents.id && isHydroPdfTarget(pdf, url) && hydroPdfAllowed(pdf))) event.preventDefault();
     });
     contents.on('context-menu', (event, params) => {
       event.preventDefault();
-      if (!contestGuest || !browserPageMayOpen(contents.getURL()) || screenControlWatcher.isDisplaying || windowMode === 'locked') return;
+      if (!contestGuest || screenControlWatcher.isDisplaying || windowMode === 'locked') return;
+      const address = browserGuestAddress(contents);
+      if (!address) return;
       const link = params.linkURL;
       const navigation = link && browserPageMayOpen(link)
-        ? [{ label: '在新标签页打开链接', click: () => sendBrowserTabAction('open', link) }]
+        ? [{ label: '在新标签页打开链接', click: () => sendBrowserTabAction('open-background', link) }]
         : [];
       Menu.buildFromTemplate([...navigation,
+        ...(link && externalBrowserFileUrl(link) && !browserReferenceAllowed(address)
+          ? [{ label: '保存链接文件', click: () => contents.downloadURL(link) }] : []),
         ...(params.selectionText ? [{ role: 'copy' as const, label: '复制' }] : []),
         ...(params.isEditable ? [{ role: 'paste' as const, label: '粘贴' }] : []),
-        { label: '复制标签页', click: () => sendBrowserTabAction('duplicate', contents.getURL()) },
+        { label: '复制标签页', click: () => sendBrowserTabAction('duplicate', address) },
       ]).popup({ window: mainWindow || undefined });
     });
     if (process.env.PROCTOR_DEV !== '1') {
@@ -1141,7 +1181,29 @@ function createWindow() {
   });
   mainWindow.webContents.on('did-attach-webview', (_event, guestContents) => {
     examGuests.add(guestContents);
-    guestContents.once('destroyed', () => examGuests.delete(guestContents));
+    const guestId = guestContents.id;
+    guestContents.once('destroyed', () => {
+      examGuests.delete(guestContents);
+      hydroPdfDocuments.delete(guestId);
+    });
+    guestContents.on('did-navigate', (_event, url) => {
+      const pdf = hydroPdfDocuments.get(guestId);
+      if (!pdf || !isHydroPdfTarget(pdf, url)) {
+        hydroPdfDocuments.delete(guestId);
+        return;
+      }
+      const address = browserGuestAddress(guestContents, url);
+      if (address) sendBrowserTabAction('page-location', address, guestId);
+    });
+    guestContents.on('did-navigate-in-page', (_event, url, mainFrame) => {
+      if (!mainFrame || !judgeBrowserOrigin() || !examBrowserOpen || url === 'about:blank') return;
+      const address = browserGuestAddress(guestContents, url);
+      if (!address) {
+        sendBrowserTabAction('page-blocked', undefined, guestId);
+        guestContents.stop();
+        void guestContents.loadURL('about:blank').catch(() => {});
+      } else if (address !== url) sendBrowserTabAction('page-location', address, guestId);
+    });
     protectLoginShortcuts(guestContents, true);
   });
   // A refresh or crashed renderer no longer owns the media it previously started.
@@ -1186,11 +1248,13 @@ function configureSession(targetSession: Electron.Session) {
   configuredSessions.add(targetSession);
   if (targetSession === session.fromPartition('persist:proctor-oj')) {
     targetSession.webRequest.onBeforeRedirect(details => {
-      if (!hydroBrowserScope || !details.webContentsId || !['mainFrame', 'subFrame'].includes(details.resourceType)
+      if (!hydroBrowserScope || !details.webContentsId || !externalBrowserNavigationAllowed(details.url)
+        || !['mainFrame', 'subFrame'].includes(details.resourceType)
         || !hydroBrowserInlinePdf(details.url, hydroBrowserScope)) return;
       const target = new URL(details.redirectURL);
       if (target.origin === hydroBrowserScope.origin && target.pathname.startsWith('/fs/')) {
-        hydroPdfRedirects.set(details.id, { scope: hydroBrowserScope, contentsId: details.webContentsId, url: target.href });
+        target.hash = '';
+        hydroPdfRedirects.set(details.id, { scope: hydroBrowserScope, contentsId: details.webContentsId, source: details.url.split('#', 1)[0], url: target.href });
       }
     });
     targetSession.webRequest.onCompleted(({ id }) => hydroPdfRedirects.delete(id));
@@ -1201,12 +1265,13 @@ function configureSession(targetSession: Electron.Session) {
     });
     targetSession.webRequest.onHeadersReceived((details, callback) => {
       const pdf = hydroPdfRedirects.get(details.id);
-      if (pdf && pdf.scope !== hydroBrowserScope) return callback({ cancel: true });
+      if (pdf && !hydroPdfAllowed(pdf)) return callback({ cancel: true });
       if (!hydroBrowserScope || new URL(details.url).origin !== hydroBrowserScope.origin) return callback({});
       const responseHeaders = { ...details.responseHeaders };
-      if (pdf && pdf.url === details.url) {
+      if (pdf && isHydroPdfTarget(pdf, details.url)) {
         const mime = Object.entries(responseHeaders).find(([name]) => name.toLowerCase() === 'content-type')?.[1]?.[0];
         if (!/^application\/pdf(?:\s*;|$)/i.test(mime || '')) return callback({ cancel: true });
+        if (details.resourceType === 'mainFrame') hydroPdfDocuments.set(pdf.contentsId, pdf);
       }
       for (const name of Object.keys(responseHeaders)) {
         if (name.toLowerCase() === 'set-cookie') responseHeaders[name] = responseHeaders[name].filter(value => !/^sid=/i.test(value));
@@ -1215,17 +1280,23 @@ function configureSession(targetSession: Electron.Session) {
     });
   }
   targetSession.on('will-download', (event, item, contents) => {
-    const embedded = Boolean(contents && mainWindow && contents.hostWebContents?.id === mainWindow.webContents.id
+    const owner = contents?.getType() === 'remote' ? contents.hostWebContents : contents;
+    const embedded = Boolean(owner && examGuests.has(owner)
       && targetSession === session.fromPartition('persist:proctor-oj') && !screenControlWatcher.isDisplaying);
-    const source = contents?.getURL() || '';
+    const source = owner?.getURL() || '';
     const external = judgeBrowserOrigin();
-    const permitted = external && (!examBrowserOpen || windowMode === 'locked' || item.getURLChain().some(url => examBrowserBlocked(url, examBrowserPolicy))) ? false
-      : external && browserReferenceAllowed(source) ? embedded && item.getURLChain().every(url => browserReferenceAllowed(url))
+    const chain = item.getURLChain();
+    const pdf = owner && hydroPdfDocuments.get(owner.id);
+    const permitted = external && (!examBrowserOpen || windowMode === 'locked' || chain.some(url => examBrowserBlocked(url, examBrowserPolicy))) ? false
+      : external && (browserReferenceAllowed(source) || chain.some(url => browserReferenceAllowed(url)))
+      ? embedded && chain.length > 0 && chain.every(url => browserReferenceAllowed(url))
+      : pdf && isHydroPdfTarget(pdf, source) && hydroPdfAllowed(pdf)
+      ? embedded && chain.length > 0 && chain.every(url => isHydroPdfTarget(pdf, url) || url === pdf.source)
       : hydroBrowserScope
-      ? hydroBrowserDownloadAllowed(contents?.getURL() || '', item.getURLChain(), hydroBrowserScope, embedded)
+      ? hydroBrowserDownloadAllowed(source, chain, hydroBrowserScope, embedded)
       : novaJudgeScope
-      ? novaJudgeDownloadAllowed(contents?.getURL() || '', item.getURLChain(), novaJudgeScope, embedded)
-      : contestClientScope && contestDownloadAllowed(contents?.getURL() || '', item.getURLChain(), contestClientScope.origin, embedded);
+      ? novaJudgeDownloadAllowed(source, chain, novaJudgeScope, embedded)
+      : contestClientScope && contestDownloadAllowed(source, chain, contestClientScope.origin, embedded);
     if (!permitted) {
       event.preventDefault(); return;
     }
@@ -1286,7 +1357,7 @@ function configureSession(targetSession: Electron.Session) {
       const scope = hydroBrowserScope;
       if (details.url === 'about:blank') return callback({});
       const pdf = hydroPdfRedirects.get(details.id);
-      if (pdf && pdf.scope === scope && pdf.contentsId === details.webContentsId && pdf.url === details.url) return callback({});
+      if (pdf && pdf.contentsId === details.webContentsId && isHydroPdfTarget(pdf, details.url)) return callback({ cancel: !hydroPdfAllowed(pdf) });
       if (!hydroBrowserRequestAllowed(details.url, details.resourceType, scope, details.method)) return callback({ cancel: true });
       const recordId = hydroBrowserRecordId(details.url, scope);
       if (!recordId) return callback({});
@@ -1564,13 +1635,13 @@ handleClient('app:relaunchAsAdmin', async (event) => {
   if (process.platform !== 'win32') return false;
   const elevation = await elevationStatus();
   if (elevation === 'elevated') return true;
-  if (elevation === 'unavailable') throw new Error('管理员权限检测失败，请重新安装完整客户端，并检查安全软件是否隔离了权限检测组件。');
+  if (elevation === 'unavailable') throw new Error('暂时无法确认管理员权限。请重新检测，或关闭后右键选择“以管理员身份运行”。若仍失败，请将启动日志交给监考老师。');
   if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) return false;
   if (adminRelaunch) return adminRelaunch;
   adminRelaunch = (async () => {
     const result = await relaunchWindowsAdministrator(app);
     if (result === 'started' || result === 'replaced') { windowMode = 'setup'; app.quit(); }
-    if (result === 'failed') throw new Error('管理员授权组件无法启动，请重新安装完整客户端或右键选择“以管理员身份运行”。');
+    if (result === 'failed') throw new Error('无法打开管理员授权窗口。请关闭客户端，右键选择“以管理员身份运行”。');
     return result === 'started';
   })();
   try { return await adminRelaunch; } finally { adminRelaunch = null; }
@@ -1681,7 +1752,7 @@ handleClient('browser:setExamBrowserPolicy', (_event, policy: unknown) => {
   if (!examBrowserOpen || !judgeBrowserOrigin()) return;
   for (const guest of examGuests) {
     const url = guest.getURL();
-    if (url && url !== 'about:blank' && !browserPageMayOpen(url) && !hydroStoragePdfAddress(url)) {
+    if (url && url !== 'about:blank' && !browserGuestAddress(guest, url)) {
       guest.stop();
       void guest.loadURL('about:blank').catch(() => {});
     }

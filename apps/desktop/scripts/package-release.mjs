@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const require = createRequire(import.meta.url);
 const directory = fileURLToPath(new URL('..', import.meta.url));
@@ -39,7 +40,9 @@ const macSigning = [
   `--config.mac.identity=${macIdentity}`,
   `--config.mac.entitlements=${macEntitlements}`,
   `--config.mac.entitlementsInherit=${macEntitlements}`,
+  ...(macIdentity === '-' ? ['--config.mac.notarize=false'] : []),
 ];
+const output = resolve(directory, process.env.PROCTOR_DESKTOP_RELEASE_DIR || `release/${channel}`);
 for (const architecture of architectures) {
   const artifact = platform === 'mac'
     ? `proctor-\${version}-${channel}-mac-\${arch}.\${ext}`
@@ -48,6 +51,6 @@ for (const architecture of architectures) {
   run([builder, ...target, ...(architecture ? [`--${architecture}`] : []), ...(platform === 'mac' ? macSigning : []),
     '--publish', 'never',
     `--config.publish.url=${origin}/api/desktop/updates/intranet/${feedTarget}/`,
-    `--config.directories.output=release/${channel}`,
+    `--config.directories.output=${output}`,
     `--config.${platform}.artifactName=${artifact}`]);
 }

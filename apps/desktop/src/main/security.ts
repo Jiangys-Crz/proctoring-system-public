@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { hostname, platform, release, userInfo } from 'node:os';
 import { basename, join, normalize } from 'node:path';
-import { mkdirSync, readFileSync, writeFileSync, existsSync, readlinkSync, renameSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, lstatSync, readlinkSync, renameSync, rmSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { app } from 'electron';
 import { getNetworkDomainStatus, networkRemotes } from './network-domains';
@@ -144,17 +144,29 @@ function parsePidRows(output: string) {
   return rows;
 }
 
+function readDeviceId(file: string) {
+  const info = lstatSync(file, { throwIfNoEntry: false });
+  if (!info?.isFile() || info.size > 256) return undefined;
+  const value = readFileSync(file, 'utf8').trim();
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)) return value;
+  return undefined;
+}
+
 export function getDeviceId() {
   const dir = app.getPath('userData');
   mkdirSync(dir, { recursive: true });
   const file = join(dir, 'device-id');
-  if (existsSync(file)) {
-    const saved = readFileSync(file, 'utf8').trim();
-    if (/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(saved)) return saved;
-    // An interrupted first write can leave an empty/truncated ID that every
-    // login request rejects. Device labels are not authentication credentials.
+  const saved = readDeviceId(file);
+  if (saved) return saved;
+  let nativeId: string | undefined;
+  if (app.isPackaged && (process.platform === 'darwin' || process.platform === 'win32')) {
+    // Keep an existing Electron ID first, then recover the ID of a wx install
+    // for users who are opening the Electron client for the first time.
+    const native = process.platform === 'darwin' ? join('org.cwnupaa.proctor', 'wkwebview') : '程序设计算法协会监考客户端';
+    try { nativeId = readDeviceId(join(app.getPath('appData'), native, 'device-id')); }
+    catch { /* A previous installation may not have a readable profile. */ }
   }
-  const id = randomUUID();
+  const id = nativeId ?? randomUUID();
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temporary, id, { mode: 0o600, flag: 'wx' });

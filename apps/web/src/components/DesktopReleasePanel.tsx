@@ -15,7 +15,7 @@ const names = {
 };
 const runtimes = [undefined, ...DESKTOP_RELEASE_RUNTIMES] as const;
 const platformLabel = (target: DesktopTarget, runtime?: DesktopReleaseRuntime) => names[target] +
-  (runtime === DESKTOP_FIXED_RUNTIME ? ' · WebView2 109' : runtime === DESKTOP_MAC_RUNTIME ? ' · WKWebView' : '');
+  (runtime === DESKTOP_FIXED_RUNTIME ? ' · WebView2 109' : runtime === DESKTOP_MAC_RUNTIME ? ' · WKWebView' : ' · Electron');
 const releaseKey = (target: DesktopTarget, runtime?: DesktopReleaseRuntime) => runtime ? `${target}:${runtime}` : target;
 const tracks = runtimes.flatMap(runtime => DESKTOP_TARGETS.filter(target => supportsDesktopReleaseRuntime(target, runtime))
   .map(target => ({ target, runtime, key: releaseKey(target, runtime) })));

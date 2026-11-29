@@ -22,11 +22,11 @@ export function createWindowsElevationCheck(read: () => Promise<ElevationStatus>
 }
 
 const clientChecks = new Map<string, () => Promise<ElevationStatus>>();
-export function readClientWindowsElevation(executable: string): Promise<ElevationStatus> {
+export function readClientWindowsElevation(executable: string, diagnostic?: (detail: string) => void): Promise<ElevationStatus> {
   const key = `${process.pid}:${executable}`;
   let check = clientChecks.get(key);
   if (!check) {
-    check = createWindowsElevationCheck(() => readWindowsElevation(executable));
+    check = createWindowsElevationCheck(() => readWindowsElevation(executable, execFile, diagnostic));
     clientChecks.set(key, check);
   }
   return check();
@@ -50,12 +50,14 @@ export function launchWindowsElevated(executable: string, client: string, appPat
 
 /** The bundled probe reads TOKEN_ELEVATION through the Windows API. A failed
  * probe must never be confused with a confirmed non-elevated token. */
-export function readWindowsElevation(executable: string, run: ProbeRunner = execFile): Promise<ElevationStatus> {
+export function readWindowsElevation(executable: string, run: ProbeRunner = execFile, diagnostic?: (detail: string) => void): Promise<ElevationStatus> {
   return new Promise(resolve => {
     run(executable, [String(process.pid)], { windowsHide: true, timeout: 10000 }, error => {
       if (!error) { resolve('elevated'); return; }
       const failure = error as Error & { code?: number | string; killed?: boolean; signal?: string };
-      resolve(!failure.killed && !failure.signal && failure.code === 10 ? 'standard' : 'unavailable');
+      if (!failure.killed && !failure.signal && failure.code === 10) { resolve('standard'); return; }
+      diagnostic?.(`code=${failure.code ?? 'unknown'} signal=${failure.signal || 'none'} killed=${Boolean(failure.killed)}`);
+      resolve('unavailable');
     });
   });
 }

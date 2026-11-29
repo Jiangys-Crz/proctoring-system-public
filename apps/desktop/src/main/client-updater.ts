@@ -3,13 +3,14 @@ import https from 'node:https';
 import type { ClientUpdateStatus } from '../shared/types';
 
 type Target = 'mac-arm64' | 'mac-x64' | 'windows';
-interface UpdateFile { url: string; sha512: string; size: number }
+export interface UpdateFile { url: string; sha512: string; size: number }
 interface NativeFile { url: string; sha512: string; size?: number }
 interface Release { channel: string; target: Target; version: string; installationMode: 'manual'; notes: string; update: UpdateFile; feedUrl: string }
 interface NativeUpdater {
   autoDownload: boolean; autoInstallOnAppQuit: boolean; allowDowngrade: boolean; disableDifferentialDownload: boolean;
   on(name: string, listener: (...args: any[]) => void): unknown;
   checkForUpdates(): Promise<null | { updateInfo: { version: string; files: NativeFile[]; packages?: unknown }; isUpdateAvailable: boolean }>;
+  downloadInstaller?(file: UpdateFile, progress: (percent: number) => void): Promise<void>;
   downloadUpdate(): Promise<unknown>; quitAndInstall(silent?: boolean, restart?: boolean): void;
 }
 interface Dependencies {
@@ -145,7 +146,12 @@ export class ClientUpdater {
       updater.autoDownload = false; updater.autoInstallOnAppQuit = false;
       updater.allowDowngrade = true; updater.disableDifferentialDownload = true;
       if (first) updater.on('error', () => {
-        if (this.updater === updater) this.set({ phase: 'error', required: true, message: '更新下载或签名校验失败，请重新检查；如持续失败，请联系管理员' });
+        // A failed download can be retried over a second route. Its promise
+        // reports the final error, while an asynchronous installer error still
+        // has to replace the installing state.
+        if (this.updater === updater && !['checking', 'downloading'].includes(this.state.phase)) {
+          this.set({ phase: 'error', required: true, message: '更新下载或签名校验失败，请重新检查；如持续失败，请联系管理员' });
+        }
       });
       if (first) updater.on('download-progress', (progress: { percent: number }) => {
           if (this.updater === updater) this.set({ phase: 'downloading', percent: Math.max(0, Math.min(100, progress.percent || 0)), message: '正在下载最新版，完成后将打开安装向导…' });
@@ -156,7 +162,8 @@ export class ClientUpdater {
       validateUpdateFile(file, origin, 'exe');
       if (new URL(file.url, origin).href !== new URL(release.update.url, origin).href || file.sha512 !== release.update.sha512 || file.size !== release.update.size) throw new Error('更新信息已变化，请重新检查更新');
       this.set({ phase: 'downloading', required: true, percent: 0, message: '正在下载最新版，完成后将打开安装向导…' });
-      await updater.downloadUpdate();
+      if (updater.downloadInstaller) await updater.downloadInstaller(file, percent => this.set({ percent }));
+      else await updater.downloadUpdate();
       if (!this.dependencies.beforeInstall()) throw new Error('当前有考试或屏幕展示，暂不能安装更新');
       this.set({ phase: 'installing', percent: 100, message: '下载及校验完成，正在打开安装向导，请完成安装后启动客户端' });
       updater.quitAndInstall(false, true);

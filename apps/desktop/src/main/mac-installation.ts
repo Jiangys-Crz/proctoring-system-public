@@ -1,11 +1,37 @@
+import { execFile } from 'node:child_process';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import type { App, Dialog } from 'electron';
+import { writeStartupDiagnostic } from './startup';
 
-type MacApp = Pick<App, 'isPackaged' | 'isInApplicationsFolder' | 'moveToApplicationsFolder' | 'getVersion' | 'getPath' | 'quit'>;
+type MacApp = Pick<App, 'isPackaged' | 'isInApplicationsFolder' | 'getVersion' | 'getPath' | 'quit'>;
 type MacDialog = Pick<Dialog, 'showMessageBox' | 'showErrorBox'>;
+const run = promisify(execFile);
+
+async function installMacApplication(app: MacApp): Promise<'installed' | 'busy'> {
+  const helper = path.join(path.dirname(app.getPath('exe')), 'proctor-install');
+  let destination: string;
+  try {
+    const { stdout } = await run(helper, [], { timeout: 300_000 });
+    destination = stdout.replace(/\n$/, '');
+  } catch (error) {
+    const failure = error as Error & { code?: number | string; stderr?: string };
+    if (failure.code === 10) return 'busy';
+    throw new Error(failure.stderr?.trim() || failure.message);
+  }
+  try { await run('/usr/bin/open', ['-n', '-a', destination], { timeout: 10_000 }); }
+  catch (error) {
+    writeStartupDiagnostic(app, 'mac-open-after-install', String(error));
+    throw new Error('新版已安装。请从“应用程序”手动重新打开客户端。');
+  }
+  return 'installed';
+}
 
 /** Run before the instance lock: opening a new DMG must not silently activate an old copy. */
-export async function ensureMacInstallation(app: MacApp, dialog: MacDialog) {
+export async function ensureMacInstallation(app: MacApp, dialog: MacDialog, install = installMacApplication) {
   if (!app.isPackaged || app.isInApplicationsFolder()) return true;
+  const bundleParent = path.resolve(app.getPath('exe'), '../../../..');
+  if (bundleParent === path.join(app.getPath('home'), 'Applications')) return true;
   const version = app.getVersion();
   const choice = await dialog.showMessageBox({
     type: 'info', title: `安装监考客户端 v${version}`,
@@ -15,15 +41,15 @@ export async function ensureMacInstallation(app: MacApp, dialog: MacDialog) {
   });
   if (choice.response !== 0) { app.quit(); return false; }
   try {
-    // Electron's default existsAndRunning behavior reopens the old app. Refuse
-    // that path instead of reporting a successful update while still on it.
-    if (app.moveToApplicationsFolder({ conflictHandler: conflict => conflict === 'exists' })) return false;
-    await dialog.showMessageBox({ type: 'warning', title: '尚未完成安装',
-      message: '新版尚未替换旧版，请完全退出旧客户端后再试',
-      detail: '请使用菜单“退出”或 Command-Q 完全退出其他监考客户端，然后重新打开安装包中的新版。如系统询问安装权限，请完成授权。取消安装不会更新原应用。',
-      buttons: ['退出'], defaultId: 0 });
+    if (await install(app) === 'busy') {
+      await dialog.showMessageBox({ type: 'warning', title: '尚未完成安装',
+        message: '新版尚未替换旧版，请完全退出旧客户端后再试',
+        detail: '请使用菜单“退出”或 Command-Q 完全退出其他监考客户端，然后重新打开安装包中的新版。',
+        buttons: ['退出'], defaultId: 0 });
+    }
   } catch (error) {
-    dialog.showErrorBox('无法安装监考客户端', `请退出旧客户端，确认“应用程序”目录允许写入，再重新安装。\n${error instanceof Error ? error.message : String(error)}`);
+    writeStartupDiagnostic(app, 'mac-install', String(error));
+    dialog.showErrorBox('无法自动完成安装', `${error instanceof Error ? error.message : String(error)}\n请完全退出旧客户端，并检查“应用程序”目录的写入权限。`);
   }
   app.quit();
   return false;

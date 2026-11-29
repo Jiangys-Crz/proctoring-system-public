@@ -26,22 +26,28 @@ export async function relaunchWindowsAdministrator(runtime: Runtime, launch = ()
 
 /** Do this before loading the updater or creating any browser process. */
 export async function ensureWindowsAdministrator(runtime: Runtime, dialogs: Pick<Dialog, 'showMessageBox'>, {
-  status = () => readClientWindowsElevation(windowsSecurityHelper(runtime, 'token-probe')),
+  status = () => readClientWindowsElevation(windowsSecurityHelper(runtime, 'token-probe'), detail => writeStartupDiagnostic(runtime, 'administrator-probe-failed', detail)),
   relaunch = () => relaunchWindowsAdministrator(runtime),
 }: { status?: () => Promise<ElevationStatus>; relaunch?: () => Promise<ElevationLaunchResult | 'replaced'> } = {}) {
-  const elevation = await status();
-  writeStartupDiagnostic(runtime, 'administrator-status', elevation);
-  if (elevation === 'elevated') return true;
-  if (elevation === 'unavailable') {
-    await dialogs.showMessageBox({ type: 'error', title: '管理员权限检测失败', message: '无法确认客户端的管理员权限。',
-      detail: '请重新安装完整客户端，并检查安全软件是否隔离了权限检测组件。检测失败不会被当作已授权。', buttons: ['关闭软件'], noLink: true });
-    return false;
+  const readStatus = async () => {
+    const current = await status();
+    writeStartupDiagnostic(runtime, 'administrator-status', current);
+    return current;
+  };
+  let elevation = await readStatus();
+  while (elevation === 'unavailable') {
+    const choice = await dialogs.showMessageBox({ type: 'error', title: '管理员权限检测失败', message: '暂时无法确认客户端的管理员权限。',
+      detail: '请重新检测，或关闭客户端再右键选择“以管理员身份运行”。若持续失败，请检查安全软件的隔离记录，并将客户端启动日志交给监考老师。',
+      buttons: ['重新检测', '关闭软件'], defaultId: 0, cancelId: 1, noLink: true });
+    if (choice.response !== 0) return false;
+    elevation = await readStatus();
   }
+  if (elevation === 'elevated') return true;
   let result: ElevationLaunchResult | undefined;
   while (true) {
     const choice = await dialogs.showMessageBox({ type: 'warning', title: '需要管理员权限',
-      message: result === 'cancelled' ? '已取消管理员授权，客户端尚未启动。' : result === 'failed' ? '管理员授权组件未能启动。' : '监考客户端需要管理员权限才能运行。',
-      detail: result === 'failed' ? '可以关闭软件后右键选择“以管理员身份运行”。若仍然失败，请重新安装完整客户端并检查安全软件。'
+      message: result === 'cancelled' ? '已取消管理员授权，客户端尚未启动。' : result === 'failed' ? 'Windows 未能打开管理员授权窗口。' : '监考客户端需要管理员权限才能运行。',
+      detail: result === 'failed' ? '请关闭软件后右键选择“以管理员身份运行”。若仍失败，请将启动日志交给监考老师。'
         : '点击授权按钮后，请在 Windows 权限窗口中选择“是”或输入管理员账号和密码。授权成功后客户端会自动重新启动。',
       buttons: [result ? '重试管理员授权' : '申请管理员权限', '关闭软件'], defaultId: 0, cancelId: 1, noLink: true });
     if (choice.response !== 0) return false;

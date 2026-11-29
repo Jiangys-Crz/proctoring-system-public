@@ -19,7 +19,7 @@ test('Windows configures rendering and verifies elevation before loading the app
   vm.runInNewContext(readFileSync(require.resolve('../dist/main/bootstrap'), 'utf8'), {
     exports, process: { platform: 'win32', versions: { electron: '22.3.27' }, argv: [], on() {} }, require: name => {
       if (name === 'electron') return electron;
-      if (name === './startup') return { configureWindowsRendering: value => configureWindowsRendering(value, 'win32'), writeStartupDiagnostic() {} };
+      if (name === './startup') return { configureWindowsRendering: value => configureWindowsRendering(value, 'win32', '6.1.7601'), writeStartupDiagnostic() {} };
       if (name === './windows-admin-startup') return { ensureWindowsAdministrator: async () => { order.push('administrator'); return true; } };
       if (name === './main') { order.push('application'); return {}; }
       throw new Error(name);

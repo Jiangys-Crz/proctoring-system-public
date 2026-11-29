@@ -112,6 +112,7 @@ const state = {
   nativeBrowserPolicy: '',
   browserLogin: null,
   browserTabs: [],
+  closedBrowserTabs: [],
   activeBrowserTab: null,
   finishedScreenVisible: false,
   browserZoomFactor: 1,
@@ -596,11 +597,14 @@ async function configureContestBrowser() {
   const policy = { allowedExternalUrls: browserPolicyRules('allowedExternalUrls'), blockedUrls: browserPolicyRules('blockedUrls') };
   const version = JSON.stringify(policy);
   if (state.nativeBrowserPolicy === version) return;
+  const visibleAddresses = new Map(state.browserTabs.map(tab => [tab, tab.view.tagName === 'WEBVIEW' ? targetBrowserUrl(tab.view, tab.url) : tab.url]));
   await window.proctorApi.setExamBrowserPolicy(policy);
   if (!current()) return;
   state.nativeBrowserPolicy = version;
   for (const tab of [...state.browserTabs]) {
-    if (!browserNavigationAllowed(tab.url)) closeBrowserTab(tab, true);
+    if (!browserNavigationAllowed(tab.url) || visibleAddresses.has(tab) && !browserNavigationAllowed(visibleAddresses.get(tab))) {
+      closeBrowserTab(tab, true);
+    }
   }
 }
 
@@ -2962,9 +2966,11 @@ function refreshContestPage() {
   // report about:blank. Reuse that load instead of starting another login.
   if (state.contestPageLoading || state.loginResetting || state.finishedScreenVisible) return;
   const view = state.activeBrowserTab?.view || $('ojView');
-  const currentUrl = typeof view.getURL === 'function' ? view.getURL() : '';
+  const tab = state.activeBrowserTab;
+  const currentUrl = targetBrowserUrl(view);
   if (currentUrl && currentUrl !== 'about:blank' && browserNavigationAllowed(currentUrl)) {
-    view.reload();
+    if (tab && isElectronHydroPdfStorage(view, currentUrl)) void loadBrowserTab(tab);
+    else view.reload();
     return;
   }
   state.contestPageLoaded = false;
@@ -2979,35 +2985,53 @@ function targetBrowserUrl(view, fallback = '') {
   } catch { return fallback; }
 }
 
+function isElectronHydroPdfStorage(view, url) {
+  if (!isHydroBrowserExam() || view.tagName !== 'WEBVIEW') return false;
+  try {
+    const target = new URL(url);
+    return target.origin === new URL(state.exam.platformBaseUrl).origin && target.pathname.startsWith('/fs/');
+  } catch { return false; }
+}
+
 function renderBrowserTabs() {
   const list = $('examBrowserTabList');
-  const fragment = document.createDocumentFragment();
+  const currentItems = new Set();
   for (const tab of state.browserTabs) {
-    const item = document.createElement('div');
-    item.className = 'examBrowserTab';
-    const select = document.createElement('button');
-    select.type = 'button';
-    select.setAttribute('role', 'tab');
+    if (!tab.controls) {
+      const item = document.createElement('div');
+      item.className = 'examBrowserTab';
+      const select = document.createElement('button');
+      select.type = 'button';
+      select.setAttribute('role', 'tab');
+      select.addEventListener('click', () => void activateBrowserTab(tab));
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.textContent = '×';
+      close.addEventListener('click', () => closeBrowserTab(tab));
+      item.append(select, close);
+      tab.controls = { item, select, close };
+      list.append(item);
+    }
+    const { item, select, close } = tab.controls;
+    currentItems.add(item);
     select.setAttribute('aria-selected', String(tab === state.activeBrowserTab));
-    select.textContent = tab.label;
+    if (select.textContent !== tab.label) select.textContent = tab.label;
     select.title = tab.label;
-    select.addEventListener('click', () => void activateBrowserTab(tab));
-    const close = document.createElement('button');
-    close.type = 'button';
-    close.textContent = '×';
     close.setAttribute('aria-label', `关闭 ${tab.label}`);
     close.disabled = state.browserTabs.length === 1;
-    close.addEventListener('click', () => closeBrowserTab(tab));
-    item.append(select, close);
-    fragment.append(item);
   }
-  list.replaceChildren(fragment);
+  for (const item of Array.from(list.children)) {
+    if (!currentItems.has(item)) item.remove();
+  }
   $('examBrowserNewTab').disabled = state.browserTabs.length >= 16;
   $('examBrowserDuplicateTab').disabled = state.browserTabs.length >= 16;
 }
 
 function updateBrowserTabLocation(tab, url, label) {
   if (!url || url === 'about:blank' || !browserNavigationAllowed(url)) return;
+  // The main process sends the stable competition address once the redirect
+  // is verified. Signed storage URLs cannot be loaded on their own.
+  if (isElectronHydroPdfStorage(tab.view, url)) return;
   tab.url = url;
   if (tab.history[tab.historyIndex] !== url) {
     tab.history.splice(tab.historyIndex + 1, Infinity, url);
@@ -3057,7 +3081,7 @@ async function activateBrowserTab(tab) {
   }
   updateBrowserAddress(tab.url);
   renderBrowserTabs();
-  if (!tab.loaded || singleGuest) await loadBrowserTab(tab);
+  if (singleGuest || !tab.loaded && !tab.loading) await loadBrowserTab(tab);
   if (state.activeBrowserTab === tab) {
     tab.view.focus();
     updateBrowserHistoryButtons();
@@ -3069,8 +3093,10 @@ function browserTabsAvailable() {
     && !state.loginResetting && !state.finishedScreenVisible && $('novaJudgeWaiting').classList.contains('hidden');
 }
 
-function openBrowserTab(url = contestWebsiteUrl()) {
+function openBrowserTab(url = contestWebsiteUrl(), foreground = true) {
   if (!browserTabsAvailable() || state.browserTabs.length >= 16 || !browserNavigationAllowed(url)) return;
+  const parsed = new URL(url);
+  if (!['http:', 'https:'].includes(parsed.protocol)) return;
   const original = $('ojView');
   let view = original;
   if (original.tagName === 'WEBVIEW') {
@@ -3081,11 +3107,14 @@ function openBrowserTab(url = contestWebsiteUrl()) {
     installWebviewGuards(view);
     original.after(view);
   }
-  const parsed = new URL(url);
   const label = parsed.href === contestWebsiteUrl() ? '比赛主页' : parsed.hostname;
   const tab = { view, url, label, loaded: false, history: [url], historyIndex: 0 };
   state.browserTabs.push(tab);
-  void activateBrowserTab(tab);
+  if (foreground || !state.activeBrowserTab) void activateBrowserTab(tab);
+  else {
+    renderBrowserTabs();
+    if (view.tagName === 'WEBVIEW') void loadBrowserTab(tab);
+  }
 }
 
 function closeBrowserTab(tab = state.activeBrowserTab, fromPolicy = false) {
@@ -3093,6 +3122,10 @@ function closeBrowserTab(tab = state.activeBrowserTab, fromPolicy = false) {
   const index = state.browserTabs.indexOf(tab);
   if (index < 0) return;
   state.browserTabs.splice(index, 1);
+  if (!fromPolicy && browserNavigationAllowed(tab.url)) {
+    state.closedBrowserTabs.push(tab.url);
+    if (state.closedBrowserTabs.length > 16) state.closedBrowserTabs.shift();
+  }
   if (tab.view !== $('ojView')) tab.view.remove();
   else if (tab.view.tagName === 'WEBVIEW' && tab.view.getURL?.() !== 'about:blank') {
     tab.view.classList.add('hidden');
@@ -3117,17 +3150,38 @@ function closeBrowserTab(tab = state.activeBrowserTab, fromPolicy = false) {
 function resetBrowserTabs() {
   for (const tab of state.browserTabs) if (tab.view !== $('ojView')) tab.view.remove();
   state.browserTabs = [];
+  state.closedBrowserTabs = [];
   state.activeBrowserTab = null;
   renderBrowserTabs();
 }
 
-window.proctorApi.onExamBrowserAction?.(({ action, url }) => {
+window.proctorApi.onExamBrowserAction?.(({ action, url, guestId }) => {
   if (!browserTabsAvailable()) return;
   if (action === 'open') openBrowserTab(url);
+  else if (action === 'open-background') openBrowserTab(url, false);
+  else if (action === 'page-location' || action === 'page-blocked') {
+    const tab = state.browserTabs.find(item => {
+      try { return item.view.getWebContentsId?.() === guestId; } catch { return false; }
+    });
+    if (tab && action === 'page-blocked') closeBrowserTab(tab, true);
+    else if (tab) updateBrowserTabLocation(tab, url);
+  }
   else if (action === 'new') openBrowserTab();
+  else if (action === 'reopen' && state.browserTabs.length < 16) {
+    while (state.closedBrowserTabs.length) {
+      const address = state.closedBrowserTabs.pop();
+      if (!browserNavigationAllowed(address)) continue;
+      openBrowserTab(address);
+      break;
+    }
+  }
   else if (action === 'duplicate') openBrowserTab(url || state.activeBrowserTab?.url);
   else if (action === 'close') closeBrowserTab();
   else if (action === 'back' || action === 'forward') navigateContestHistory(action);
+  else if (action === 'select') {
+    const tab = url === '9' ? state.browserTabs.at(-1) : state.browserTabs[Number(url) - 1];
+    if (tab) void activateBrowserTab(tab);
+  }
   else if (action === 'next-tab' || action === 'previous-tab') {
     const index = state.browserTabs.indexOf(state.activeBrowserTab);
     const count = state.browserTabs.length;
@@ -3338,7 +3392,8 @@ function startClock() {
           digits.forEach((digit, index) => text(digit, String(values[index]).padStart(2, '0')));
           previousSeconds = remaining;
         } else if (remaining === 0) {
-          text(waiting, now >= Date.parse(state.exam.endAt) ? '考试已结束' : '已到开考时间，请确认开始考试');
+          text(waiting, now >= Date.parse(state.exam.endAt) ? '考试已结束'
+            : state.browserLogin?.target ? '已到开考时间，请确认开始考试' : '已到开考时间，正在等待答题平台登录');
         }
         const disabled = !canStartBrowserExam(now);
         if (start.disabled !== disabled) start.disabled = disabled;
@@ -3381,6 +3436,7 @@ function startClock() {
 
 function canStartBrowserExam(now = examServerNow()) {
   return isBrowserExam() && state.session?.status === 'APPROVED' && !state.session.startedAt &&
+    Boolean(state.browserLogin?.target) &&
     !state.session.lockdown && !state.sessionRevoked && !state.finishedScreenVisible && !state.startingExamSession &&
     now >= Date.parse(state.exam.startAt) && now < Date.parse(state.exam.endAt);
 }

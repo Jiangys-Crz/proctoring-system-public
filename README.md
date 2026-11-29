@@ -27,7 +27,7 @@
 
 - `apps/web`：Next.js 全栈网页端与服务器 API，数据库使用 MySQL + Prisma。
 - `apps/client-web`：独立考生网页端（默认端口 `4032`），完整替代微信小程序并通过 WHIP 推送第二机位视频。
-- `apps/desktop`：Windows/macOS 桌面监考客户端，基于 Electron 22，兼容 Windows 7 到 Windows 11。
+- `apps/desktop`：Windows/macOS 桌面监考客户端，默认使用 Electron 22 和 Chromium 108，保留旧版 Windows 兼容性。
 - `apps/miniprogram`：原微信小程序实现，保留用于兼容；新部署优先使用 `apps/client-web`。
 - `hydro-plugin/cwnupaa-proctor-auth`：Hydro 浏览器监考与比赛信息同步插件。XCPC CCS 在独立 `hydro-ccs-api` 仓库维护，监考仅通过 HTTP 消费；不会自动修改旁边的 Hydro 工作区。
 - `packages/shared`：三端共享枚举、类型和校验 schema。
@@ -677,31 +677,30 @@ module.exports = {
 
 | 平台 | 架构与运行时 | 命令 |
 | --- | --- | --- |
-| Windows 7 SP1 至 Windows 11 | x86 与 x64 统一 NSIS 安装包，wxWidgets + WebView2 109.0.1518.140 | 按 [Windows 构建说明](apps/desktop/wx/README.md) 准备固定版并构建两个架构，然后运行 `pnpm dist:desktop:win` |
-| macOS 14 及以上 | wxWidgets + 系统 WKWebView，Apple Silicon arm64 和 Intel x64 各一个 DMG | 按 [macOS 构建说明](apps/desktop/wx/README.md#macos-wkwebview) 准备依赖后运行 `pnpm dist:desktop:mac` |
+| Windows 7 SP1 至 Windows 11 | Electron 22，x86 与 x64 统一 NSIS 安装包 | `pnpm dist:desktop:win` |
+| macOS | Electron 22，Apple Silicon arm64 和 Intel x64 各一个 DMG | 在 macOS 上运行 `pnpm dist:desktop:mac` |
 
-Windows 安装包输出到 `apps/desktop/release/wx-webview2-109/`。Mac 安装包默认输出到 `apps/desktop/release/wx-wkwebview/`，文件名分别包含 `mac-arm64` 和 `mac-x64`。需要单独重打某个 Mac 架构时使用 `pnpm --filter @cwnupaa/proctor-desktop dist:mac:arm64` 或 `pnpm --filter @cwnupaa/proctor-desktop dist:mac:x64`。
+安装包默认输出到 `apps/desktop/release/unified/`。需要单独重打某个 Mac 架构时使用 `pnpm --filter @cwnupaa/proctor-desktop dist:mac:arm64` 或 `pnpm --filter @cwnupaa/proctor-desktop dist:mac:x64`。可以用 `PROCTOR_DESKTOP_RELEASE_DIR` 指定输出目录。Electron 22 已结束上游维护，Windows ARM64 没有原生安装包。
 
 ### 发布到网站下载入口
 
-Windows wxWidgets 安装包通过原发布 API 上传和发布，标记 `runtime=wx-webview2-109`。两个 Mac DMG 分别选择后台发布列表中的 Intel 和 Apple Silicon WKWebView 条目，发布 API 使用 `runtime=wx-wkwebview`。各架构用同一个文件作为安装包和更新包，版本号取自客户端的 `package.json`。
+后台为 Windows 兼容包、Intel Mac 和 Apple Silicon Mac 分别提供 Electron 发布入口。调用发布 API 时使用 `windows`、`mac-x64`、`mac-arm64`，省略 `runtime`。各架构用同一个文件作为安装包和更新包，版本号取自客户端的 `package.json`。已安装 wxWidgets 版的考生需要先完全退出客户端，再使用对应平台的 Electron 安装包切换。
 
 ### macOS 安装
 
-1. 打开 DMG。
-2. 将 `程序设计算法协会监考客户端.app` 拖入 Applications。
+1. 打开 DMG 并启动其中的客户端。
+2. 选择“安装并重新打开”，然后从“应用程序”启动。
 3. 首次启动时授予：
    - 摄像头权限
    - 麦克风权限
    - 屏幕录制权限
    - 辅助功能权限，活动窗口检测需要
-4. 如果未签名，macOS Gatekeeper 会拦截，需要右键打开或在系统设置中允许。
 
-生产分发必须做 Developer ID 签名和 notarization。
+正式分发时，使用 `PROCTOR_MAC_SIGN_IDENTITY` 指定 Developer ID Application 身份，并用 `APPLE_KEYCHAIN_PROFILE` 提供 Apple 公证凭据。默认构建使用临时签名，应用更新后可能需要重新授予系统权限。
 
 ### Windows 安装
 
-1. 运行 `proctor-<版本>-unified-wx-webview2-109-setup.exe`。
+1. 运行 `proctor-<版本>-unified-windows-setup.exe`。
 2. 安装器配置为 per-machine，需要管理员权限。客户端在创建页面前检查实际进程权限，未提权时显示“申请管理员权限”，通过 Windows 系统授权窗口重新启动；取消后可重试或关闭。已取得管理员权限的进程不会重复请求授权，账号名称（包括 `Administrator`）不作为判断依据。
 3. 首次运行时允许屏幕采集。电脑前置摄像头和麦克风均为可选项：即使考室已启用前置摄像头，也仅在设备可用且授权成功时显示画面并推流；麦克风可用时采集声音。设备缺失、未授权或采集失败时跳过，不阻止正式考试和系统测试的登录、重新配对或开考，不因缺少前置画面产生摄像头异常告警。系统测试仍须通过屏幕和手机第二机位推流检测。前置摄像头可选需配套更新后台服务；麦克风可选从桌面客户端 1.0.17 起生效，已有考室配置无需迁移。
 4. 客户端仅检测并上报非白名单进程，不会强制关闭本机其他软件。

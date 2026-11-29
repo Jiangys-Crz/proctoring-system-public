@@ -211,8 +211,8 @@ export async function getDesktopUpdaterReleases(channel: DesktopChannel, runtime
     return compatible.map(release => publicRelease(release, channel));
   }
 
-  // The old Windows updater only recognizes the original unified target and
-  // reads its manifest and feed without any architecture information.
+  // The Electron updater requests the unified target without a runtime. Keep
+  // older migration packages available until an equal or newer Electron build.
   const byTarget = new Map<DesktopTarget, PublishedRelease>();
   for (const release of published) {
     if (isSplitWindowsDesktopTarget(release.target) || (target && release.target !== target)) continue;
@@ -220,7 +220,7 @@ export async function getDesktopUpdaterReleases(channel: DesktopChannel, runtime
       || compareReleaseVersions(release.version, nativeMigrationVersion) < 0)) continue;
     const previous = byTarget.get(release.target);
     const comparison = previous ? compareReleaseVersions(release.version, previous.version) : 1;
-    if (comparison > 0 || comparison === 0 && release.runtime) byTarget.set(release.target, release);
+    if (comparison > 0 || comparison === 0 && !release.runtime) byTarget.set(release.target, release);
   }
   return [...byTarget.values()].map(release => publicRelease(release, channel));
 }

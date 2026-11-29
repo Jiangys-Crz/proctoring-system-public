@@ -151,7 +151,7 @@ export interface ProctorApi {
   stopRtmpPipes(): Promise<void>;
   stopRtmpStreams(): Promise<void>;
   onRefreshShortcut(callback: () => void): () => void;
-  onExamBrowserAction(callback: (event: { action: string; url?: string }) => void): () => void;
+  onExamBrowserAction(callback: (event: { action: string; url?: string; guestId?: number }) => void): () => void;
 }
 
 export interface RendererRecoveryState {

@@ -45,7 +45,7 @@ test('missing elevation helpers report a visible error and offer retry or exit',
     status: async () => 'standard', relaunch: async () => 'failed',
   }), false);
   assert.equal(prompts.length, 2);
-  assert.match(prompts[1].message, /组件未能启动/);
+  assert.match(prompts[1].message, /未能打开管理员授权窗口/);
 });
 
 test('elevated replacement can own the instance lock; cancelled or failed launches restore it', async () => {

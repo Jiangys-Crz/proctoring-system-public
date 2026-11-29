@@ -1,13 +1,17 @@
 import { appendFileSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { release as osRelease } from 'node:os';
 import path from 'node:path';
 import type { App } from 'electron';
 
-export function configureWindowsRendering(runtime: Pick<App, 'disableHardwareAcceleration' | 'commandLine'> & Partial<Pick<App, 'getPath'>>, platform = process.platform) {
+export function configureWindowsRendering(runtime: Pick<App, 'disableHardwareAcceleration' | 'commandLine'> & Partial<Pick<App, 'getPath'>>, platform = process.platform, release = osRelease()) {
   if (platform !== 'win32') return;
   // Apply before app readiness or any BrowserWindow. Old Windows graphics
-  // drivers can crash Chromium before the login page has painted.
-  runtime.disableHardwareAcceleration();
-  runtime.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
+  // drivers use software, while Chromium can select a renderer on Windows 10+.
+  const major = Number(/^([0-9]+)\./.exec(release)?.[1]);
+  if (!(major >= 10) || process.env.PROCTOR_DISABLE_GPU === '1') {
+    runtime.disableHardwareAcceleration();
+    runtime.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
+  }
   try {
     if (!runtime.getPath) return;
     const directory = path.join(runtime.getPath('userData'), 'logs');

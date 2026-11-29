@@ -68,7 +68,7 @@ const api: ProctorApi = {
     return () => ipcRenderer.removeListener('browser:refresh-shortcut', listener);
   },
   onExamBrowserAction: callback => {
-    const listener = (_event: Electron.IpcRendererEvent, action: { action: string; url?: string }) => callback(action);
+    const listener = (_event: Electron.IpcRendererEvent, action: Parameters<typeof callback>[0]) => callback(action);
     ipcRenderer.on('browser:tab-action', listener);
     return () => ipcRenderer.removeListener('browser:tab-action', listener);
   }

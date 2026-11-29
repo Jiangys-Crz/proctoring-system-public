@@ -247,6 +247,17 @@ test('Electron update checks resolve published 2.0.0 installers for their platfo
     assert.equal((await f.lib.getDesktopReleases()).find((item: any) => item.target === target).installer.id, legacy.id);
     assert.equal((await f.lib.getDesktopReleases(undefined, runtime, false)).find((item: any) => item.target === target).installer.id, native.id);
     assert.equal((await download(f, legacy.id + '.' + extension)).status, 200);
+
+    const electron = await f.lib.uploadDesktopArtifact(uploadRequest(bytes, target, 'public', native.version), 'admin');
+    await f.lib.publishDesktopRelease(publish(electron));
+    const restored = await manifest.GET(new Request('http://localhost/api/desktop/releases?channel=public'));
+    const active = (await restored.json()).data.find((item: any) => item.target === target);
+    assert.equal(active.installer.id, electron.id);
+    assert.equal((await f.lib.getDesktopUpdaterReleases('public', runtime, false)).find((item: { target: string }) => item.target === target)?.installer.id, native.id);
+    const metadata = await updates.GET(new Request('http://localhost' + active.feedUrl + feed), {
+      params: Promise.resolve({ channel: 'public', target, filename: feed }),
+    });
+    assert.deepEqual((await metadata.json()).files, [{ url: active.update.url, sha512: electron.sha512, size: electron.size }]);
   }
 });
 
