@@ -2,7 +2,7 @@
 
 import { formatScore } from '@cwnupaa/proctor-shared';
 
-import { browserExamPlatformName, isBrowserExam, type ExamPlatform } from '@cwnupaa/proctor-shared';
+import { browserExamPlatformName, isBrowserExam, NATIVE_CONTEST_RULES, type ExamPlatform } from '@cwnupaa/proctor-shared';
 import { HydroBrowserFields } from './HydroBrowserFields';
 import { ExamBrowserPolicyPanel } from './ExamBrowserPolicyPanel';
 
@@ -608,6 +608,7 @@ export function ExamDetailClient({
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [monitorSound, setMonitorSound] = useState(true);
   const [examForm, setExamForm] = useState<Exam | null>(null);
+  const legacyRule = examForm !== null && !NATIVE_CONTEST_RULES.some(rule => rule === examForm.contestRule);
   const [examFormDirty, setExamFormDirty] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [loadedAlertVideoIds, setLoadedAlertVideoIds] = useState<string[]>([]);
@@ -1417,7 +1418,7 @@ export function ExamDetailClient({
           ...(examForm.platform === 'NOVAJUDGE' ? { platformBaseUrl: examForm.platformBaseUrl, platformContestId: examForm.platformContestId, novaJudgeTimezone: examForm.novaJudgeTimezone, ...(examForm.novaJudgeApiKey?.trim() ? { novaJudgeApiKey: examForm.novaJudgeApiKey.trim() } : {}) } : examForm.platform === 'HYDRO_BROWSER' ? { platformBaseUrl: examForm.platformBaseUrl, platformContestId: examForm.platformContestId, ...(examForm.hydroBrowserApiKey?.trim() ? { hydroBrowserApiKey: examForm.hydroBrowserApiKey.trim() } : {}), ...(examForm.hydroBrowserEventFeedApiKey?.trim() ? { hydroBrowserEventFeedApiKey: examForm.hydroBrowserEventFeedApiKey.trim() } : {}) } : {}),
           contestType: examForm.contestType,
           teamAccountMode: examForm.teamAccountMode,
-          contestRule: examForm.contestRule,
+          ...(!legacyRule ? { contestRule: examForm.contestRule } : {}),
           flexible: examForm.flexible,
           scoreboardFrozenAt: examForm.scoreboardFrozenAt,
           showTestCaseCount: examForm.showTestCaseCount,
@@ -2170,17 +2171,13 @@ export function ExamDetailClient({
                     {examForm.platform === 'NOVAJUDGE' || ['XCPC', 'GPLT'].includes(examForm.contestRule) ? <option value="TEAM">团队赛</option> : null}
                   </select>
                 </label>
-                <label>
+                {examForm.platform === 'HYDRO' ? <label>
                   赛制
-                  <select value={examForm.contestRule} disabled={examForm.platform === 'NOVAJUDGE'} onChange={(event) => { const contestRule = event.target.value as Exam['contestRule']; updateExamForm({ ...examForm, contestRule, flexible: contestRule !== 'XCPC' && examForm.flexible, showTestCaseCount: contestRule === 'KS' || examForm.showTestCaseCount, showObjectiveScore: contestRule === 'KS' ? false : examForm.showObjectiveScore, ...(contestRule === 'GPLT' ? { contestType: 'TEAM', teamAccountMode: 'MEMBER_ACCOUNTS', leaderOnlySubmission: false } : {}) }); }}>
-                    <option value="LANQIAO">LANQIAO</option>
-                    <option value="GPLT">GPLT</option>
-                    <option value="XCPC">XCPC</option>
-                    <option value="IOI">IOI</option>
-                    <option value="OI">OI</option>
-                    <option value="KS">KS</option>
+                  <select value={examForm.contestRule} onChange={(event) => { const contestRule = event.target.value as Exam['contestRule']; updateExamForm({ ...examForm, contestRule, flexible: contestRule !== 'XCPC' && examForm.flexible }); }}>
+                    {legacyRule ? <option value={examForm.contestRule} disabled>{examForm.contestRule}（历史赛制）</option> : null}
+                    {NATIVE_CONTEST_RULES.map(rule => <option value={rule} key={rule}>{rule}</option>)}
                   </select>
-                </label></> : null}
+                </label> : null}</> : null}
                 {examForm.platform !== 'HYDRO_BROWSER' && examForm.contestType === 'TEAM' ? <label>团队账号方式<select value={examForm.teamAccountMode} disabled={examForm.platform !== 'NOVAJUDGE' && examForm.contestRule === 'GPLT'} onChange={(event) => updateExamForm({ ...examForm, teamAccountMode: event.target.value as 'MEMBER_ACCOUNTS' | 'TEAM_ACCOUNT' })}><option value="MEMBER_ACCOUNTS">每名成员一个账号</option>{examForm.platform === 'NOVAJUDGE' || examForm.contestRule !== 'GPLT' ? <option value="TEAM_ACCOUNT">全队共用一个账号</option> : null}</select></label> : null}
                 <label>
                   开始时间

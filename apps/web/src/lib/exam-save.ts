@@ -1,17 +1,19 @@
-import { isBrowserExam, type CreateExamInput } from '@cwnupaa/proctor-shared';
+import { ContestRuleSchema, isBrowserExam } from '@cwnupaa/proctor-shared';
 import type { ReactionLogoMatchBy } from '@prisma/client';
 import { nativeExamProblem, NativeProblemError } from './native-problems';
 import { nextExamCode } from './exam-code';
 import { prisma } from './db';
 import { getHydroSettings } from './settings';
-import { assertHydroBrowserOriginKey, assertNovaJudgeOriginKey, ExamSettingsError, normalizeExamSettings, sameUrlOrigin } from './exam-settings';
+import { assertHydroBrowserOriginKey, assertNovaJudgeOriginKey, ExamSettingsError, normalizeExamSettings, sameUrlOrigin, type ExamSettingsInput } from './exam-settings';
 import { enableHydroBrowserContest, hydroBrowserConnection } from './hydro-browser';
 import { revokeInvalidContestLiveSchedule } from './contest-live-config';
 import { removeContestLiveConnections } from './contest-live-media';
 import { candidateLoginOpensAt } from './contest-rules';
 
-export async function saveExam(input: CreateExamInput & { reactionLogoMatchBy?: ReactionLogoMatchBy }, userId: string, examId?: string, suppliedNovaJudgeKey?: string | null, suppliedHydroBrowserKey?: string | null, suppliedHydroBrowserEventFeedKey?: string | null, expectedUpdatedAt?: Date) {
+export async function saveExam(input: ExamSettingsInput & { reactionLogoMatchBy?: ReactionLogoMatchBy }, userId: string, examId?: string, suppliedNovaJudgeKey?: string | null, suppliedHydroBrowserKey?: string | null, suppliedHydroBrowserEventFeedKey?: string | null, expectedUpdatedAt?: Date) {
   const { administratorIds, problemIds, scoreboardFrozenAt: _frozen, ...fields } = input;
+  const nativeRule = ContestRuleSchema.safeParse(input.contestRule).success;
+  if (!examId && !nativeRule) throw new ExamSettingsError('新考试仅支持 OI、IOI、GPLT 和 XCPC 赛制');
   const settings = normalizeExamSettings(input);
   const browser = isBrowserExam(input.platform);
   const hydro = input.platform === 'HYDRO_BROWSER' ? await getHydroSettings() : null;
@@ -39,6 +41,10 @@ export async function saveExam(input: CreateExamInput & { reactionLogoMatchBy?: 
     let enableHydro = !examId && input.platform === 'HYDRO_BROWSER';
     if (examId) {
       await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${examId} FOR UPDATE`;
+      if (!nativeRule) {
+        const { contestRule } = await tx.exam.findUniqueOrThrow({ where: { id: examId }, select: { contestRule: true } });
+        if (contestRule !== input.contestRule) throw new ExamSettingsError('历史赛制仅适用于原有考试');
+      }
       if (browser) {
         const current = await tx.exam.findUniqueOrThrow({ where: { id: examId } });
         if (expectedUpdatedAt && +current.updatedAt !== +expectedUpdatedAt) {

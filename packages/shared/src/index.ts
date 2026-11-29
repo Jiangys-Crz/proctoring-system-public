@@ -21,8 +21,8 @@ export type ContestType = z.infer<typeof ContestTypeSchema>;
 export const TeamAccountModeSchema = z.enum(['MEMBER_ACCOUNTS', 'TEAM_ACCOUNT']);
 export type TeamAccountMode = z.infer<typeof TeamAccountModeSchema>;
 
-// Old ACM payloads normalize to XCPC; newly exposed rules have six values only.
-export const ContestRuleSchema = z.preprocess(value => value === 'ACM' ? 'XCPC' : value, z.enum(['LANQIAO', 'GPLT', 'XCPC', 'IOI', 'OI', 'KS']));
+export const NATIVE_CONTEST_RULES = ['OI', 'IOI', 'GPLT', 'XCPC'] as const;
+export const ContestRuleSchema = z.enum(NATIVE_CONTEST_RULES);
 export type ContestRule = z.infer<typeof ContestRuleSchema>;
 
 export const CandidateStatusSchema = z.enum([

@@ -1,6 +1,6 @@
 'use client';
 
-import type { ExamPlatform } from '@cwnupaa/proctor-shared';
+import { NATIVE_CONTEST_RULES, type ExamPlatform } from '@cwnupaa/proctor-shared';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { ArrowRight, CalendarDays, Clock3, LoaderCircle, Plus, RefreshCw, Search, Users } from 'lucide-react';
@@ -13,8 +13,7 @@ interface ExamSummary {
   _count?: { candidates: number };
 }
 const ruleLabels = { GPLT: 'GPLT', XCPC: 'XCPC', LANQIAO: 'LANQIAO', ACM: 'XCPC', OI: 'OI', IOI: 'IOI', KS: 'KS' };
-const rules = [...new Set(Object.values(ruleLabels))];
-const platformLabels = { HYDRO: 'Hydro', NOVAJUDGE: 'NovaJudge', HYDRO_BROWSER: 'HydroOJ 浏览器' };
+const platformLabels = { HYDRO: '本平台答题', NOVAJUDGE: 'NovaJudge', HYDRO_BROWSER: 'HydroOJ 浏览器' };
 const statusLabels = { upcoming: '未开始', ongoing: '进行中', ended: '已结束' };
 type ExamStatus = keyof typeof statusLabels;
 
@@ -54,9 +53,9 @@ export function ExamsPageClient({ role }: { role: 'ADMIN' | 'SUPER_ADMIN' }) {
   return <div className="grid management-page exam-publish-page">
     <div className="card management-toolbar">
       <div className="exam-list-filters">
-        <select aria-label="考试类型" value={rule} onChange={event => setRule(event.target.value)}>
-          <option value="">全部类型</option>
-          {rules.map(value => <option key={value}>{value}</option>)}
+        <select aria-label="考试赛制" value={rule} onChange={event => setRule(event.target.value)}>
+          <option value="">全部赛制</option>
+          {NATIVE_CONTEST_RULES.map(value => <option key={value}>{value}</option>)}
         </select>
         <select aria-label="考试平台" value={platform} onChange={event => setPlatform(event.target.value)}>
           <option value="">全部平台</option>

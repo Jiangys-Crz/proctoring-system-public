@@ -27,18 +27,18 @@ async function main() {
       : { id: 'qa-record', status: 1, score: 100, testCases: [{ status: 1 }], time: 1, memory: 1, judgeAt: new Date().toISOString() };
     return Response.json({ ok: true, data });
   };
-  const input = CreateExamSchema.parse({ name: marker, startAt: '2099-12-29T23:30:00Z', latestStartAt: '2099-12-29T23:30:00Z', endAt: '2100-01-01', durationMinutes: 120, contestRule: 'KS', platform: 'HYDRO', contestType: 'INDIVIDUAL', administratorIds: [manager.id], problemIds: ['1', '2'], allowedLanguages: ['cpp'], allowPrint: true, rules: '# QA rules' });
+  const input = CreateExamSchema.parse({ name: marker, startAt: '2099-12-29T23:30:00Z', latestStartAt: '2099-12-29T23:30:00Z', endAt: '2100-01-01', durationMinutes: 120, contestRule: 'IOI', platform: 'HYDRO', contestType: 'INDIVIDUAL', administratorIds: [manager.id], problemIds: ['1', '2'], allowedLanguages: ['cpp'], allowPrint: true, rules: '# QA rules' });
   const exams = await Promise.all(Array.from({ length: 4 }, async () => {
     const exam = await saveExam(input, creator.id); examIds.push(exam.id); return exam;
   }));
   assert.equal(new Set(exams.map(exam => exam.examCode)).size, 4);
   assert.ok(exams.every(exam => /^20991230\d{2}$/.test(exam.examCode)));
   assert.equal(examCodeDate(new Date('2026-09-27T16:00:00Z')), '20260928');
-  const exam = exams[0];
+  const exam = await prisma.exam.update({ where: { id: exams[0].id }, data: { contestRule: 'KS' } });
   assert.equal(exam.saveFullRecording, false);
   assert.equal(await canManageExam(manager, exam.id), true);
   assert.equal(await canManageExam(stranger, exam.id), false);
-  const changed = await saveExam({ ...input, saveFullRecording: true, name: `${marker} edited`, startAt: new Date('2099-12-31'), latestStartAt: new Date('2099-12-31'), problemIds: ['2', '1'] }, manager.id, exam.id);
+  const changed = await saveExam({ ...input, contestRule: exam.contestRule, saveFullRecording: true, name: `${marker} edited`, startAt: new Date('2099-12-31'), latestStartAt: new Date('2099-12-31'), problemIds: ['2', '1'] }, manager.id, exam.id);
   assert.equal(changed.saveFullRecording, true);
   assert.equal(changed.examCode, exam.examCode);
   assert.deepEqual(changed.allowedLanguages, ['cpp']);

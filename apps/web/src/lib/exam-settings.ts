@@ -1,4 +1,5 @@
 import { browserExamPlatformName, isBrowserExam, type CreateExamInput } from '@cwnupaa/proctor-shared';
+import type { ContestRule } from '@prisma/client';
 import { isXcpcRule, normalizeContestFormat } from './contest-format';
 import { novaJudgeOrigin, novaJudgeContestId } from './novajudge';
 import { hydroBrowserTarget } from './hydro-browser';
@@ -23,8 +24,10 @@ export function assertHydroBrowserOriginKey(currentBaseUrl: string, nextBaseUrl:
   if (!sameUrlOrigin(currentBaseUrl, nextBaseUrl)) throw new ExamSettingsError('更换 HydroOJ 站点时，请填写该站点的监考插件 API-Key');
 }
 
+export type ExamSettingsInput = Omit<CreateExamInput, 'contestRule'> & { contestRule: ContestRule };
+
 // Both creation and editing calculate authoritative times on the server.
-export function normalizeExamSettings(input: Omit<CreateExamInput, 'contestRule'> & { contestRule: CreateExamInput['contestRule'] | 'ACM' }) {
+export function normalizeExamSettings(input: ExamSettingsInput) {
   const nova = input.platform === 'NOVAJUDGE';
   const browser = isBrowserExam(input.platform);
   let platformBaseUrl: string | undefined;

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { CreateExamSchema } from '@cwnupaa/proctor-shared';
-import { Prisma, ReactionLogoMatchBy } from '@prisma/client';
+import { ContestRule, Prisma, ReactionLogoMatchBy } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { AuthError, requireUser } from '@/lib/auth';
 import { canAccessExam, canManageExam } from '@/lib/permissions';
@@ -10,7 +10,10 @@ import { ExamSettingsError, normalizeExamSettings } from '@/lib/exam-settings';
 import { options, fail, ok, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 import { publicDto, PUBLIC_USER_SELECT } from '@/lib/public-dto';
 
-const EditableExamSchema = CreateExamSchema.extend({ reactionLogoMatchBy: z.enum(ReactionLogoMatchBy).optional() });
+const EditableExamSchema = CreateExamSchema.extend({
+  contestRule: z.enum(ContestRule).default('IOI'),
+  reactionLogoMatchBy: z.enum(ReactionLogoMatchBy).optional(),
+});
 const PatchExamSchema = z.record(z.string(), z.unknown()).transform(raw => {
   const parsed = EditableExamSchema.partial().parse(raw);
   // Zod defaults must not overwrite fields omitted from a PATCH request.
@@ -66,7 +69,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     const current = await prisma.exam.findUnique({ where: { id } });
     if (!current) return fail('考试不存在', 404);
     if (input.platform && input.platform !== current.platform) return fail('已创建考试不能切换答题平台，请另行发布考试', 400);
-    const merged = CreateExamSchema.parse({ ...current, ...input,
+    const merged = EditableExamSchema.parse({ ...current, ...input,
       hydroBrowserApiKey: input.hydroBrowserApiKey?.trim() || current.hydroBrowserApiKey,
       hydroBrowserEventFeedApiKey: input.hydroBrowserEventFeedApiKey?.trim() || current.hydroBrowserEventFeedApiKey });
     const normalized = normalizeExamSettings(merged);

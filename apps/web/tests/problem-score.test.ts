@@ -50,7 +50,7 @@ test('exam setup keeps the native revision full score and defaults to normalized
     examProblem: { findMany: async () => [], deleteMany: async () => ({}), create: async ({ data }: any) => { writes.push(data); return data; } },
   }));
   const input = CreateExamSchema.parse({ name: 'Import', startAt: '2026-11-01T07:10:00Z', latestStartAt: '2026-11-01T07:10:00Z',
-    endAt: '2026-11-01T08:40:00Z', durationMinutes: 90, platform: 'HYDRO', contestType: 'INDIVIDUAL', contestRule: 'KS', problemIds: ['9'] });
+    endAt: '2026-11-01T08:40:00Z', durationMinutes: 90, platform: 'HYDRO', contestType: 'INDIVIDUAL', contestRule: 'IOI', problemIds: ['9'] });
   await saveExam(input, 'admin', 'e');
   assert.equal(writes[0].nativeRevisionId, 'native-version');
   assert.equal(writes[0].hydroScore, 25);

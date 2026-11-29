@@ -10,12 +10,13 @@
 
 从不含 Reaction 的旧版升级，请按下方 [Reaction 完整升级流程](#novajudge-reaction-自动录像与-ccs-授权) 完成数据库迁移、生成器安装和独立 Recorder 部署。NovaJudge 的 CCS 凭据在服务端环境配置；Hydro 原生 Reaction 使用独立 `hydro-ccs-api` 的未封榜读取密钥，见 [独立 CCS 接入](docs/hydro-ccs.md)。Hydro **直播** CCS 账号在 Hydro 系统设置中填写，ICPC Live 可以直接连接，无需 CDS。完整步骤和配置模板见 [Hydro XCPC 直播与 Reaction 使用部署说明](docs/hydro-live-deployment.md)。
 
-### Hydro 功能选择与文档入口
+### 考试方式与文档入口
 
 | 使用方式 | 在哪里创建比赛、提交 | Reaction | CCS 直播数据 | 官网外榜推送 |
 | --- | --- | --- | --- | --- |
 | 本平台题库与评测（`HYDRO/local`） | 监考后台创建考试，客户端使用本平台答题页 | 支持录制、生成、导出；暂不显示前后名次 | 本次未提供此模式的 CCS | 支持，在本场「外榜推送」开启 |
 | HydroOJ（监考与浏览器）（`HYDRO_BROWSER`） | Hydro 创建原生比赛，监考考试关联其 ID，客户端打开 Hydro 题目 | 固定时间 XCPC 支持；可靠基线后的判题保存前后名次 | 支持原生固定时间 `acm`（XCPC），ICPC Live 可直连 | 支持，在同一「外榜推送」开启 |
+| NovaJudge（监考与浏览器）（`NOVAJUDGE`） | NovaJudge 创建比赛，监考考试关联比赛 ID，客户端打开 NovaJudge 题目 | 使用 NovaJudge CCS EventFeed 记录提交与判题 | 使用 NovaJudge CCS | 支持，在本场「外榜推送」开启 |
 
 - **搭建直播与 Reaction**：[完整部署、鉴权、ICPC Live/CDS、WHEP、OBS 和启动顺序](docs/hydro-live-deployment.md)。
 - **只配置录像**：[Hydro Reaction 启用步骤与名次范围](docs/reaction-hydro.md)、[MP4/ZIP 导出](docs/reaction-export.md)。
@@ -47,7 +48,7 @@ Windows 安装/更新向导会检查 Win7 SP1 的 PowerShell 5.1 环境，按需
 /contest?mock=1                         # 开赛前倒计时、规则与参考文件
 /contest?mock=1&phase=running&rule=ioi # IOI：显示分数与测试点
 /contest?mock=1&phase=running&rule=oi  # OI：只显示“已提交”
-/contest?mock=1&phase=running&rule=acm # ACM：只显示最终状态
+/contest?mock=1&phase=running&rule=acm # XCPC：只显示最终状态
 ```
 
 Mock 模式只在开发环境默认允许；生产构建需要显式设置 `NEXT_PUBLIC_PROCTOR_CONTEST_MOCK=1`。正式考试关闭此配置。
@@ -1125,20 +1126,19 @@ pnpm dist:desktop:win
 - 测试 Windows 7、Windows 10、Windows 11、macOS Intel、macOS Apple Silicon。
 - 生产安装包签名。
 
-### 考试发布、编号与 KS 赛制
+### 考试发布、编号与赛制
 
 - 考试发布页使用名称与摘要列表，点击“发布考试”或“编辑考试”进入全屏表单。比赛管理员可从考试列表编辑自己负责的考试，左侧不再单设“考试管理”。
 - 考试编号为北京时间的首次开考日期 `YYYYMMDD` 加 `01–99` 序号；数据库每日计数器在事务内分配，唯一约束防止重复。编号生成后不可修改，删除考试也不回收编号；同一日期的 99 个编号用尽后会明确报错。
 - 考生通过 10 位考试编号与考号匹配唯一考试及考生记录，密码和原有身份核验仍然保留。手机网页和小程序均传递考试编号；同时传入内部考试 ID 时，服务端验证两者一致。
-- 开始时间与时长决定统一结束时间。OI、IOI、KS 可设置最晚开始时间，个人考试按首次开始时刻计时，最晚结束时间为最晚开始时间加时长。XCPC 按统一时间计时，封榜分钟数为距结束的剩余分钟，0 表示不封榜。
-- 本平台赛制仅提供 LANQIAO、GPLT、XCPC、IOI、OI、KS；KS/OI/IOI/LANQIAO 固定个人赛，GPLT 固定团队赛且每名成员独立账号，XCPC 可选个人或团队。历史 ACM 仅兼容为 XCPC，NovaJudge 的监考接入保持原样。
+- 新建本平台考试时可选择 OI、IOI、GPLT 或 XCPC。OI 和 IOI 为个人赛，GPLT 为团队赛且每位成员使用独立账号，XCPC 支持个人赛和团队赛。HydroOJ 和 NovaJudge 浏览器考试沿用对应平台的比赛赛制。
+- 使用历史赛制的考试仍可按原规则查看和计分。
+- 本平台支持按开始时间和时长安排统一计时。OI、IOI 和 GPLT 可设置最晚开始时间，选手自首次开始时计时。XCPC 统一计时，封榜时间以比赛结束前的分钟数设置，填 0 表示不封榜。
 - 排行榜沿用协会官网 `cwnupaaweb` 的赛事榜单规则与卡片式榜单布局。XCPC 共用总榜，正式参赛、女生队伍计入名次；打星选手保留在榜单中并以 `*` 表示，不占用正式名次。先比较解题数，再比较精确累计罚时；显示罚时仍按每题整分钟计算，CE 不计错误次数。
-- GPLT 先选择“星芒初绽 / 长风破浪 / 凌霄问鼎”，再查看团队排名或个人排名；LANQIAO 独立保留赛制，先选择“C/C++程序设计 / Python程序设计 / Java软件开发”，查看个人得分榜。GPLT 每题取最高有效分并向上取整，同分比较最早取得该分数的时间，团体分为成员分数之和；LANQIAO 每题取最后一次未取消的提交并四舍五入，最后一次编译错误为 0 分，不能退回早先高分。官网外榜采用相同口径。
-- 组别选项、正式/打星/女生筛选、搜索置顶、单题色块、题目统计、奖项、导出与时间回放在管理端和考生端共用实现。GPLT/LANQIAO 按各组正式人数的 10%（至少一名）分配金奖，银奖和铜奖名额分别为金奖的两倍、三倍。排行榜不显示数据分析面板或提交详情入口。可执行 `pnpm --filter @cwnupaa/proctor-web test:leaderboards` 验证排名规则。
-- KS 编程题实时判题，考试期间仅显示通过测试点数/总数；客观题先保存提交，整场考试结束后送判。成绩按 OI 的最后一次有效提交计分，考生端不公布 KS 排行榜。
-- KS 客观题队列保存在数据库中，由 Next.js Node 服务每 15 秒处理，服务重启后继续处理；Hydro 暂不可用时保留任务并重试。生产环境需运行常驻 Node 服务（本项目 Docker 部署符合此条件）。
+- GPLT 先选择「星芒初绽 / 长风破浪 / 凌霄问鼎」，再查看团队排名或个人排名。每题取最高有效分并向上取整，同分比较最早取得该分数的时间，团队分数为成员分数之和。各组按正式参赛人数的 10% 分配金奖，至少一名。银奖和铜奖名额分别为金奖的两倍和三倍。
+- 管理端和考生端使用相同的组别与参赛身份筛选、单题统计、奖项、导出和时间回放规则。
 - “允许打印”默认为关闭，可在发布和编辑表单保存，考试数据接口会同步返回该设置。
-- 语言限制同时作用于考生端选项与服务端提交校验，取考试限制、题目限制和 Hydro 已启用语言的交集。需要同步更新 Hydro 插件，以提供 `/api/proctor/languages` 接口。
+- 本平台的编程语言取考试限制、题目限制和本机判题机已启用语言的交集。考生端按此列出语言，服务端按相同规则校验提交。
 
 更新时运行 `pnpm db:push`，命令会先为已有考试补齐编号，再更新数据库结构，不会删除已有考试。随后重启管理端、考生端及更新后的 Hydro 插件。规则测试运行 `pnpm --filter @cwnupaa/proctor-web test:exams`；数据库集成测试 `tests/exam-integration.ts` 应在测试数据库中运行，会创建并清理测试用户及考试。
 

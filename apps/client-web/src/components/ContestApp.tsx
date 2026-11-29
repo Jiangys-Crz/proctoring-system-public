@@ -329,7 +329,6 @@ function ruleName(rule: ContestRule, sourceRule?: string) {
   if (sourceRule === 'XCPC') return 'XCPC 赛制';
   if (rule === 'acm') return 'XCPC 赛制';
   if (rule === 'ks') return 'KS 赛制';
-  if (rule === 'oi') return 'IO 赛制';
   if (rule === 'ioi') return 'IOI 赛制';
   return 'OI 赛制';
 }
