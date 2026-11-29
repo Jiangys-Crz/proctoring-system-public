@@ -43,6 +43,15 @@ async function readPage(response: Response) {
   } finally { reader.releaseLock(); }
 }
 
+function hydroBoardColor(value: string | null | undefined): string | null | undefined {
+  if (value === null) return null;
+  if (typeof value !== 'string') return undefined;
+  const color = value.trim();
+  if (!color) return null;
+  if (/^#[0-9a-f]{3}$/i.test(color)) return '#' + [...color.slice(1)].map(digit => digit.repeat(2)).join('');
+  return /^#[0-9a-f]{6}$/i.test(color) ? color : undefined;
+}
+
 export async function readHydroBoardPage(exam: SourceExam, connection: { baseUrl: string; apiKey: string },
   cursor: { after: string | null; until: Date }, usernames: Set<string>, signal: AbortSignal,
   mode: 'export' | 'export-metadata' | 'broadcast' | 'revealed-broadcast' = 'export') {
@@ -80,8 +89,14 @@ export async function readHydroBoardPage(exam: SourceExam, connection: { baseUrl
     previous = row.id;
   }
   if (page.nextAfter && page.nextAfter <= (cursor.after || '')) throw new HydroBoardError('HydroOJ 外榜分页未前进');
-  const problems = page.problems.map(row => ({ display_id: row.label, title: row.title, score: row.score,
-    time_limit: Math.round(row.timeLimitMs), memory_limit: Math.round(row.memoryLimitMb) }));
+  const problems = page.problems.map(row => {
+    const color = hydroBoardColor(row.color);
+    return {
+      display_id: row.label, title: row.title, score: row.score,
+      ...(color !== undefined ? { color } : {}),
+      time_limit: Math.round(row.timeLimitMs), memory_limit: Math.round(row.memoryLimitMb),
+    };
+  });
   const inScope = (row: HydroBoardRun) => usernames.has(row.username) && +new Date(row.createdAt) >= +exam.startAt
     && +new Date(row.createdAt) < Math.min(+exam.endAt, +cursor.until);
   if (mode === 'export-metadata') {

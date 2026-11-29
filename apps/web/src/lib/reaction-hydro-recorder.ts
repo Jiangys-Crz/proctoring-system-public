@@ -64,7 +64,7 @@ export async function pollHydroReactions(exam: ConfiguredExam, signal: AbortSign
     do {
       signal.throwIfAborted();
       const rows: Prisma.ContestSubmissionGetPayload<{ select: typeof localSelect }>[] = await prisma.contestSubmission.findMany({
-        where: { examId: exam.id, createdAt: { gte: new Date(state.cutover) }, syncImported: false, ...(after ? { id: { gt: after } } : {}) },
+        where: { examId: exam.id, createdAt: { gte: new Date(state.cutover) }, isHistoricalCopy: false, ...(after ? { id: { gt: after } } : {}) },
         orderBy: { id: 'asc' }, take: 200,
         select: localSelect,
       });

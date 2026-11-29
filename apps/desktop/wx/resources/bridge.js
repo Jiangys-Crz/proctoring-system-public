@@ -72,6 +72,8 @@
     confirmPeripheralBaseline: 'security:confirmPeripheralBaseline',
     setAllowedHosts: 'browser:setAllowedHosts',
     setContestScope: 'browser:setContestScope',
+    setExamBrowserPolicy: 'browser:setExamBrowserPolicy',
+    setExamBrowserOpen: 'browser:setExamBrowserOpen',
     installNovaJudgeLogin: 'browser:installNovaJudgeLogin',
     installHydroBrowserLogin: 'browser:installHydroBrowserLogin',
     getNovaJudgeSubmitStatus: 'novajudge-submit:status',
@@ -89,7 +91,7 @@
   };
   const voidMethods = new Set([
     'saveRendererRecovery', 'rendererRecoveryComplete', 'downloadClientUpdate', 'stopWindows7ScreenCapture',
-    'quitApp', 'watchUsbEvents', 'acknowledgeUsbEvents', 'setAllowedHosts', 'setContestScope', 'retryNovaJudgeSubmit',
+    'quitApp', 'watchUsbEvents', 'acknowledgeUsbEvents', 'setAllowedHosts', 'setContestScope', 'setExamBrowserPolicy', 'setExamBrowserOpen', 'retryNovaJudgeSubmit',
     'setWindowMode', 'watchScreenControl', 'releaseScreenControl', 'stopNetworkDomainMonitor',
     'resetNetworkDomainObservations', 'stopRtmpPipes', 'stopRtmpStreams',
   ]);
@@ -108,6 +110,7 @@
   api.onClientUpdate = callback => subscribe('client-update:status', callback);
   api.onNovaJudgeSubmitStatus = callback => subscribe('novajudge-submit:status', callback);
   api.onRefreshShortcut = callback => subscribe('browser:refresh-shortcut', () => callback());
+  api.onExamBrowserAction = callback => subscribe('browser:tab-action', callback);
 
   Object.defineProperty(window, 'proctorApi', { value: Object.freeze(api) });
 })();

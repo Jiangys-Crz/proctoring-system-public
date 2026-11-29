@@ -1,8 +1,7 @@
 import type { ContestSubmission, Prisma } from '@prisma/client';
-import { digest } from './exam-federation-protocol';
+import { digest } from './json-digest';
 
-// Manual grades and transport revisions do not change the underlying judge
-// task. Compare only the judgement before retaining any node-local handles.
+// Compare the judgement separately from manual grading and judge job state.
 export const judgementSelect = {
   lang: true, status: true, statusText: true, score: true,
   totalTestCases: true, passedTestCases: true, time: true, memory: true,

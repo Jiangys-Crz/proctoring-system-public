@@ -34,7 +34,8 @@ export function novaJudgeFileUrl(value: string, scope: NovaJudgeScope) {
 export function novaJudgeInlinePdf(value: string, scope: NovaJudgeScope) {
   try {
     const url = new URL(value);
-    return url.origin === scope.origin && url.pathname === '/api/contests/' + scope.contestId + '/editorial';
+    return url.origin === scope.origin && (url.pathname === '/api/contests/' + scope.contestId + '/editorial'
+      || (/\.pdf$/i.test(url.pathname) && /^\/api\/problems\/[^/]+\/assets\/[^/]+$/.test(url.pathname)));
   } catch { return false; }
 }
 

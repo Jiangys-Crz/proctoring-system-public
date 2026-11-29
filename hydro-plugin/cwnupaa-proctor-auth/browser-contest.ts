@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
     BadRequestError, ConnectionHandler, ContestModel, ContestScoreboardHiddenError, Context, CreateError, db, ForbiddenError, Handler,
-    NotFoundError, ObjectId, param, PERM, PermissionError, PRIV, RecordModel, TokenModel, Types, UserModel,
+    NotFoundError, ObjectId, param, PERM, PermissionError, PRIV, RecordModel, StorageModel, TokenModel, Types, UserModel,
 } from 'hydrooj';
 
 const proofHeader = 'x-hydro-proctor-key';
@@ -250,7 +250,7 @@ async function issueSocketLease(handler: Handler, domainId: string, tid: ObjectI
     const binding = await browserBinding(handler, key);
     if (!binding || !await sessionIsCurrent(binding.sid, handler.user._id)) throw new ProctorBrowserRequiredError();
     const contest = await ContestModel.get(domainId, tid);
-    if (!ContestModel.isOngoing(contest) || !await protectedContests.findOne({ _id: key })) throw new ProctorBrowserRequiredError();
+    if (ContestModel.isDone(contest) || !await protectedContests.findOne({ _id: key })) throw new ProctorBrowserRequiredError();
 
     const now = Date.now();
     const cookies = socketPaths.map(path => ({ path, name: socketCookie, value: randomBytes(32).toString('base64url') }));
@@ -309,16 +309,50 @@ function domainRelativePath(handler: Handler | ConnectionHandler) {
     return handler.request.path.replace(/^\/d\/[^/]+(?=\/)/, '');
 }
 
-function inlineContestPdf(handler: Handler) {
+async function inlineContestPdf(handler: Handler) {
     const { request, response } = handler;
+    const dest = String(request.headers['sec-fetch-dest'] || '');
     if (!response.redirect || request.json || request.query.noDisposition !== '1' || !/\.pdf$/i.test(request.path)
         || (!request.headers[proofHeader] && !verifiedHttp.has(handler))
-        || !['document', 'iframe', 'frame'].includes(String(request.headers['sec-fetch-dest']))) return;
-    // Run after Hydro authorizes the attachment and signs its storage URL. Keep
-    // the frame on the contest route and let the embedded PDF consume the stream.
+        || !['document', 'iframe', 'frame', 'embed', 'object'].includes(dest)) return;
+    // Run after Hydro authorizes the attachment and signs its storage URL.
     const origin = handler.context.request.origin;
     const file = new URL(response.redirect, origin);
     if (file.origin !== origin || !file.pathname.startsWith('/fs/')) return;
+    // Stream the authorized PDF directly on the contest/problem route so
+    // WebView2/WKWebView never has to follow a 302 redirect into /fs/storage.
+    const h = handler as Handler & {
+        pdoc?: { domainId: string; docId: number };
+        tdoc?: { domainId: string; docId: ObjectId };
+        args?: { filename?: string; type?: string };
+    };
+    const filename = typeof h.args?.filename === 'string' ? h.args.filename : '';
+    let storagePath: string | null = null;
+    if (h.pdoc && filename) {
+        const fileType = request.query.type === 'testdata' ? 'testdata' : 'additional_file';
+        storagePath = `problem/${h.pdoc.domainId}/${h.pdoc.docId}/${fileType}/${filename}`;
+    } else if (h.tdoc && filename) {
+        const fileType = h.args?.type === 'public' ? 'public' : 'private';
+        storagePath = `contest/${h.tdoc.domainId}/${h.tdoc.docId}/${fileType}/${filename}`;
+    }
+    if (storagePath && StorageModel?.get) {
+        try {
+            const stream = await StorageModel.get(storagePath);
+            if (stream) {
+                const safeName = (filename || 'problem.pdf').replace(/["\\\r\n]/g, '_');
+                const utf8Name = encodeURIComponent(filename || 'problem.pdf').replace(/['()*]/g, ch => '%' + ch.charCodeAt(0).toString(16));
+                response.redirect = '';
+                response.type = 'application/pdf';
+                response.disposition = `inline; filename="${safeName}"; filename*=UTF-8''${utf8Name}`;
+                response.addHeader('Cache-Control', 'private, no-store');
+                response.body = stream;
+                return;
+            }
+        } catch {
+            // Fall back to the HTML embed wrapper below if direct streaming fails.
+        }
+    }
+    if (!['document', 'iframe', 'frame'].includes(dest)) return;
     const src = (file.pathname + file.search).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
     response.redirect = '';
     response.type = 'text/html';
@@ -427,11 +461,6 @@ export function registerBrowserContest(ctx: Context, authorize: (handler: Handle
                 return;
             }
             if (body.action !== 'bind') throw new BadRequestError('action');
-            if (ContestModel.isNotStarted(contest)) {
-                this.response.status = 409;
-                this.response.body = { ok: false, code: 'NOT_STARTED' };
-                return;
-            }
             if (ContestModel.isDone(contest)) throw new BadRequestError('HydroOJ 比赛已结束');
             const uid = this.user._id;
             const sid = this.session._id;

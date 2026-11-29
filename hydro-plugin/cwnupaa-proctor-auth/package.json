@@ -1,7 +1,7 @@
 {
   "name": "cwnupaa-proctor-auth",
-  "version": "0.4.1",
-  "description": "HydroOJ API-Key problem-bank and Judger bridge for CWNU PAA online proctoring.",
+  "version": "0.5.0",
+  "description": "HydroOJ browser examination protection and contest information API for CWNU PAA proctoring.",
   "main": "index.ts",
   "private": true,
   "peerDependencies": {

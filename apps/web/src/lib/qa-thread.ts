@@ -5,7 +5,7 @@ import { RequestParseError } from './http';
 import { effectiveEnd } from './contest-rules';
 
 export const initialQuestionMessageId = (id: string) => `qm_${createHash('sha256').update(id + ':initial').digest('hex')}`;
-export const legacyQuestionAnswerId = (id: string, origin: string | null, content: string) => `qm_${createHash('sha256').update(id + ':legacy-answer:' + (origin || '') + ':' + content).digest('hex')}`;
+export const legacyQuestionAnswerId = (id: string, content: string) => `qm_${createHash('sha256').update(id + ':legacy-answer::' + content).digest('hex')}`;
 export const legacyMessageAliasKey = (examId: string, messageId: string) => `qa-message-alias:${createHash('sha256').update(JSON.stringify([examId, messageId])).digest('hex')}`;
 export async function resolveQaMessageId(tx: Prisma.TransactionClient, examId: string, messageId: string) {
   const entry = await tx.systemSetting.findUnique({ where: { key: legacyMessageAliasKey(examId, messageId) } });
@@ -63,9 +63,6 @@ export async function qaQuestionTransaction<T>(id: string, work: (tx: Prisma.Tra
 }
 export async function ensureQuestionMessages(tx: Prisma.TransactionClient, id: string) {
   const question = await tx.examQuestion.findUniqueOrThrow({ where: { id }, include: { answeredBy: { select: { realName: true, nickname: true, username: true } } } });
-  const config = await tx.examFederation.findUnique({ where: { examId: question.examId }, select: { nodeId: true } });
-  const imported = Boolean(question.syncOriginNodeId && question.syncOriginNodeId !== config?.nodeId);
-  if (question.initialMessageId && question.syncOriginNodeId) await tx.examQuestionMessage.updateMany({ where: { id: question.initialMessageId, questionId: id, syncOriginNodeId: null }, data: { syncOriginNodeId: question.syncOriginNodeId, federationDirty: !imported } });
   if (question.initialMessageId && question.messageClock > 0n) {
     // An older server can append zero-order rows after the thread itself was
     // upgraded. A healthy parent does not imply every child was initialized.
@@ -89,32 +86,22 @@ export async function ensureQuestionMessages(tx: Prisma.TransactionClient, id: s
   const initialClock = BigInt(Math.max(1, +question.createdAt));
   if (!question.initialMessageId && !matching.length) await tx.examQuestionMessage.createMany({ data: [{
     id: initialId, threadOrder: initialClock, questionId: id, sender: 'CANDIDATE', content: question.content, createdAt: question.createdAt,
-    syncOriginNodeId: question.syncOriginNodeId, federationDirty: !imported,
   }], skipDuplicates: true });
   const initial = await tx.examQuestionMessage.findUnique({ where: { id: initialId }, select: { questionId: true, sender: true, content: true, createdAt: true, threadOrder: true } });
   if (!initial || initial.questionId !== id || initial.sender !== 'CANDIDATE' || initial.content !== question.content) throw new RequestParseError('原始提问与首问消息不一致，请核对历史记录');
-  const exported = await tx.$queryRaw<Array<{ id: string }>>`SELECT m.id FROM ExamQuestionMessage m
-    INNER JOIN ExamFederationContent c ON c.examId = ${question.examId} AND c.kind = 'message' AND c.entityId = m.id
-    WHERE m.questionId = ${id} AND m.threadOrder = 0 LIMIT 1`;
-  const exportedInitial = initial.threadOrder === 0n && await tx.examFederationContent.findUnique({
-    where: { examId_kind_entityId: { examId: question.examId, kind: 'question', entityId: id } }, select: { entityId: true },
-  });
-  if (exported.length || exportedInitial) throw new RequestParseError('历史消息顺序与同步快照不一致，请核对历史记录');
   const rootClock = initial.threadOrder || BigInt(Math.max(1, +initial.createdAt));
   const answeredClock = BigInt(Math.max(+question.createdAt, +(question.answeredAt || question.createdAt)));
   const answerClock = (answeredClock > rootClock ? answeredClock : rootClock) + 1n;
   if (question.answer) {
     const answered = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM ExamQuestionMessage
       WHERE questionId = ${id} AND sender = 'ADMIN' AND BINARY content = BINARY ${question.answer} LIMIT 1`;
-    const answerOrigin = question.answeredById && config ? config.nodeId : question.syncOriginNodeId;
-    const answerImported = Boolean(answerOrigin && answerOrigin !== config?.nodeId);
     if (!answered.length) await tx.examQuestionMessage.createMany({ data: [{
-      id: legacyQuestionAnswerId(id, answerOrigin, question.answer), questionId: id,
+      id: legacyQuestionAnswerId(id, question.answer), questionId: id,
       sender: 'ADMIN' as const, threadOrder: answerClock, content: question.answer, createdById: question.answeredById,
       // answeredAt is the teacher's reply time, not proof that the student
       // acknowledged it. Backfill must not invent a read receipt.
       creatorLabel: question.answeredByLabel || qaAuthorLabel(question.answeredBy), acknowledgedAt: null,
-      createdAt: question.answeredAt || question.createdAt, syncOriginNodeId: answerOrigin, federationDirty: !answerImported,
+      createdAt: question.answeredAt || question.createdAt,
     }], skipDuplicates: true });
   }
   // Normalize every existing legacy row too, including an admin reply that
@@ -126,8 +113,7 @@ export async function ensureQuestionMessages(tx: Prisma.TransactionClient, id: s
   const maximum = await tx.examQuestionMessage.aggregate({ where: { questionId: id }, _max: { threadOrder: true } });
   const clock = maximum._max.threadOrder && maximum._max.threadOrder > question.messageClock ? maximum._max.threadOrder : question.messageClock || 1n;
   await tx.examQuestion.update({ where: { id }, data: { initialMessageId: initialId, messageClock: clock, updatedAt: question.updatedAt } });
-  // Old reply writes did not update the question summary atomically. Derive it
-  // from the repaired thread on the source too, as receivers do on import.
+  // Derive the summary from the repaired thread.
   // Backfilling history must not make it look like a newly received reply.
   await refreshQuestionSummary(tx, id, question.updatedAt);
   return tx.examQuestion.findUniqueOrThrow({ where: { id }, include: { answeredBy: { select: { realName: true, nickname: true, username: true } } } });
@@ -153,7 +139,7 @@ export async function reconcileQuestionPublication(tx: Prisma.TransactionClient,
     ...(active ? { OR: [{ sourcePublicationId: null }, { sourcePublicationId: { not: active } }] } : {}) }, data: { withdrawn: true } });
   if (active) await tx.examAnnouncement.updateMany({ where: { sourceQuestionId: id, sourcePublicationId: active, withdrawn: true }, data: { withdrawn: false } });
 }
-/** Content URLs are kept independent of installation domains in the sync stream. */
+/** Serve stored image URLs from this installation. */
 export function localQaContent(content: string) {
   const base = (process.env.APP_BASE_URL || '').replace(/\/+$/, '');
   return content.replace(/(?<![A-Za-z0-9:/])\/api\/qa-assets\/[a-f0-9-]{36}\?key=[A-Za-z0-9_-]{43}/gi, value => base + value);

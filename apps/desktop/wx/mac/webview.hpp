@@ -35,7 +35,7 @@ void DetachView(WKWebView* view);
 void CancelFileSelection(WKWebView* view);
 void Send(WKWebView* view, const Json& message);
 void Load(WKWebView* view, std::string_view address);
-void CompileRules(WKWebView* view, const Json& rules, std::function<void(bool)> completion);
+void CompileRules(WKWebView* view, const Json& rules, std::function<void(bool)> completion, std::function<bool()> current = {});
 Json BlockExcept(const std::vector<std::string>& expressions);
 std::string UrlExpression(std::string_view url);
 } // namespace proctor

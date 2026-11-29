@@ -1,7 +1,4 @@
-import { clearRoomAssignmentPending } from '@/lib/platform-sync-room';
-import { assertCandidateCanDelete } from '@/lib/platform-sync-candidate-delete';
-import { FederationError } from '@/lib/exam-federation-protocol';
-import { assertFederationDefinitionMutable } from '@/lib/exam-federation-contract';
+import { assertCandidateCanDelete } from '@/lib/candidate-delete';
 import { mergeTeamCandidateRows } from '@/lib/candidate-import';
 import { z } from 'zod';
 import { normalizeParticipationGroup, participationOptions, isXcpcLeaderboard, isFemale } from '@cwnupaa/proctor-shared/leaderboard';
@@ -135,7 +132,7 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
     if (!(await canManageExam(user, id))) return fail('无权管理该考试的考生', 403);
     return ok(await prisma.candidate.findMany({ where: { examId: id }, orderBy: [{ teamName: 'asc' }, { memberOrder: 'asc' }, { seatNo: 'asc' }] }));
   } catch (error) {
-    if (error instanceof AuthError || error instanceof FederationError) return fail(error.message, error.status);
+    if (error instanceof AuthError) return fail(error.message, error.status);
     return fail(toErrorMessage(error), 500);
   }
 }
@@ -168,7 +165,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     const errors = validateRows(exam.contestRule, exam.contestType, exam.teamAccountMode, rows);
     if (errors.length) return fail(errors.join('；'), 400, errors);
     const result = await prisma.$transaction(async tx => {
-      await assertFederationDefinitionMutable(tx, id);
+      await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${id} FOR UPDATE`;
       const roomNames = [...new Set(importRows.map(row => clean(row.roomName)).filter((name): name is string => Boolean(name)))];
       const rooms = roomNames.length ? await tx.examRoom.findMany({ where: { examId: id, name: { in: roomNames } } }) : [];
       const roomIds = new Map(rooms.map(room => [room.name, room.id]));
@@ -202,8 +199,6 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
         for (const member of members) assignments.set(member.id, roomIds.get(roomName)!);
       }
       if (assignments.size) {
-        const assigned = await tx.candidate.findMany({ where: { examId: id, id: { in: [...assignments.keys()] } }, select: { syncKey: true } });
-        await clearRoomAssignmentPending(tx, assigned.map(row => row.syncKey));
         await tx.examRoomCandidate.deleteMany({ where: { candidateId: { in: [...assignments.keys()] }, room: { examId: id } } });
         await tx.examRoomCandidate.createMany({ data: [...assignments].map(([candidateId, roomId]) => ({ candidateId, roomId })) });
       }
@@ -212,7 +207,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     if (isContestLiveSupported(exam.platform, exam.contestRule)) await pruneContestLiveRosterConnections(id);
     return ok({ imported: result.length, candidates: result });
   } catch (error) {
-    if (error instanceof AuthError || error instanceof FederationError) return fail(error.message, error.status);
+    if (error instanceof AuthError) return fail(error.message, error.status);
     if (error instanceof RequestParseError) return fail(error.message, 400, error.details);
     return fail(toErrorMessage(error), 500);
   }
@@ -229,7 +224,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     const errors = validateRows(exam.contestRule, exam.contestType, exam.teamAccountMode, [row]);
     if (errors.length) return fail(errors.join('；'), 400, errors);
     const updated = await prisma.$transaction(async tx => {
-      await assertFederationDefinitionMutable(tx, id);
+      await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${id} FOR UPDATE`;
       const current = await tx.candidate.findFirst({ where: { id: input.id, examId: id } });
       if (!current) throw new RequestParseError('考生不存在');
       await assertUniqueness(tx, id, exam.contestType, exam.teamAccountMode, row, current.id, current.teamName);
@@ -241,7 +236,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     if (isContestLiveSupported(exam.platform, exam.contestRule)) await pruneContestLiveRosterConnections(id);
     return ok(updated);
   } catch (error) {
-    if (error instanceof AuthError || error instanceof FederationError) return fail(error.message, error.status);
+    if (error instanceof AuthError) return fail(error.message, error.status);
     if (error instanceof RequestParseError) return fail(error.message, 400, error.details);
     return fail(toErrorMessage(error), 500);
   }
@@ -253,14 +248,14 @@ export async function DELETE(request: Request, context: { params: Promise<{ id: 
     if (!(await canManageExam(user, id))) return fail('无权管理该考试的考生', 403);
     const input = await parseBody(request, CandidateDeleteSchema);
     const result = await prisma.$transaction(async tx => {
-      await assertFederationDefinitionMutable(tx, id);
+      await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${id} FOR UPDATE`;
       await assertCandidateCanDelete(tx, id, input.ids);
       return tx.candidate.deleteMany({ where: { examId: id, id: { in: input.ids } } });
     });
     await pruneContestLiveRosterConnections(id);
     return ok({ deleted: result.count });
   } catch (error) {
-    if (error instanceof AuthError || error instanceof FederationError) return fail(error.message, error.status);
+    if (error instanceof AuthError) return fail(error.message, error.status);
     if (error instanceof RequestParseError) return fail(error.message, 400, error.details);
     return fail(toErrorMessage(error), 500);
   }

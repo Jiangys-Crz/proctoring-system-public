@@ -320,6 +320,8 @@ void Browser::Start() {
 }
 
 void Browser::Cleanup() {
+    examPageOpen_ = false;
+    pendingNovaLogin_.reset();
     StopHydroSocketLease();
     bridge_.ResetNovaJudge();
     if (referenceFrame_) {
@@ -332,6 +334,9 @@ void Browser::Cleanup() {
 }
 
 void Browser::ResetDocument() {
+    examPageOpen_ = false;
+    referenceDocument_.clear();
+    requestedPage_.clear();
     CancelRecordChecks();
     ClearDraftScript();
     draftPreparing_ = false;
@@ -401,6 +406,23 @@ bool Browser::Handle(std::string_view channel, const Json& args, Bridge::Reply r
         }
         reply(nullptr, {});
     } else if (channel == "browser:setContestScope") ChangeContest(args, std::move(reply));
+    else if (channel == "browser:setExamBrowserPolicy") {
+        scope_.SetBrowserRules(args.at(0));
+        if (examPageOpen_ && url_ != "about:blank" && !CanOpenExamPage(url_) && guest_ && guest_->core()) {
+            guest_->core()->Stop();
+            guest_->Navigate(L"about:blank");
+        }
+        reply(nullptr, {});
+    } else if (channel == "browser:setExamBrowserOpen") {
+        const bool open = args.at(0) == true;
+        if (open && (!scope_.External() || credential_.empty() || !responseFilterReady_ || displaying_() || locked_())) {
+            reply(nullptr, "答题平台尚未就绪");
+            return true;
+        }
+        examPageOpen_ = open;
+        if (open && pendingNovaLogin_) bridge_.ConnectNovaJudge(*std::exchange(pendingNovaLogin_, std::nullopt));
+        reply(nullptr, {});
+    }
     else if (channel == "browser:installNovaJudgeLogin" || channel == "browser:installHydroBrowserLogin") {
         InstallLogin(channel == "browser:installHydroBrowserLogin", args.at(0), std::move(reply));
     } else return false;
@@ -427,6 +449,10 @@ void Browser::ChangeContest(const Json& args, Bridge::Reply reply) {
     StopHydroSocketLease();
     bridge_.ResetNovaJudge();
     scope_ = next;
+    examPageOpen_ = false;
+    pendingNovaLogin_.reset();
+    requestedPage_.clear();
+    referenceDocument_.clear();
     credential_.clear();
     sid_.clear();
     requestToken_.clear();
@@ -511,8 +537,10 @@ void Browser::InstallLogin(bool hydro, const Json& login, Bridge::Reply reply) {
         RefreshHydroSocketLease(std::move(reply));
         return;
     }
-    bridge_.ConnectNovaJudge({scope_.origin, scope_.contestId, scope_.backendOrigin, token, key,
-        login.contains("contestAccessToken") ? login["contestAccessToken"] : Json(nullptr)});
+    Bridge::NovaJudgeLogin submit{scope_.origin, scope_.contestId, scope_.backendOrigin, token, key,
+        login.contains("contestAccessToken") ? login["contestAccessToken"] : Json(nullptr)};
+    if (examPageOpen_) bridge_.ConnectNovaJudge(std::move(submit));
+    else pendingNovaLogin_ = std::move(submit);
     reply(home, {});
 }
 
@@ -696,6 +724,7 @@ void Browser::CompleteNavigation(std::string error) {
     draftPreparing_ = false;
     const auto request = std::exchange(request_, 0);
     navigationId_ = 0;
+    requestedPage_.clear();
     if (!error.empty()) {
         requestUrl_.clear();
         requestToken_.clear();
@@ -737,13 +766,18 @@ void Browser::GuestMessage(const Json& message, std::function<void(const Json&)>
     }
 }
 
+bool Browser::CanOpenExamPage(std::string_view url) const {
+    return (!scope_.External() || examPageOpen_) && (scope_.Allows(url, "mainFrame") || scope_.OpensReference(url));
+}
+
 void Browser::Navigate(std::string raw, std::uint64_t request, const Json& options) {
-    if (raw != "about:blank" && (!scope_.Allows(raw, "mainFrame") || displaying_() || locked_()
+    if (raw != "about:blank" && (!CanOpenExamPage(raw) || displaying_() || locked_()
         || clearing_ || (scope_.External() && !responseFilterReady_))) {
         throw std::runtime_error("当前不允许访问该地址：" + raw);
     }
     CompleteNavigation("考试页面加载已取消");
     request_ = request;
+    requestedPage_ = raw;
     const auto extra = Field(options, "extraHeaders");
     static const std::regex tokenPattern(R"((?:^|\r\n)X-Proctor-Session-Token: ([^\r\n]{1,8192})(?:\r\n|$))");
     std::smatch match;
@@ -822,6 +856,13 @@ bool Browser::Key(ICoreWebView2AcceleratorKeyPressedEventArgs* args, bool refere
     args->get_PhysicalKeyStatus(&status);
     if (key == VK_F12 || (control && shift && (key == 'I' || key == 'J' || key == 'C'))) return true;
     if (reference) return false;
+    if (examPageOpen_ && scope_.External() && !locked_()) {
+        const char* action = control && key == 'T' ? "new" : control && key == 'W' ? "close"
+            : control && key == VK_TAB ? (shift ? "previous-tab" : "next-tab")
+            : status.IsMenuKeyDown && key == VK_LEFT ? "back"
+            : status.IsMenuKeyDown && key == VK_RIGHT ? "forward" : nullptr;
+        if (action) { bridge_.Push("browser:tab-action", {{"action", action}}); return true; }
+    }
     if (key == VK_F5 || (control && key == 'R')) { bridge_.Push("browser:refresh-shortcut"); return true; }
     return key == VK_F11 || (control && (key == 'W' || key == 'Q'))
         || (status.IsMenuKeyDown && (key == VK_F4 || key == VK_LEFT || key == VK_RIGHT || key == VK_SPACE));
@@ -841,7 +882,7 @@ void Browser::ApplyResource(ICoreWebView2WebResourceRequestedEventArgs* args) {
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT context{};
     args->get_ResourceContext(&context);
     const auto type = ResourceType(context);
-    if (clearing_ || (scope_.External() && !responseFilterReady_)) {
+    if (clearing_ || (scope_.External() && (!responseFilterReady_ || !examPageOpen_))) {
         BlockResource(args); return;
     }
     LPWSTR method = nullptr;
@@ -850,7 +891,11 @@ void Browser::ApplyResource(ICoreWebView2WebResourceRequestedEventArgs* args) {
     // NavigationStarting hook still checks every top-level navigation.
     const auto documentType = scope_.platform == "HYDRO_BROWSER" && context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
         ? "subFrame" : type;
-    const auto resource = scope_.InspectResource(url, documentType, Utf8(TakeString(method)));
+    const auto verb = Utf8(TakeString(method));
+    const bool referenceResource = !referenceDocument_.empty() || scope_.OpensReference(url);
+    const auto resource = referenceResource
+        ? ContestResource{scope_.AllowsReferenceResource(referenceDocument_, url, documentType, verb), std::nullopt}
+        : scope_.InspectResource(url, documentType, verb);
     if (!resource.allowed && !(resource.target && url == fileNavigation_ && scope_.IsFile(url))) {
         BlockResource(args); return;
     }
@@ -947,15 +992,26 @@ void Browser::Configure() {
             args->get_NavigationId(&id);
             args->get_IsRedirected(&redirect);
             args->get_IsUserInitiated(&user);
+            const bool reference = scope_.OpensReference(url);
+            const bool rendererNavigation = !requestedPage_.empty() && requestedPage_ == url;
+            if (examPageOpen_ && !clearing_ && !displaying_() && !locked_() && !rendererNavigation
+                && ((reference && referenceDocument_.empty()) || (!reference && !referenceDocument_.empty() && scope_.Allows(url, "mainFrame") && !redirect))
+                && url != "about:blank") {
+                args->put_Cancel(TRUE);
+                bridge_.Push("browser:tab-action", {{"action", "open"}, {"url", url}});
+                return;
+            }
+            const bool files = examPageOpen_ && referenceDocument_.empty() && url == fileNavigation_ && scope_.IsFile(url);
             if (url == "about:blank" || (!clearing_ && (!scope_.External() || responseFilterReady_) && !displaying_() && !locked_()
-                && (scope_.Allows(url, "mainFrame") || (url == fileNavigation_ && scope_.IsFile(url))))) {
+                && ((CanOpenExamPage(url) && (!redirect || reference == !referenceDocument_.empty())) || files))) {
+                referenceDocument_ = reference ? url : "";
                 if (!draftPreparing_ && request_ && !navigationId_) navigationId_ = id;
                 return;
             }
             args->put_Cancel(TRUE);
             if (request_ && (!navigationId_ || navigationId_ == id)) {
                 CompleteNavigation("当前不允许访问该地址：" + url);
-            } else if (user && !redirect && scope_.IsFile(url)) {
+            } else if (user && !redirect && examPageOpen_ && referenceDocument_.empty() && scope_.IsFile(url)) {
                 wxTheApp->CallAfter([this, weak = std::weak_ptr<bool>(alive_), url] {
                     if (!weak.lock() || !scope_.IsFile(url) || displaying_() || locked_()) return;
                     fileNavigation_ = url;
@@ -975,7 +1031,8 @@ void Browser::Configure() {
             LPWSTR raw = nullptr;
             args->get_Uri(&raw);
             const auto url = Utf8(TakeString(raw));
-            if (url != "about:blank" && (clearing_ || !scope_.Allows(url, "subFrame"))) {
+            if (url != "about:blank" && (clearing_ || (scope_.External() && !examPageOpen_)
+                || (referenceDocument_.empty() ? !scope_.Allows(url, "subFrame") : !scope_.OpensReference(url)))) {
                 args->put_Cancel(TRUE);
                 GuestEvent("will-frame-navigate", url, 0, false);
             }
@@ -1004,7 +1061,7 @@ void Browser::Configure() {
             args->get_IsNewDocument(&newDocument);
             if (newDocument) return;
             const auto url = Source(sender);
-            if (url != "about:blank" && !scope_.Allows(url, "mainFrame")) {
+            if (url != "about:blank" && (!CanOpenExamPage(url) || (!referenceDocument_.empty() && !scope_.OpensReference(url)))) {
                 GuestEvent("will-navigate", url);
                 const auto prior = Wide(url_);
                 wxTheApp->CallAfter([this, weak = std::weak_ptr<bool>(alive_), prior] {
@@ -1030,10 +1087,11 @@ void Browser::Configure() {
             wxTheApp->CallAfter([this, weak = std::weak_ptr<bool>(alive_), url] {
                 if (!weak.lock() || displaying_() || locked_()) return;
                 if (scope_.External()) {
-                    if (scope_.IsFile(url) && !scope_.IsInlinePdf(url)) {
+                    if (!examPageOpen_) return;
+                    if (referenceDocument_.empty() && scope_.IsFile(url) && !scope_.IsInlinePdf(url)) {
                         fileNavigation_ = url;
                         guest_->Navigate(Wide(url));
-                    } else if (scope_.Allows(url, "mainFrame")) Navigate(url, 0, Json::object());
+                    } else if (CanOpenExamPage(url)) bridge_.Push("browser:tab-action", {{"action", "open"}, {"url", url}});
                 } else OpenReference(url);
             });
         });

@@ -1,10 +1,10 @@
 import { ccsContestTimeMs, ccsCredential, readNdjson } from './reaction-domain';
-import { hydroCcsConnection } from './reaction-hydro-credentials';
+import { examHydroCcsConnection, hydroCcsConnection } from './reaction-hydro-credentials';
 import { hydroBrowserTarget } from './hydro-browser';
 import { readContestFeedCredential } from './contest-event-feed-settings';
 import type { LiveRun, LiveSnapshot } from './contest-live-scoring';
 
-type FeedExam = Parameters<typeof hydroCcsConnection>[0] & { hydroBrowserEventFeedApiKey?: string | null };
+type FeedExam = Parameters<typeof hydroCcsConnection>[0];
 type Platform = 'hydro' | 'nova';
 type FeedConnection = { platform: Platform; contestId: string; url: string; headers: Record<string, string> };
 
@@ -31,14 +31,16 @@ export function contestEventFeedConnection(exam: FeedExam, platform: Platform): 
 export async function configuredContestEventFeed(exam: FeedExam, platform: Platform): Promise<FeedConnection | null> {
   // HydroOJ browser exams keep the EventFeed key with the exam. The site and
   // contest ID always come from the exam; there is no separate origin field.
-  if (platform === 'hydro' && exam.platform === 'HYDRO_BROWSER') {
-    const apiKey = exam.hydroBrowserEventFeedApiKey?.trim();
-    if (apiKey) {
-      if (!/^[\x21-\x7e]{32,1024}$/.test(apiKey)) throw new ContestEventFeedError('HydroOJ EventFeed 密钥格式不正确');
-      const { base, contestId } = hydroBrowserTarget(exam.platformBaseUrl, exam.platformContestId);
-      return { platform, contestId, url: `${base}/api/ccs/contests/${contestId}/event-feed`,
-        headers: { 'x-ccs-api-key': apiKey } };
+  if (platform === 'hydro') {
+    let connection: ReturnType<typeof examHydroCcsConnection>;
+    try { connection = examHydroCcsConnection(exam); }
+    catch (error) {
+      throw new ContestEventFeedError(error instanceof Error ? error.message : 'HydroOJ EventFeed 配置无效');
     }
+    if (connection) return {
+      platform, contestId: connection.contestId, url: `${connection.base}/api/ccs/contests/${connection.contestId}/event-feed`,
+      headers: { 'x-ccs-api-key': connection.apiKey },
+    };
   }
   const credential = await readContestFeedCredential(platform);
   const examOrigin = new URL(exam.platformBaseUrl).origin;

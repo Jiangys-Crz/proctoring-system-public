@@ -16,6 +16,7 @@ import styles from './ProblemCreateDialog.module.css';
 
 type Result = { complete: boolean; id: string; domain?: string; ready?: number; files?: number; total?: number };
 type Submission = { requestId: string; draft: ProblemDraft };
+type ProblemEdit = { id: string; draft: ProblemDraft; revisionId: string; pid: string; tags: string[]; difficulty: number };
 const id = () => {
   // Intranet HTTP pages may not expose randomUUID; getRandomValues also works there.
   const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -35,8 +36,11 @@ const ObjectivePreview = memo(function ObjectivePreview({ content }: { content: 
       : block.question.options.map((option, j) => <div className={styles.previewOption} key={j}><input aria-label={`选项 ${String.fromCharCode(65 + j)}`} type={block.question.kind === 'multiselect' ? 'checkbox' : 'radio'} disabled /><b>{String.fromCharCode(65 + j)}.</b><MarkdownContent content={option} /></div>)}</div>)}</div>;
 });
 
-export function ProblemCreateDialog({ open, onClose, onSaved }: { open: boolean; onClose: () => void; onSaved: (id: string) => void }) {
-  const [draft, setDraft] = useState<ProblemDraft | null>(null);
+export function ProblemCreateDialog({ open, onClose, onSaved, editing }: { open: boolean; onClose: () => void; onSaved: (id: string) => void; editing?: ProblemEdit }) {
+  const [draft, setDraft] = useState<ProblemDraft | null>(editing?.draft ?? null);
+  const [pid, setPid] = useState(editing?.pid ?? '');
+  const [tags, setTags] = useState(editing?.tags.join('，') ?? '');
+  const [difficulty, setDifficulty] = useState(editing?.difficulty ?? 0);
   const [issues, setIssues] = useState<AuthoringIssue[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false), busyRef = useRef(false);
@@ -48,11 +52,11 @@ export function ProblemCreateDialog({ open, onClose, onSaved }: { open: boolean;
   const testInitial = useRef('');
   const dialog = useRef<HTMLElement>(null);
   const testDialog = useRef<HTMLElement>(null);
-  const dirty = !!draft && !saved;
+  const dirty = !!draft && !saved && (!editing || draft !== editing.draft || pid !== editing.pid || tags !== editing.tags.join('，') || difficulty !== editing.difficulty);
   const locked = busy || !!frozen;
   const close = () => {
     if (busyRef.current) return;
-    if (dirty && !window.confirm(frozen ? '保存尚未完成，创建内容及进度会保留，可重新打开后继续保存。确定关闭？' : '题目尚未保存，确定关闭创建窗口？输入内容会暂时保留。')) return;
+    if (dirty && !window.confirm(frozen ? '保存尚未完成，可重新打开后继续保存。确定关闭？' : '题目尚未保存，确定关闭？')) return;
     onClose();
   };
   useEffect(() => {
@@ -112,9 +116,25 @@ export function ProblemCreateDialog({ open, onClose, onSaved }: { open: boolean;
       if (errors.length) { setIssues(errors); setError('请修改标出的字段、小题或测试点'); return; }
       if (new TextEncoder().encode(JSON.stringify(draft)).length > 6 * 1024 * 1024) { setError('题目及测试数据总量不能超过 6 MiB'); return; }
     }
-    const submission = frozen || { requestId: id(), draft: structuredClone(draft) };
-    setFrozen(submission); busyRef.current = true; setBusy(true); setError(''); setIssues([]);
+    busyRef.current = true; setBusy(true); setError(''); setIssues([]);
     try {
+      if (editing) {
+        await api(`/api/problems/${encodeURIComponent(editing.id)}/authoring`, {
+          method: 'PATCH',
+          timeoutMs: 45000,
+          body: JSON.stringify({
+            draft: draft === editing.draft ? undefined : draft,
+            revisionId: editing.revisionId,
+            pid,
+            tags: tags.split(/[,，]/).map(tag => tag.trim()).filter(Boolean),
+            difficulty
+          })
+        });
+        onSaved(editing.id);
+        return;
+      }
+      const submission = frozen || { requestId: id(), draft: structuredClone(draft) };
+      setFrozen(submission);
       for (let step = 0; step < 500; step++) {
         const result = await api<Result>('/api/problems/create', { method: 'POST', timeoutMs: 45000,
           body: JSON.stringify(step === 0 ? submission : { requestId: submission.requestId }) });
@@ -123,7 +143,7 @@ export function ProblemCreateDialog({ open, onClose, onSaved }: { open: boolean;
       }
       throw new Error('本批保存尚未结束，进度已保留，请继续保存');
     } catch (cause) {
-      setError(cause instanceof DOMException && cause.name === 'AbortError' ? '保存请求超时，内容和进度已保留，请点击“继续保存”'
+      setError(cause instanceof DOMException && cause.name === 'AbortError' ? '保存请求超时，内容已保留，请重试'
         : cause instanceof Error ? cause.message : '保存未完成，内容和进度已保留，请重试');
     } finally { busyRef.current = false; setBusy(false); }
   }
@@ -142,12 +162,17 @@ export function ProblemCreateDialog({ open, onClose, onSaved }: { open: boolean;
         else if (!event.shiftKey && (document.activeElement === last || document.activeElement === container)) { event.preventDefault(); first?.focus(); }
       }
     }}>
-      <header className={styles.header}><h2 id="create-problem-title">{!draft ? '创建题目' : draft.kind === 'objective' ? '创建客观题' : '创建编程题'}</h2><button type="button" className="icon-button" aria-label="关闭创建窗口" disabled={busy} onClick={close}><X size={20} /></button></header>
-      {saved ? <div className={styles.success}><CheckCircle2 size={34} /><h3>题目已完整创建</h3><p>HydroOJ ID：{saved.id} · {formatScore(saved.total)} 分</p><Link className="button" href={`/dashboard/problems/${saved.id}`}>查看已创建题目</Link><button className="button secondary" onClick={() => { setDraft(null); setFrozen(null); setSaved(null); setPreview(false); setError(''); }}>继续创建</button></div>
+      <header className={styles.header}><h2 id="create-problem-title">{editing ? '编辑题目' : !draft ? '创建题目' : draft.kind === 'objective' ? '创建客观题' : '创建编程题'}</h2><button type="button" className="icon-button" aria-label="关闭题目窗口" disabled={busy} onClick={close}><X size={20} /></button></header>
+      {saved ? <div className={styles.success}><CheckCircle2 size={34} /><h3>题目已创建</h3><p>{formatScore(saved.total)} 分</p><Link className="button" href={`/dashboard/problems/${saved.id}`}>查看已创建题目</Link><button className="button secondary" onClick={() => { setDraft(null); setFrozen(null); setSaved(null); setPreview(false); setError(''); }}>继续创建</button></div>
         : !draft ? <div className={styles.types}><button className="card" onClick={() => choose('objective')}><FileQuestion size={30} /><strong>创建客观题</strong><span>单选、多选、判断、填空组成一个题组</span></button><button className="card" onClick={() => choose('programming')}><Code2 size={30} /><strong>创建编程题</strong><span>Markdown 题面与独立计分的后台测试点</span></button></div>
         : <>
           <fieldset disabled={locked} className={styles.form}>
             <label className={styles.field}>{draft.kind === 'objective' ? '题组标题' : '题目名称'}<input value={draft.title} maxLength={200} onChange={event => setDraft({ ...draft, title: event.target.value })} placeholder={draft.kind === 'objective' ? '例如：2026年C语言程序设计单选题' : '请输入题目名称'} aria-invalid={issues.some(i => i.path === 'title')} />{fieldError('title')}</label>
+            {editing ? <div className={styles.parameters}>
+              <label>题号<input value={pid} maxLength={100} onChange={event => setPid(event.target.value)} /></label>
+              <label>标签<input value={tags} onChange={event => setTags(event.target.value)} placeholder="用逗号分隔多个标签" /></label>
+              <label>难度<input type="number" min={0} max={10} value={difficulty} onChange={event => setDifficulty(Number(event.target.value))} /></label>
+            </div> : null}
             <div className={styles.summary}><strong>{draft.kind === 'objective' ? '小题' : '测试点'}数量：{items.length}</strong><strong>总分：{formatScore(total)} 分</strong><span>每项 1～100 整数分，总分直接求和，不自动缩放。</span></div>{fieldError('total')}
             {draft.kind === 'objective' ? <>
               {draft.questions.map((q, index) => <section className={`card ${styles.item}`} key={q.id}>
@@ -174,7 +199,7 @@ export function ProblemCreateDialog({ open, onClose, onSaved }: { open: boolean;
           {preview ? <section className={`card ${styles.fullPreview}`}><h3>答题者看到的内容</h3><h2>{draft.title || '未命名题目'}</h2>{draft.kind === 'objective' ? <ObjectivePreview content={previewContent} /> : <HydroProblemStatement content={previewContent} html={false} problemId="preview" />}</section> : null}
           {frozen && !busy ? <p className={styles.note}>本次创建已进入保存阶段，内容已固定。失败时会保留输入和恢复进度，请点击“继续保存”；重试沿用同一编号。</p> : null}
           {error ? <p className={styles.error} role="alert">{error}</p> : null}
-          <footer className={styles.footer}><span role="status">{busy ? progress || '正在创建并保存…' : '最多 200 个小题／测试点，全部内容合计不超过 6 MiB'}</span><button className="button secondary" disabled={busy} onClick={close}>关闭</button><button className="button" disabled={busy} onClick={() => void save()}>{busy ? <LoaderCircle className="spin" size={16} /> : null}{busy ? '保存中…' : frozen ? '继续保存' : '创建并保存'}</button></footer>
+          <footer className={styles.footer}><span role="status">{busy ? progress || '正在保存…' : '最多 200 个小题／测试点，全部内容合计不超过 6 MiB'}</span><button className="button secondary" disabled={busy} onClick={close}>关闭</button><button className="button" disabled={busy} onClick={() => void save()}>{busy ? <LoaderCircle className="spin" size={16} /> : null}{busy ? '保存中…' : editing ? '保存修改' : frozen ? '继续保存' : '创建并保存'}</button></footer>
         </>}
       {testDraft && draft?.kind === 'programming' ? <div className={styles.testBackdrop} role="presentation"><section ref={testDialog} tabIndex={-1} className={`card ${styles.testDialog}`} role="dialog" aria-modal="true" aria-labelledby="test-point-title"><div className={styles.itemHeader}><h3 id="test-point-title">{draft.tests.some(t => t.id === testDraft.id) ? `编辑测试点 ${draft.tests.findIndex(t => t.id === testDraft.id) + 1}` : `添加测试点 ${draft.tests.length + 1}`}</h3><button className="icon-button" aria-label="关闭测试点编辑" onClick={closeTest}><X size={18} /></button></div>
         {(['input', 'output'] as const).map(key => { const flag = key === 'input' ? 'emptyInput' : 'emptyOutput'; return <div className={styles.field} key={key}><label>{key === 'input' ? '输入数据' : '预期输出'}<textarea rows={7} value={testDraft[key]} maxLength={AUTHORING_LIMITS.testText} disabled={testDraft[flag]} spellCheck={false} onChange={event => setTestDraft({ ...testDraft, [key]: event.target.value })} /></label><label className={styles.emptyConfirm}><input type="checkbox" checked={testDraft[flag]} onChange={event => { if (event.target.checked && testDraft[key] !== '' && !window.confirm('确认使用空内容会清除此字段已填写的数据，是否继续？')) return; setTestDraft({ ...testDraft, [flag]: event.target.checked, ...(event.target.checked ? { [key]: '' } : {}) }); }} />明确使用空{key === 'input' ? '输入' : '输出'}（0 字节）</label>{fieldError(`tests.0.${key}`, testIssues)}</div>; })}

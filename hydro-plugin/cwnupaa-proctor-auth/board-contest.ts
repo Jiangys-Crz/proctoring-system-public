@@ -82,7 +82,7 @@ export function registerBoardContest(ctx: Context, authorize: (handler: Handler,
                 return { id: String(pid), label: getAlphabeticId(index), title: problem.title,
                     score: contest.score?.[pid] ?? 100, hydroScore: problemFullScore({ ...source, config }) ?? 100,
                     timeLimitMs: maxLimit(config, 'time'), memoryLimitMb: maxLimit(config, 'memory'),
-                    ...(broadcast ? { color: typeof color === 'string' && /^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(color) ? color : null } : {}) };
+                    color: typeof color === 'string' && /^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(color) ? color : null };
             }));
             const start = Math.max(+since, +contest.beginAt), end = Math.min(+until, +contest.endAt);
             // Before the contest starts, publish its manifest with no records.

@@ -54,6 +54,18 @@ test('standalone CCS credentials are independent, origin-bound and fail closed o
   assert.throws(() => hydroCcsConnection({ ...exam, platform: 'HYDRO', platformContestId: 'local' }, ccsEnv), /CONFIGURATION/);
 });
 
+test('HydroOJ browser exams use their saved EventFeed key and target before deployment credentials', () => {
+  const apiKey = 'exam-event-feed-key-'.repeat(3);
+  const exam = { ...nativeExam, id: 'e1', platformBaseUrl: 'https://other-hydro.example/d/contest/',
+    hydroBrowserEventFeedApiKey: apiKey };
+  const expected = { base: 'https://other-hydro.example/d/contest', contestId: tid, apiKey };
+  assert.deepEqual(hydroCcsConnection(exam, {}), expected);
+  assert.deepEqual(hydroCcsConnection(exam, { ...ccsEnv, REACTION_HYDRO_CCS_CREDENTIALS: '{"e1":null}' }), expected);
+  assert.throws(() => hydroCcsConnection({ ...exam, platformBaseUrl: nativeExam.platformBaseUrl,
+    hydroBrowserEventFeedApiKey: 'invalid' }, ccsEnv), /REACTION_HYDRO_CCS_CONFIGURATION/);
+  assert.throws(() => hydroCcsConnection({ ...exam, platform: 'HYDRO' }, ccsEnv), /REACTION_HYDRO_CCS_CONFIGURATION/);
+});
+
 test('Hydro sources use the existing API key and preserve domain identity', () => {
   assert.equal(reactionSource(nativeExam), 'HYDRO_CONTEST');
   assert.equal(reactionSource({ platform: 'HYDRO', platformContestId: 'local' }), 'LOCAL_HYDRO');
@@ -191,7 +203,7 @@ test('local Hydro polling handles over 200 submissions, late results, restart an
   await pollHydroReactions(exam, signal, state);
   assert.equal(reactions.size, 205);
   assert.equal(queries.length, 2);
-  assert.equal(queries[0].where.syncImported, false);
+  assert.equal(queries[0].where.isHistoricalCopy, false);
   assert.equal(queries[0].select.code, undefined);
   assert.equal(reactions.get(rows[204].id).problemLabel, 'AA');
   const writes = transaction.mock.callCount();
@@ -239,6 +251,7 @@ test('native Hydro polling follows every page and records a later final result',
 test('native CCS feeds persist source rank changes, resume after restart, and preserve original rank on rejudge', async t => {
   configureCcs(t);
   const { exam, reactions, events } = models(t), id = record().id;
+  exam.hydroBrowserEventFeedApiKey = 'exam-event-feed-key-'.repeat(3);
   replace(t, prisma.systemSetting, 'findUnique', async () => { throw new Error('CCS must not read judging credentials'); });
   const history = [...ccs.baseline];
   const requestedTokens: Array<string | null> = [];
@@ -246,7 +259,7 @@ test('native CCS feeds persist source rank changes, resume after restart, and pr
   t.mock.method(globalThis, 'fetch', async (input: any, init: any) => {
     const url = new URL(input), token = url.searchParams.get('since_token'); requestedTokens.push(token);
     assert.equal(url.pathname, `/d/acm/api/ccs/contests/${tid}/event-feed`);
-    assert.equal(init.headers['x-ccs-api-key'], ccsEnv.REACTION_HYDRO_CCS_API_KEY);
+    assert.equal(init.headers['x-ccs-api-key'], exam.hydroBrowserEventFeedApiKey);
     assert.equal(init.headers['x-proctor-api-key'], undefined);
     assert.equal(init.headers.authorization, undefined);
     assert.equal(init.credentials, 'omit');

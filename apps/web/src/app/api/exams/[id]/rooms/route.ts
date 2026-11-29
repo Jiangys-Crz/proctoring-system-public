@@ -1,4 +1,3 @@
-import { clearRoomAssignmentPending } from '@/lib/platform-sync-room';
 import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
@@ -76,8 +75,6 @@ async function upsertRoom(tx: Prisma.TransactionClient, examId: string, input: R
     candidates = Array.from(new Map([...candidates, ...teamMembers].map(candidate => [candidate.id, candidate])).values());
   }
 
-  const priorAssignments = await tx.examRoomCandidate.findMany({ where: { roomId: upserted.id }, select: { candidate: { select: { syncKey: true } } } });
-  await clearRoomAssignmentPending(tx, [...priorAssignments.map(row => row.candidate.syncKey), ...candidates.map(row => row.syncKey)]);
   await tx.examRoomProctor.deleteMany({ where: { roomId: upserted.id } });
   await tx.examRoomCandidate.deleteMany({ where: { roomId: upserted.id } });
   if (candidates.length) {
@@ -174,8 +171,6 @@ export async function DELETE(request: Request, context: { params: Promise<{ id: 
     if (!room) return fail('考室不存在', 404);
     await prisma.$transaction(async tx => {
       await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${id} FOR UPDATE`;
-      const assigned = await tx.examRoomCandidate.findMany({ where: { roomId, room: { examId: id } }, select: { candidate: { select: { syncKey: true } } } });
-      await clearRoomAssignmentPending(tx, assigned.map(row => row.candidate.syncKey));
       await tx.examRoom.deleteMany({ where: { id: roomId, examId: id } });
     });
     return ok({ deleted: true });

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { proctorSessionEndAt, requireContestSession } from '@/lib/client-contest';
-import { requestHydroLanguages } from '@/lib/hydro-contest';
+import { nativeJudgeLanguages } from '@/lib/native-judge';
 import { allowedProblemLanguages, resolveJudgeLanguage } from '@/lib/exam-languages';
 import { prisma } from '@/lib/db';
 import { isLocalContest, serializeLocalSubmissions } from '@/lib/local-contest';
@@ -53,19 +53,19 @@ export async function POST(request: Request) {
       // statement, attachment list or private judge configuration in the exam.
       const problems = publicTest ? [await syncPublicTestProblem(session.examId)] : await prisma.examProblem.findMany({
         where: { examId: session.examId }, orderBy: { order: 'asc' },
-        select: { id: true, order: true, hydroProblemId: true, sourceDeleted: true, problemType: true, languages: true },
+        select: { id: true, order: true, hydroProblemId: true, nativeRevisionId: true, sourceDeleted: true, problemType: true, languages: true },
       });
       const problem = problems.find((item) => Number.isSafeInteger(Number(item.hydroProblemId)) ? Number(item.hydroProblemId) === input.pid : item.order + 1 === input.pid);
       if (!problem) return fail('题目不存在', 404);
-      if (problem.sourceDeleted) return fail('源题已删除，不能继续提交', 409);
+      if (problem.sourceDeleted || !problem.nativeRevisionId) return fail('该题目的本地判题数据不可用', 409);
       const languages = ['objective', 'submit_answer'].includes(problem.problemType)
         ? []
-        : await requestHydroLanguages();
+        : nativeJudgeLanguages;
       const allowed = allowedProblemLanguages(problem, session.exam.allowedLanguages, languages);
       if (!resolveJudgeLanguage(input.lang, allowed)) return fail('本场考试或该题目不允许使用所选语言', 400);
       const accepted = await withSessionWrite(session.id, async tx => {
-        // Serialize with replacement logins, locks and session finish. Network
-        // language/problem preparation above must never authorize a later write.
+        // Serialize with replacement logins, locks and session finish. Problem
+        // preparation above must never authorize a later write.
         await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${session.examId} FOR SHARE`;
         await tx.$queryRaw`SELECT id FROM Candidate WHERE id = ${session.candidateId} FOR UPDATE`;
         const current = await tx.clientSession.findUnique({ where: { id: session.id }, include: { exam: true, candidate: true } });
@@ -75,9 +75,9 @@ export async function POST(request: Request) {
         if (current.exam.platformContestId === 'local' && !current.exam.published) throw new AuthError('考试尚未发布', 409);
         if (!canCandidateSubmit(current.exam, current.candidate)) throw new AuthError('本场团队赛仅允许队长提交', 403);
         const currentProblem = await tx.examProblem.findFirst({ where: { id: problem.id, examId: current.examId }, select: {
-          id: true, order: true, title: true, hydroProblemId: true, sourceDeleted: true, problemType: true, languages: true, score: true, scorePercent: true, hydroScore: true,
+          id: true, order: true, title: true, hydroProblemId: true, nativeRevisionId: true, sourceDeleted: true, problemType: true, languages: true, score: true, scorePercent: true, hydroScore: true,
         } });
-        if (!currentProblem || currentProblem.sourceDeleted || currentProblem.hydroProblemId !== problem.hydroProblemId || currentProblem.problemType !== problem.problemType) throw new AuthError('题目配置已改变，请刷新后重试', 409);
+        if (!currentProblem || currentProblem.sourceDeleted || !currentProblem.nativeRevisionId || currentProblem.nativeRevisionId !== problem.nativeRevisionId || currentProblem.hydroProblemId !== problem.hydroProblemId || currentProblem.problemType !== problem.problemType) throw new AuthError('题目配置已改变，请刷新后重试', 409);
         const judgeLanguage = resolveJudgeLanguage(input.lang, allowedProblemLanguages(currentProblem, current.exam.allowedLanguages, languages));
         if (!judgeLanguage) throw new AuthError('本场考试或该题目不允许使用所选语言', 400);
         const acceptedAt = new Date();
@@ -116,8 +116,7 @@ export async function POST(request: Request) {
         });
         return { saved, judgeImmediately, exam: { ...current.exam, problems: [currentProblem] }, candidateId: current.candidateId };
       }, { signal: request.signal });
-      // Return the durable local record immediately. The worker submits it to
-      // Hydro's Judger queue without blocking concurrent candidate requests.
+      // Return the durable record before starting sandbox evaluation.
       if (accepted.judgeImmediately) void triggerDeferredJudge();
       const { saved } = accepted;
       const [serialized] = serializeLocalSubmissions(accepted.exam, [saved], accepted.candidateId);

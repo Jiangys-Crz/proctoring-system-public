@@ -92,6 +92,8 @@ test('contest live reads pending runs and colors and withholds frozen verdicts a
     handler.request.body.broadcast = false;
     const exported = await read();
     assert.equal(exported.broadcast, undefined);
+    assert.equal(exported.problems[0].color, '#2563eb');
+    assert.equal(exported.problems[1].color, null);
     assert.equal(exported.records[0].status, 1);
     assert.equal(exported.records[0].score, 200);
     handler.request.body.broadcast = true;

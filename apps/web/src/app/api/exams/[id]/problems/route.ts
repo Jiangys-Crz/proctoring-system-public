@@ -1,4 +1,3 @@
-import { assertFederationDefinitionMutable } from '@/lib/exam-federation-contract';
 import { problemLabel } from '@/lib/contest-rules';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
@@ -21,7 +20,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     if (!(await canManageExam(user, id))) return fail('无权管理该考试的题目', 403);
     const input = await parseBody(request, ProblemScoresSchema);
     await prisma.$transaction(async tx => {
-      await assertFederationDefinitionMutable(tx, id);
+      await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${id} FOR UPDATE`;
       const current = await tx.examProblem.findMany({ where: { examId: id } });
       const requested = new Map(input.problems.map(item => [item.id, item]));
       if (requested.size !== input.problems.length || input.problems.some(item => !current.some(row => row.id === item.id))) throw new RequestParseError('部分题目不存在、重复或不属于该考试');

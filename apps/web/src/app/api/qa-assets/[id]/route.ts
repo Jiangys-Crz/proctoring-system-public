@@ -1,5 +1,5 @@
 import { prisma } from '@/lib/db';
-import { keyHash } from '@/lib/exam-federation-protocol';
+import { createHash } from 'node:crypto';
 import { createRequestAdmission } from '@/lib/request-admission';
 import { holdAttachment } from '@/lib/attachment-admission';
 
@@ -12,7 +12,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     const { id } = await context.params, key = new URL(request.url).searchParams.get('key') || '';
     if (!/^[a-f0-9-]{36}$/i.test(id) || !/^[A-Za-z0-9_-]{43}$/.test(key)) return new Response(null, { status: 404 });
     release = await acquire(request.signal);
-    const asset = await prisma.examFederationAsset.findFirst({ where: { id, accessKeyHash: keyHash(key), expiresAt: { gt: new Date() } }, select: { bytes: true, byteSize: true } });
+    const asset = await prisma.legacyQaImage.findFirst({ where: { id, accessKeyHash: createHash('sha256').update(key).digest('hex'), expiresAt: { gt: new Date() } }, select: { bytes: true, byteSize: true } });
     if (!asset) return new Response(null, { status: 404 });
     let offset = 0, data: Uint8Array | null = asset.bytes;
     const body = new ReadableStream<Uint8Array>({

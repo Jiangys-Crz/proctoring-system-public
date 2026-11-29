@@ -144,6 +144,7 @@ function leaseFixture(domain = 'school') {
         PRIV: { PRIV_EDIT_SYSTEM: 1 },
         ContestModel: { get: async () => ({}), isOngoing: () => state.ongoing, isDone: () => !state.ongoing },
         TokenModel: { get: async sid => sid === 'session' ? state.session : null, TYPE_SESSION: 0 },
+        StorageModel: { get: async path => state.storage?.[path] ?? null },
         RecordModel: { get: async (recordDomain, id) => {
             assert.equal(recordDomain, domain);
             if (String(id) === rid) return { contest: new ObjectId(tid) };
@@ -253,30 +254,60 @@ test('WebKit participant requests use the original contest lease on both system-
     }
 });
 
-test('inline PDF document previews embed only the storage link returned by the authorized Hydro handler', () => {
-    const { hooks } = leaseFixture();
+test('inline PDF document previews embed only the storage link returned by the authorized Hydro handler', async () => {
+    const { hooks, state } = leaseFixture();
+    const storage = '/fs/storage?target=fixture.pdf&expire=123';
     for (const hook of ['handler/after/ProblemFileDownload#get', 'handler/after/ContestFileDownload#get']) {
+        state.storage = null;
         const h = new Handler();
         h.context.request = { origin };
         h.request.path = '/p/1/file/statement.pdf';
         h.request.query = { noDisposition: '1' };
         h.request.headers['sec-fetch-dest'] = 'iframe';
-        const storage = '/fs/storage?target=fixture.pdf&expire=123';
         for (const link of ['https://other.example/fs/file', '/manage', '']) {
             h.response.redirect = link;
-            hooks[hook](h);
+            await hooks[hook](h);
             assert.equal(h.response.redirect, link);
             assert.equal(h.response.body, undefined);
         }
         h.response.redirect = storage;
         h.request.headers['sec-fetch-dest'] = 'embed';
-        hooks[hook](h);
+        await hooks[hook](h);
         assert.equal(h.response.redirect, storage);
         h.request.headers['sec-fetch-dest'] = 'iframe';
-        hooks[hook](h);
+        await hooks[hook](h);
         assert.equal(h.response.redirect, '');
         assert.equal(h.response.type, 'text/html');
         assert.match(h.response.body, /<embed type="application\/pdf" src="\/fs\/storage\?target=fixture.pdf&amp;expire=123">/);
+
+        // When storage streaming is available, stream authorized PDFs directly for embed/iframe without a /fs/ redirect.
+        const pdfBytes = Buffer.from('%PDF-1.7');
+        const expectedPath = hook.includes('ProblemFileDownload')
+            ? 'problem/school/1/additional_file/statement.pdf'
+            : `contest/school/${tid}/private/statement.pdf`;
+        state.storage = { [expectedPath]: pdfBytes };
+        for (const dest of ['embed', 'iframe']) {
+            const direct = new Handler();
+            direct.context.request = { origin };
+            direct.request.path = hook.includes('ProblemFileDownload') ? '/p/1/file/statement.pdf' : `/contest/${tid}/file/private/statement.pdf`;
+            direct.request.query = { noDisposition: '1' };
+            direct.request.headers['sec-fetch-dest'] = dest;
+            direct.args = { filename: 'statement.pdf', type: 'private' };
+            if (hook.includes('ProblemFileDownload')) direct.pdoc = { domainId: 'school', docId: 1 };
+            else direct.tdoc = { domainId: 'school', docId: new ObjectId(tid) };
+            direct.response.redirect = 'https://other.example/fs/file';
+            await hooks[hook](direct);
+            assert.equal(direct.response.redirect, 'https://other.example/fs/file');
+            assert.equal(direct.response.body, undefined);
+
+            direct.response.redirect = storage;
+            await hooks[hook](direct);
+            assert.equal(direct.response.redirect, '');
+            assert.equal(direct.response.type, 'application/pdf');
+            assert.match(direct.response.disposition, /^inline; filename="statement\.pdf"/);
+            assert.equal(direct.headers['Cache-Control'], 'private, no-store');
+            assert.equal(direct.response.body, pdfBytes);
+        }
     }
 });
 

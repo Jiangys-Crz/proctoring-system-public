@@ -1,22 +1,18 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Check, ChevronDown, ChevronRight, Copy, KeyRound, RefreshCw, Save, X } from 'lucide-react';
-import { PlatformSyncSettings } from './PlatformSyncSettings';
+import { ChevronDown, ChevronRight, Save } from 'lucide-react';
 import { api } from './api';
 import { DesktopReleasePanel } from './DesktopReleasePanel';
 import { LiveApiKeysPanel } from './LiveApiKeysPanel';
 import { ContestEventFeedSettings } from './ContestEventFeedSettings';
 import { ReactionBrandingPanel } from './ReactionBrandingPanel';
-import { HYDRO_SETTINGS_VERSION, publicHydroSettings, type HydroConnectionSettings, type HydroSettingsResponse } from '@/lib/hydro-settings-contract';
-import type { HydroConnectionCheckResult } from '@/lib/hydro-connection-check';
 
 interface ExternalLoginSettings {
   apiBase: string;
   appKey: string;
 }
 
-type HydroSettings = HydroConnectionSettings;
 
 interface StorageSettings {
   provider: 'LOCAL' | 'S3';
@@ -46,35 +42,16 @@ const externalFallback: ExternalLoginSettings = {
   appKey: ''
 };
 
-const hydroFallback: HydroSettings = {
-  baseUrl: 'http://localhost',
-  apiKey: '',
-  problemDomainId: 'Problems'
-};
-
 export function SystemPageClient() {
   const [externalSettings, setExternalSettings] = useState<ExternalLoginSettings>(externalFallback);
-  const [hydroSettings, setHydroSettings] = useState<HydroSettings>(hydroFallback);
   const [storageSettings, setStorageSettings] = useState<StorageSettings>(fallback);
-  const [openPanel, setOpenPanel] = useState<'hydro' | 'external' | 'storage' | 'desktop' | 'live' | 'event-feed' | 'branding' | 'sync' | null>('hydro');
+  const [openPanel, setOpenPanel] = useState<'external' | 'storage' | 'desktop' | 'live' | 'event-feed' | 'branding' | null>(null);
   const [message, setMessage] = useState('');
   const [saving, setSaving] = useState('');
   const [isError, setIsError] = useState(false);
-  const [hydroLoaded, setHydroLoaded] = useState(false);
-  const [checking, setChecking] = useState(false);
-  const [generatingKey, setGeneratingKey] = useState(false);
-  const [apiKeyPendingSave, setApiKeyPendingSave] = useState(false);
-  const [connectionCheck, setConnectionCheck] = useState<HydroConnectionCheckResult | null>(null);
 
   async function loadExternalSettings() {
     setExternalSettings(await api<ExternalLoginSettings>('/api/settings/external-login'));
-  }
-
-  async function loadHydroSettings() {
-    const saved = await api<HydroSettingsResponse>('/api/settings/hydro', { cache: 'no-store' });
-    if (saved.settingsVersion !== HYDRO_SETTINGS_VERSION) throw new Error('当前后台服务仍是旧版本，请重新构建并重建监考网页容器后刷新页面');
-    setHydroSettings(publicHydroSettings(saved));
-    setHydroLoaded(true);
   }
 
   async function loadStorageSettings() {
@@ -82,7 +59,7 @@ export function SystemPageClient() {
   }
 
   useEffect(() => {
-    for (const load of [loadExternalSettings, loadHydroSettings, loadStorageSettings]) {
+    for (const load of [loadExternalSettings, loadStorageSettings]) {
       void load().catch(error => { setIsError(true); setMessage(error instanceof Error ? error.message : '系统设置加载失败'); });
     }
   }, []);
@@ -114,26 +91,6 @@ export function SystemPageClient() {
     }
   }
 
-  async function saveHydroSettings() {
-    setMessage('');
-    setIsError(false);
-    setSaving('hydro');
-    try {
-      const saved = await api<HydroSettings>('/api/settings/hydro', {
-        method: 'PUT',
-        body: JSON.stringify(hydroSettings)
-      });
-      setHydroSettings(saved);
-      setApiKeyPendingSave(false);
-      setMessage('已保存评测服务设置');
-    } catch (error) {
-      setIsError(true);
-      setMessage(error instanceof Error ? error.message : '保存失败');
-    } finally {
-      setSaving('');
-    }
-  }
-
   async function saveStorageSettings() {
     setMessage('');
     setIsError(false);
@@ -152,72 +109,7 @@ export function SystemPageClient() {
     }
   }
 
-  function updateHydroSettings(patch: Partial<HydroSettings>) {
-    setHydroSettings(previous => ({ ...previous, ...patch }));
-    setConnectionCheck(null);
-  }
-
-  async function checkConnection() {
-    setChecking(true);
-    setConnectionCheck(null);
-    setMessage('');
-    setIsError(false);
-    try {
-      const result = await api<HydroConnectionCheckResult>('/api/settings/hydro/check', {
-        method: 'POST', body: JSON.stringify(hydroSettings),
-      });
-      setConnectionCheck(result);
-    } catch (error) {
-      setIsError(true);
-      setMessage(error instanceof Error ? error.message : '连接检测失败');
-    } finally {
-      setChecking(false);
-    }
-  }
-
-  async function generateApiKey() {
-    setGeneratingKey(true);
-    setMessage('');
-    setIsError(false);
-    try {
-      const result = await api<{ apiKey: string }>('/api/settings/hydro/api-key', { method: 'POST' });
-      updateHydroSettings({ apiKey: result.apiKey });
-      setApiKeyPendingSave(true);
-      setMessage('API-Key 已生成，请先保存评测服务设置，再复制到评测服务插件中填写');
-    } catch (error) {
-      setIsError(true);
-      setMessage(error instanceof Error ? error.message : 'API-Key 生成失败');
-    } finally {
-      setGeneratingKey(false);
-    }
-  }
-
-  async function copyApiKey() {
-    setIsError(false);
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(hydroSettings.apiKey);
-      } else {
-        const field = document.createElement('textarea');
-        field.value = hydroSettings.apiKey;
-        field.style.position = 'fixed';
-        field.style.opacity = '0';
-        document.body.appendChild(field);
-        try {
-          field.select();
-          if (!document.execCommand('copy')) throw new Error('浏览器未允许复制，请通过 HTTPS 或 localhost 打开后台');
-        } finally {
-          field.remove();
-        }
-      }
-      setMessage('API-Key 已复制，请填写到评测服务的「系统设置 → 考试监考平台 → API-Key」');
-    } catch (error) {
-      setIsError(true);
-      setMessage(error instanceof Error ? error.message : '复制失败');
-    }
-  }
-
-  function panelHeader(panel: 'hydro' | 'external' | 'storage' | 'desktop' | 'live' | 'event-feed' | 'branding' | 'sync', title: string) {
+  function panelHeader(panel: 'external' | 'storage' | 'desktop' | 'live' | 'event-feed' | 'branding', title: string) {
     const open = openPanel === panel;
     return (
       <button className="collapse-header" onClick={() => setOpenPanel(open ? null : panel)}>
@@ -231,7 +123,6 @@ export function SystemPageClient() {
     <div className="grid management-page">
       {message ? <div className="card" role={isError ? 'alert' : 'status'} style={{ color: isError ? '#b42318' : 'var(--accent-2)' }}>{message}</div> : null}
 
-      <section className="card form">{panelHeader('sync', '公网与内网题库、考试同步')}{openPanel === 'sync' ? <PlatformSyncSettings /> : null}</section>
       <section className="card form">
         {panelHeader('desktop', '客户端发布与安装包管理')}
         {openPanel === 'desktop' && <DesktopReleasePanel />}
@@ -250,50 +141,6 @@ export function SystemPageClient() {
       <section className="card form" id="reaction-branding">
         {panelHeader('branding', 'Reaction 组织徽章与默认徽章')}
         {openPanel === 'branding' && <ReactionBrandingPanel />}
-      </section>
-
-      <section className="card form">
-        {panelHeader('hydro', '评测服务设置')}
-        {openPanel === 'hydro' ? (
-          <fieldset className="form" disabled={!hydroLoaded || saving === 'hydro' || checking || generatingKey} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-            <div className="muted">评测设置版本：{HYDRO_SETTINGS_VERSION}</div>
-            <label>
-              评测服务主地址（域名）
-              <input type="url" value={hydroSettings.baseUrl} onChange={(event) => updateHydroSettings({ baseUrl: event.target.value })} placeholder="http://localhost" required />
-            </label>
-            <div className="grid two">
-              <div style={{ display: 'grid', gap: 8 }}>
-                <label>
-                API-Key
-                <input type="password" autoComplete="off" value={hydroSettings.apiKey} readOnly placeholder="由监考后台生成" />
-                </label>
-                <span style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  <button type="button" className="button secondary compact-button" onClick={() => void generateApiKey()}><KeyRound size={16} />{generatingKey ? '生成中…' : hydroSettings.apiKey ? '重新生成 API-Key' : '生成 API-Key'}</button>
-                  <button type="button" className="button secondary compact-button" disabled={!hydroSettings.apiKey || apiKeyPendingSave} onClick={() => void copyApiKey()}><Copy size={16} />复制 API-Key</button>
-                </span>
-                {apiKeyPendingSave ? <span className="muted">新 API-Key 尚未保存，保存后即可复制。</span> : null}
-              </div>
-              <label>
-                题库域 ID
-                <input value={hydroSettings.problemDomainId} onChange={(event) => updateHydroSettings({ problemDomainId: event.target.value })} placeholder="Problems" required />
-              </label>
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
-            <button className="button" onClick={() => void saveHydroSettings()} disabled={saving === 'hydro' || checking}>
-              <Save size={18} />
-              {saving === 'hydro' ? '保存中' : '保存评测服务设置'}
-            </button>
-            <button className="button secondary" onClick={() => void checkConnection()} disabled={saving === 'hydro' || checking}>
-              <RefreshCw size={18} className={checking ? 'spin' : undefined} />
-              {checking ? '检测中…' : '检测连接与配置'}
-            </button>
-            </div>
-          </fieldset>
-        ) : null}
-        {openPanel === 'hydro' && connectionCheck ? <div role="status" style={{ display: 'grid', gap: 10, borderTop: '1px solid var(--border)', paddingTop: 16 }}>
-          <strong style={{ color: connectionCheck.matched ? 'var(--accent-2)' : '#b42318' }}>{connectionCheck.matched ? '连接正常，已核对的配置一致' : '检测完成，服务配置或插件版本需要调整'}</strong>
-          {connectionCheck.checks.map(item => <div key={item.label} style={{ display: 'flex', alignItems: 'flex-start', gap: 8, color: item.matched === false ? '#b42318' : undefined }}>{item.matched === true ? <Check size={17} /> : item.matched === false ? <X size={17} /> : <span>—</span>}<div><strong>{item.label}</strong><div className="muted">{item.message}</div></div></div>)}
-        </div> : null}
       </section>
 
       <section className="card form">

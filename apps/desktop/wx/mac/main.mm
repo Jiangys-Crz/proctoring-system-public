@@ -588,6 +588,14 @@ private:
             if (!quitting_) bridge_->Push("browser:refresh-shortcut");
             return false;
         }
+        if (browser_ && browser_->ExamTabsOpen()) {
+            const bool shift = flags & NSEventModifierFlagShift;
+            const char* action = command && key == "t" ? "new" : command && key == "w" ? "close"
+                : command && key == "\t" ? (shift ? "previous-tab" : "next-tab")
+                : (mac && key == "[") || (alt && event.keyCode == 123) ? "back"
+                : (mac && key == "]") || (alt && event.keyCode == 124) ? "forward" : nullptr;
+            if (action) { bridge_->Push("browser:tab-action", {{"action", action}}); return false; }
+        }
         if (event.keyCode == 103 || event.keyCode == 111 || (alt && event.keyCode == 118)) return false;
         if (command && (key == "q" || key == "w")) return false;
         if (mac && (key == "[" || key == "]" || key == "h" || key == "m")) return false;

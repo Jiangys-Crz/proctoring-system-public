@@ -1,5 +1,5 @@
 import { queueContestRejudge } from '@/lib/contest-rejudge';
-import { federationChange } from '@/lib/exam-federation-store';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { requireUser, AuthError } from '@/lib/auth';
 import { prisma } from '@/lib/db';
@@ -24,7 +24,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       await prisma.contestSubmission.update({
         where: { id: submission.id },
         data: {
-          ...federationChange(), judgeForced: false, status: 30,
+          judgeWriteToken: randomUUID(), judgeForced: false, status: 30,
           statusText: '成绩已取消',
           score: 0,
           deferredJudge: false,

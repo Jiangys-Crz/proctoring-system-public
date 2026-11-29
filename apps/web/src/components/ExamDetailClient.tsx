@@ -4,6 +4,7 @@ import { formatScore } from '@cwnupaa/proctor-shared';
 
 import { browserExamPlatformName, isBrowserExam, type ExamPlatform } from '@cwnupaa/proctor-shared';
 import { HydroBrowserFields } from './HydroBrowserFields';
+import { ExamBrowserPolicyPanel } from './ExamBrowserPolicyPanel';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
@@ -32,7 +33,7 @@ import { resolveRoomCandidateInput, type RoomCandidateInputType } from '@/lib/ro
 
 type Role = 'ADMIN' | 'SUPER_ADMIN';
 type DetailRoute = 'status' | 'login' | 'login-restrictions' | 'qa' | 'print' | 'monitor' | 'screen' | 'settings';
-type SettingsRoute = 'base' | 'problems' | 'candidates' | 'rooms' | 'external-board';
+type SettingsRoute = 'base' | 'problems' | 'candidates' | 'rooms' | 'external-board' | 'browser-policy';
 type CandidateStatus =
   | 'NOT_REQUESTED'
   | 'REQUESTING'
@@ -2123,8 +2124,10 @@ export function ExamDetailClient({
             <button className={`button ${settingsTab === 'rooms' ? '' : 'secondary'}`} onClick={() => routeToSettings('rooms')}>考室管理</button>
             <button className={`button ${settingsTab === 'candidates' ? '' : 'secondary'}`} onClick={() => routeToSettings('candidates')}>考生管理</button>
             <button className={`button ${settingsTab === 'external-board' ? '' : 'secondary'}`} onClick={() => routeToSettings('external-board')}>外榜推送</button>
+            {isBrowserExam(state.exam.platform) ? <button className={`button ${settingsTab === 'browser-policy' ? '' : 'secondary'}`} onClick={() => routeToSettings('browser-policy')}>浏览器拦截</button> : null}
           </nav>
 
+          {settingsTab === 'browser-policy' && isBrowserExam(state.exam.platform) ? <ExamBrowserPolicyPanel key={examId} examId={examId} /> : null}
           {settingsTab === 'external-board' ? <ExternalBoardSettings key={examId} examId={examId} hydroBrowser={state.exam.platform === 'HYDRO_BROWSER'} /> : null}
 
           {settingsTab === 'problems' && isBrowserExam(state.exam.platform) ? <section className="card"><h2>{browserExamPlatformName(state.exam.platform)} 题目管理</h2><p>本场考试的题目、提交、判题、排行榜、答疑和打印由 {browserExamPlatformName(state.exam.platform)} 管理。</p><a className="button secondary" href={`${state.exam.platformBaseUrl}/contest/${state.exam.platformContestId}`} target="_blank" rel="noreferrer">打开 {browserExamPlatformName(state.exam.platform)} 比赛</a></section> : null}
@@ -2153,7 +2156,7 @@ export function ExamDetailClient({
                   <label>NovaJudge 比赛 ID<input inputMode="numeric" value={examForm.platformContestId} onChange={event => updateExamForm({ ...examForm, platformContestId: event.target.value })} /></label>
                   <label>NovaJudge 外榜 API Key<input type="password" autoComplete="new-password" placeholder="同一站点留空保留原密钥" value={examForm.novaJudgeApiKey || ''} onChange={event => updateExamForm({ ...examForm, novaJudgeApiKey: event.target.value })} /></label>
                   <label>NovaJudge 数据时区<input value={examForm.novaJudgeTimezone || 'Asia/Shanghai'} placeholder="Asia/Shanghai" onChange={event => updateExamForm({ ...examForm, novaJudgeTimezone: event.target.value })} /></label>
-                  <p className="muted">监考、控屏和考生管理在本平台进行。答题设置由 NovaJudge 管理，请保持双方比赛时间及考生账号一致。</p>
+                  <p className="muted">站点地址和比赛 ID 可在考试开放登录前修改。请保持双方比赛时间及考生账号一致。</p>
                 </> : null}
                 {examForm.platform === 'HYDRO_BROWSER' ? <HydroBrowserFields baseUrl={examForm.platformBaseUrl} contestId={examForm.platformContestId} apiKey={examForm.hydroBrowserApiKey || ''} apiKeyConfigured={examForm.hydroBrowserApiKeyConfigured} eventFeedApiKey={examForm.hydroBrowserEventFeedApiKey || ''} eventFeedApiKeyConfigured={examForm.hydroBrowserEventFeedApiKeyConfigured} onApiKey={hydroBrowserApiKey => updateExamForm({ ...examForm, hydroBrowserApiKey })} onEventFeedApiKey={hydroBrowserEventFeedApiKey => updateExamForm({ ...examForm, hydroBrowserEventFeedApiKey })} onBaseUrl={platformBaseUrl => updateExamForm({ ...examForm, platformBaseUrl })} onContestId={platformContestId => updateExamForm({ ...examForm, platformContestId })} /> : null}
                 <label>

@@ -263,7 +263,7 @@ void Load(WKWebView* view, std::string_view address) {
     auto* url = [NSURL URLWithString:Ns(address)];
     if (url) [view loadRequest:[NSURLRequest requestWithURL:url]];
 }
-void CompileRules(WKWebView* view, const Json& rules, std::function<void(bool)> completion) {
+void CompileRules(WKWebView* view, const Json& rules, std::function<void(bool)> completion, std::function<bool()> current) {
     // WK requires compiling a list before navigation. Remove the compiled copy
     // after attaching, since a policy can contain details of a specific exam.
     NSString* identifier = [@"proctor-wk-" stringByAppendingString:NSUUID.UUID.UUIDString];
@@ -271,12 +271,15 @@ void CompileRules(WKWebView* view, const Json& rules, std::function<void(bool)> 
     [store compileContentRuleListForIdentifier:identifier encodedContentRuleList:Ns(rules.dump())
         completionHandler:^(WKContentRuleList* list, NSError*) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (list) {
+                const bool valid = list && (!current || current());
+                if (valid) {
                     [view.configuration.userContentController removeAllContentRuleLists];
                     [view.configuration.userContentController addContentRuleList:list];
+                }
+                if (list) {
                     [store removeContentRuleListForIdentifier:identifier completionHandler:^(NSError*) {}];
                 }
-                completion(list != nil);
+                completion(valid);
             });
         }];
 }

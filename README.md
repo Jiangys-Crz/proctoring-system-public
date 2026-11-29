@@ -1,6 +1,6 @@
 # Proctoring System
 
-开源的算法竞赛线上监考平台，包含管理后台、考生网页、Windows/macOS 桌面客户端、原生移动端和 HydroOJ 评测桥接插件。
+开源的算法竞赛线上监考平台，包含管理后台、考生网页、Windows/macOS 桌面客户端、原生移动端和 本地题库与判题服务。
 
 
 本仓库是独立的公开源码版本，采用 [GNU AGPL v3](LICENSE)（`AGPL-3.0-only`）。第三方组件保留各自的许可证，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
@@ -14,7 +14,7 @@
 
 | 使用方式 | 在哪里创建比赛、提交 | Reaction | CCS 直播数据 | 官网外榜推送 |
 | --- | --- | --- | --- | --- |
-| 本平台考试，Hydro 只负责评测（`HYDRO/local`） | 监考后台创建考试，客户端使用本平台答题页 | 支持录制、生成、导出；暂不显示前后名次 | 本次未提供此模式的 CCS | 支持，在本场「外榜推送」开启 |
+| 本平台题库与评测（`HYDRO/local`） | 监考后台创建考试，客户端使用本平台答题页 | 支持录制、生成、导出；暂不显示前后名次 | 本次未提供此模式的 CCS | 支持，在本场「外榜推送」开启 |
 | HydroOJ（监考与浏览器）（`HYDRO_BROWSER`） | Hydro 创建原生比赛，监考考试关联其 ID，客户端打开 Hydro 题目 | 固定时间 XCPC 支持；可靠基线后的判题保存前后名次 | 支持原生固定时间 `acm`（XCPC），ICPC Live 可直连 | 支持，在同一「外榜推送」开启 |
 
 - **搭建直播与 Reaction**：[完整部署、鉴权、ICPC Live/CDS、WHEP、OBS 和启动顺序](docs/hydro-live-deployment.md)。
@@ -28,24 +28,20 @@
 - `apps/client-web`：独立考生网页端（默认端口 `4032`），完整替代微信小程序并通过 WHIP 推送第二机位视频。
 - `apps/desktop`：Windows/macOS 桌面监考客户端，基于 Electron 22，兼容 Windows 7 到 Windows 11。
 - `apps/miniprogram`：原微信小程序实现，保留用于兼容；新部署优先使用 `apps/client-web`。
-- `hydro-plugin/cwnupaa-proctor-auth`：Hydro 题库/评测、浏览器监考与外榜数据插件。XCPC CCS 在独立 `hydro-ccs-api` 仓库维护，监考仅通过 HTTP 消费；不会自动修改旁边的 Hydro 工作区。
+- `hydro-plugin/cwnupaa-proctor-auth`：Hydro 浏览器监考与比赛信息同步插件。XCPC CCS 在独立 `hydro-ccs-api` 仓库维护，监考仅通过 HTTP 消费；不会自动修改旁边的 Hydro 工作区。
 - `packages/shared`：三端共享枚举、类型和校验 schema。
 
 Windows 安装/更新向导会检查 Win7 SP1 的 PowerShell 5.1 环境，按需安装随包的微软离线组件。
 需要重启时保留旧客户端并提示重启后重新运行安装包；赛前操作流程与构建说明见
 [Windows 7 环境准备](apps/desktop/WINDOWS7_PREREQUISITES.md)。
 
-### 独立比赛网页与 Hydro 对接
+### 本平台考试、题库与判题
 
-桌面端加载本项目的 `/contest` 页面。考试、学生身份、提交权限和成绩保存在监考平台；Hydro 只提供题库和 Judger。监考后台使用 API-Key 调用插件，不需要 Hydro 登录账号、密码、签名密钥或考试归属匹配，浏览器不会拿到密钥。
-
-后台「系统设置 → 评测服务设置」填写 Hydro 主地址、API-Key 与题库域；Hydro「系统设置 → 考试监考平台」只需同一 API-Key 和题库域（默认 `Problems`）。部署时覆盖当前启用的 `hydro-plugin/cwnupaa-proctor-auth` 插件目录并重启 Hydro。
-
-后台试运行、公开测试与正式答题使用 Hydro 返回的真实语言编号，完整显示可用语言族及版本，并遵守题目/考试限制。详见 [插件部署说明](hydro-plugin/cwnupaa-proctor-auth/README.md)。旧 Hydro 比赛页和签名登录票据仅作为兼容接口保留。
+桌面端加载本项目的 `/contest` 页面。题库、考试、学生身份、提交和成绩保存在监考平台，编程提交由本项目运行的 Hydro 判题器和独立沙箱处理。超级管理员在「题库管理」创建或编辑编程题、客观题和导入 HydroOJ 题包。详见 [题库使用和迁移说明](docs/problem-authoring.md)。
 
 桌面端 `apps/desktop/src/renderer/config.js` 的 `PROCTOR_CLIENT_WEB_URL` 填写学生网页地址，如 `https://proctorstu.example.org`。
 
-当前没有真实 Hydro API 时，可在 `apps/client-web` 启动开发服务后使用以下地址预览完整比赛流程：
+开发独立比赛网页时，可在 `apps/client-web` 启动开发服务后使用以下地址预览完整比赛流程：
 
 ```text
 /contest?mock=1                         # 开赛前倒计时、规则与参考文件
@@ -54,13 +50,7 @@ Windows 安装/更新向导会检查 Win7 SP1 的 PowerShell 5.1 环境，按需
 /contest?mock=1&phase=running&rule=acm # ACM：只显示最终状态
 ```
 
-Mock 模式只在开发环境默认允许；生产构建需要显式设置 `NEXT_PUBLIC_PROCTOR_CONTEST_MOCK=1`，且不会连接或伪造真实 Hydro 数据。接入真实 Hydro 后不要开启此配置。
-
-### 公网与内网题库、考试同步
-
-题库管理提供「创建题目」，支持混合客观题题组、编程题及后台测试点，自动生成 Hydro 题面与配置，保存完整后接续已有多端题库同步。使用及静态审查说明见 [题库创建](docs/problem-authoring.md)。
-
-系统设置统一配置两端域名与 API Key。公网发布考试后打开同步开关，内网通过「添加考试 → 导入公网考试」粘贴详情链接即可建立映射；题库仅同步评测服务选定的域，使用 Hydro 内部 `docId` 识别题目，自定义展示题号不影响映射。升级步骤、同步范围及使用方法见 [公网与内网同步](docs/platform-sync.md)。
+Mock 模式只在开发环境默认允许；生产构建需要显式设置 `NEXT_PUBLIC_PROCTOR_CONTEST_MOCK=1`。正式考试关闭此配置。
 
 ### 直播 API
 
@@ -68,9 +58,9 @@ Mock 模式只在开发环境默认允许；生产构建需要显式设置 `NEXT
 
 ### HydroOJ 浏览器监考考试
 
-在 HydroOJ 创建原生比赛并将选手加入比赛名单。发布监考考试时选择「HydroOJ（监考与浏览器）」，填写 HydroOJ 站点地址及比赛链接中 `/contest/` 后的 24 位 ID。域内比赛的地址填到 `/d/域ID`，例如 `http://127.0.0.1:8888/d/example`。在考试中填写该 HydroOJ 监考插件的 API-Key，即可使用与系统评测服务不同的站点，无须修改全局评测服务或题库同步映射。已有同站考试未单独配置 Key 时继续使用全局评测 Key；编辑时留空保留已保存的 Key，更换站点须重新填写。直播或大屏如使用该站点的 CCS EventFeed，也在同一场考试中填写 EventFeed 密钥；只填密钥，站点地址和比赛 ID 沿用考试配置，系统设置只保留 NovaJudge 的 EventFeed 凭据。赛制、比赛类型及判题均由 HydroOJ 管理，监考考试无须填写或读取这些配置。两边的开考和结束时间应一致，监考名单使用与 HydroOJ 相同的用户名和密码。
+在 HydroOJ 创建原生比赛并将选手加入比赛名单。发布监考考试时选择「HydroOJ（监考与浏览器）」，填写 HydroOJ 站点地址及比赛链接中 `/contest/` 后的 24 位 ID。域内比赛的地址填到 `/d/域ID`，例如 `http://127.0.0.1:8888/d/example`。在本场考试中填写该 HydroOJ 站点监考插件的 API-Key。编辑时留空保留已保存的 Key，更换站点须重新填写。Reaction、直播和大屏如使用该站点的 CCS EventFeed，也在同一场考试中填写 EventFeed 密钥。站点地址和比赛 ID 沿用考试配置。赛制、比赛类型及判题均由 HydroOJ 管理，监考考试无须填写或读取这些配置。两边的开考和结束时间应一致，监考名单使用与 HydroOJ 相同的用户名和密码。
 
-考生通过审核并确认开考后，客户端自动打开 HydroOJ 的比赛页面。题目、提交、评测及榜单由 HydroOJ 处理，监考、锁定和重连仍由监考平台处理。内置浏览器仅放行当前比赛所需页面和同站资源，客户端退出考试时清理浏览器中的 HydroOJ 会话。
+考生登录申请获准后，客户端完成 HydroOJ 登录，考试开始后显示比赛页面。题目、提交、评测及榜单由 HydroOJ 处理，监考、锁定和重连仍由监考平台处理。内置浏览器仅放行当前比赛所需页面和同站资源，客户端退出考试时清理浏览器中的 HydroOJ 会话。
 
 此模式需要 HydroOJ 原生密码登录、已加入比赛的选手账号，以及该站点监考插件配置的 API-Key。发布时会在 HydroOJ 启用比赛保护。HydroOJ 原生开考至结束期间，普通浏览器无法进入此比赛，复制 Cookie 也无法进入。比赛管理人员保留管理权限，比赛结束后自动恢复 HydroOJ 原有访问规则。首次部署此模式需升级 HydroOJ 插件、监考后台和桌面客户端，并执行 `pnpm db:push` 增加考试平台类型。仅本次 HydroOJ 考试独立密钥功能只需要更新监考后台并执行 `deployment/migrations/20261124-hydro-browser-exam-api-key.sql` 和 `deployment/migrations/20261124-hydro-browser-event-feed-key.sql`，无须修改或重打包客户端。
 
@@ -78,11 +68,11 @@ Mock 模式只在开发环境默认允许；生产构建需要显式设置 `NEXT
 
 发布考试时选择「NovaJudge（监考与浏览器）」，填写比赛名称、开始时间、时长、比赛管理员、NovaJudge 平台域名、比赛 ID 和外榜 API Key。此类型无需配置 Hydro 或选择本平台题目。个人赛、团队账号、考室审核方式、手机第二机位、电脑摄像头及录像要求沿用监考平台设置。
 
-先在 NovaJudge 的对应比赛建立选手账号，再把同一考号（NovaJudge username）和密码导入监考平台；账号必须为该比赛的 TEAM 选手。两边开始、结束时间应保持一致。考生完成监考登录、审核及确认开考后，服务端调用 NovaJudge 现有 `/api/cli/login`，桌面客户端将 `user_token` 安装为平台域名下的 HttpOnly Cookie，直接进入 `/contest/{比赛ID}`。答题界面只有浏览器工具栏、考试计时及监考状态，不显示本平台答题侧栏。题目、提交、判题、答疑、打印和榜单由 NovaJudge 处理；屏幕与摄像头推流、异常检测、锁定/解锁、第二机位、控屏、考室和考生管理继续使用本平台。
+先在 NovaJudge 的对应比赛建立选手账号，再把同一考号（NovaJudge username）和密码导入监考平台；账号必须为该比赛的 TEAM 选手。两边开始、结束时间应保持一致。考生登录申请获准后，服务端调用 NovaJudge 现有 `/api/cli/login`，桌面客户端将 `user_token` 安装为平台域名下的 HttpOnly Cookie，考试开始后显示 `/contest/{比赛ID}`。答题界面只有浏览器工具栏、考试计时及监考状态，不显示本平台答题侧栏。题目、提交、判题、答疑、打印和榜单由 NovaJudge 处理；屏幕与摄像头推流、异常检测、锁定/解锁、第二机位、控屏、考室和考生管理继续使用本平台。
 
 NovaJudge 登录状态包含 `loginSource: PROCTORING`，并为该比赛账号生成随机访问凭据。凭据在桌面客户端主进程内保存，仅向 NovaJudge 平台域名注入请求头；NovaJudge 同时验证 JWT、数据库绑定及请求头。监考登录后，普通网页账号密码登录、IP 自动登录、旧浏览器 Cookie 和复制到浏览器的监考 Cookie 都无法访问；重新监考登录会使之前的绑定失效。账号保持监考专用，退出客户端不会恢复普通浏览器登录。
 
-浏览器页面限定于所选比赛，所有网络资源必须来自配置的 NovaJudge **完整 origin（协议、域名、端口）**。禁止站外资源、弹窗和跳转；同平台题目附件、题解、ZIP 等下载及 Blob 下载正常支持，跨平台重定向下载会被阻止。附件应托管在该 NovaJudge 域名下。首次进入新监考会话、结束考试或切换会话时清除旧的 NovaJudge 浏览器登录信息。登录失败支持自动/手动重试，监考老师的「重新登录 NovaJudge」通过心跳通知桌面端重新获取凭据。
+HydroOJ 与 NovaJudge 考试发布后，在开放考生登录前可以修改站点地址和比赛编号。每场考试的「浏览器拦截」设置支持录入允许访问的外部链接，修改通过客户端心跳下发。符合规则的外链在新标签页打开；客户端保留监考状态、退出清理和重新登录功能。
 
 「NovaJudge 外榜 API Key」用于**读取 NovaJudge 数据及授权监考专用登录**，必须属于 NovaJudge 超级管理员的启用密钥（在 NovaJudge 后台创建并启用），不会发给考生。官网推送密钥、官网赛事 ID 和实时推送开关仍在「考试管理 → 外榜推送」中配置。后台读取 `/api/contests/{ID}/problems` 和 `/submissions`，转换为现有官网外榜格式，只同步监考名单内账号在本场考试时间范围内的提交，以每批最多 50 条记录同步，并保存成功推送的内容指纹；失败/部分接收会重试，重判结果会重新推送。两个平台的考号需与官网审核通过的比赛报名账号一致。
 
@@ -96,14 +86,14 @@ NovaJudge 当前导出的 `submit_time` 没有时区，发布页的「NovaJudge 
 
 ### Hydro Reaction 自动录像
 
-Reaction 支持上表两种 Hydro 考试。本平台考试读取本地已同步的提交结果，目前没有前后名次；原生固定时间 XCPC 通过独立 `hydro-ccs-api 1.x` 的 HTTP 事件流获取提交、判题和前后名次。CCS 的功能更新只在独立仓库完成，监考不包含其服务端实现。历史结果、打星队及名次依据不足时隐藏数字名次。所有模式均须提前启用并保持客户端上传录像，开启前的提交不会补录。
+Reaction 支持上表两种 Hydro 考试。本平台考试读取本地判题结果，目前没有前后名次；原生固定时间 XCPC 通过独立 `hydro-ccs-api 1.x` 的 HTTP 事件流获取提交、判题和前后名次。CCS 的功能更新只在独立仓库完成，监考不包含其服务端实现。历史结果、打星队及名次依据不足时隐藏数字名次。所有模式均须提前启用并保持客户端上传录像，开启前的提交不会补录。
 
 #### 升级与操作顺序
 
 1. 用 `hydrooj addon list` 确认 Hydro **实际启用的插件目录**。监考插件升级至 **0.4.1**，原生 Reaction 另安装独立 **`hydro-ccs-api 1.x`**，配置比赛清单和独立未封榜读取密钥。迁移顺序与以后只更新 CCS 的方法见 [独立 CCS 接入](docs/hydro-ccs.md)。仅更新监考 Web 不会更新 Hydro 插件。
 2. 更新监考 Web 与 Recorder 的代码、依赖，执行 `pnpm db:generate`、`pnpm build:web`，按原部署方式重启 Web。已有 Reaction 和外榜表的部署，本次不新增 MySQL 结构；旧版缺表时按下方迁移流程处理，不能重置数据库。
 3. 选手机器更新监考客户端。本次修复了 Hydro 资源加载、点击题目新窗口和后退回到登录页的问题，发布时执行 `pnpm build:desktop` / `pnpm dist:desktop:win` 并安装包含这些修复的客户端；无需给 Hydro 页面另打临时兼容补丁。
-4. 在 Web 和 Recorder 配置相同数据库、存储及 CCS 环境。原生比赛填写 `REACTION_HYDRO_CCS_ORIGIN`、`REACTION_HYDRO_CCS_API_KEY`，后者与独立插件 `hydroCcsApi.adminApiKey` 一致。按[生成器部署说明](docs/reaction-generator.md)准备 Python、FFmpeg/FFprobe 和字体。在 **`apps/web` 工作目录**常驻运行 `node --env-file=.env --import tsx scripts/reaction-recorder.ts`；只启动 Web 不会处理录像队列。Docker 须显式注入配置、增加 Recorder 服务并共享存储，见下方 [Docker 说明](#5-docker-部署需要补齐的内容)。
+4. 为 Web 和 Recorder 配置相同的数据库和存储。HydroOJ 浏览器考试在本场「HydroOJ 接入」填写 EventFeed 密钥，其他 Hydro 原生比赛可按[独立 CCS 接入](docs/hydro-ccs.md)配置服务端授权。按[生成器部署说明](docs/reaction-generator.md)准备 Python、FFmpeg/FFprobe 和字体。在 **`apps/web` 工作目录**常驻运行 `node --env-file=.env --import tsx scripts/reaction-recorder.ts`；只启动 Web 不会处理录像队列。Docker 须显式注入配置、增加 Recorder 服务并共享存储，见下方 [Docker 说明](#5-docker-部署需要补齐的内容)。
 5. 在「考试详情 → Reaction 录像」开启并保存，等待“已连接”。原生比赛的监考考号须与实际 Hydro 提交用户名完全一致；本平台考试按本平台考号匹配，无需在 Hydro 另建选手账号。
 6. 用更新后的客户端提交，等待保存后点击「生成竖屏」或开启自动生成，再预览、下载或「批量导出 MP4（ZIP）」。本平台提交文件名为 **`sub_<UUID>.mp4`**，原生 Hydro 为 **`<24位ObjectId>.mp4`**，均完整保留原始 ID。升级导出校验后，已有视频无需重新生成。详见[导出说明](docs/reaction-export.md)。
 
@@ -111,8 +101,8 @@ Reaction 支持上表两种 Hydro 考试。本平台考试读取本地已同步�
 
 | 用途 | 填写位置 | 消费者 |
 | --- | --- | --- |
-| Hydro 评测 API-Key | 监考「系统设置 → 评测服务设置」与 Hydro「控制面板 → 系统设置 → 考试监考平台 → API-Key」填写同一值；使用其他 HydroOJ 站点比赛时，在本场考试单独填写该站点插件 API-Key | 评测同步；浏览器监考（本场 Key 优先）、外榜源数据读取 |
-| Hydro CCS 未封榜读取密钥 | Hydro「系统设置 → CCS 比赛数据接口」与 Web/Recorder 的 `REACTION_HYDRO_CCS_API_KEY`；直播/大屏 EventFeed 在对应 HydroOJ 浏览器考试中填写同一密钥 | 原生 Reaction 与考试 EventFeed；比赛也必须加入 CCS 允许清单 |
+| HydroOJ 监考 API-Key | 在本场 HydroOJ 浏览器考试中填写，对应站点在「控制面板 → 系统设置 → 考试监考平台」保存同一密钥 | 浏览器监考和比赛信息读取 |
+| Hydro CCS 未封榜读取密钥 | Hydro「系统设置 → CCS 比赛数据接口」生成，填入 HydroOJ 浏览器考试的 EventFeed 密钥；其他原生比赛可通过 Web/Recorder 环境配置 | 原生 Reaction 与考试 EventFeed；比赛也必须加入 CCS 允许清单 |
 | Hydro CCS 直播用户名 / 密码 / 比赛清单 | Hydro「系统设置 → CCS 比赛数据接口」；清单如 `system/691000000000000000000001` | ICPC Live 或 CDS 的 HTTP Basic 认证 |
 | 监考直播 API Key | 监考「系统设置 → 直播 API Key 管理」 | 屏幕/摄像头的 WHEP/HLS 播放地址 |
 | 官网外榜推送密钥 | 本场「考试管理 → 外榜推送」，同时填写官网域名和赛事 ID，打开推送开关 | 官网 `/api/external/board/{eventId}/problems` 和 `/submissions` |
@@ -348,8 +338,6 @@ APP_BASE_URL="http://localhost:4031"
 SESSION_SECRET="replace-with-at-least-32-random-characters"
 CWNUPAA_EXTERNAL_API_BASE="https://www.example.org/api"
 CWNUPAA_EXTERNAL_APP_KEY="replace-with-cwnupaa-app-key"
-HYDRO_PROCTOR_SHARED_SECRET="" # 仅旧登录票据使用；当前判题无需配置
-HYDRO_PROCTOR_API_KEY="replace-with-a-second-random-api-key"
 ```
 
 如需 NovaJudge Reaction，还须按上方 [完整升级流程](#novajudge-reaction-自动录像与-ccs-授权) 在同一文件填写 CCS 和生成器配置、安装运行依赖并单独启动 Recorder。已有旧库先按该流程检查迁移分支；下面的初始化命令面向新部署。
@@ -407,7 +395,7 @@ docker compose up -d media
 浏览器 WHIP 媒体需要 ICE 可达地址。局域网部署填写服务器局域网 IP，公网部署填写媒体公网 IP 或域名：直接部署映射 TCP/UDP `8189`；[Caddy 网关部署](deployment/CADDY_GATEWAY.md) 使用公网 TCP/UDP `443` 和配套的媒体配置。
 
 ```env
-MEDIA_WEBRTC_ADDITIONAL_HOSTS="192.168.50.30"
+MEDIA_WEBRTC_ADDITIONAL_HOSTS="192.168.1.20"
 # 本地仅运行 media 容器、后台使用 pnpm 启动时：
 MEDIA_AUTH_HTTP_ADDRESS="http://host.docker.internal:4031/api/media/auth"
 ```
@@ -440,7 +428,7 @@ MEDIA_AUTH_HTTP_ADDRESS="http://host.docker.internal:4031/api/media/auth"
 初始超级管理员：
 
 - 账号：`admin`
-- 生产首次部署必须设置 `BOOTSTRAP_ADMIN_PASSWORD`（至少 12 位独立密码，不接受公开默认值或示例占位符）；开发模式未配置时才使用 `LocalDemoOnly403!`。初始化完成会持久记录；后续重启或运行 seed 不会重置密码、权限或停用状态，也不会重新创建已删除账号。
+- 生产首次部署必须设置 `BOOTSTRAP_ADMIN_PASSWORD`（至少 12 位独立密码，不接受公开默认值或示例占位符）；开发模式未配置时才使用 `CWNUPAAc403`。初始化完成会持久记录；后续重启或运行 seed 不会重置密码、权限或停用状态，也不会重新创建已删除账号。
 
 ## 生产服务器部署
 
@@ -500,7 +488,7 @@ MEDIA_TLS_KEY_PATH=/etc/letsencrypt/live/proctorstream.example.org/privkey.pem
 
 模板中的 `/etc/letsencrypt/` 路径仅为示例，使用 Caddy 时须改成 Caddy 实际保存或导出的宿主机证书、私钥路径，证书覆盖 `proctorstream.example.org`。Compose 将文件只读挂载到媒体容器。证书续期后重启 `media` 以加载新证书。
 
-Hydro 实际服务地址、API-Key 与题库域在后台「系统设置 → 评测服务设置」中保存，再填写到 Hydro 插件。使用协会外部登录时配置 `CWNUPAA_EXTERNAL_APP_KEY`；内置管理员登录无需该项。保留现有部署的密码和密钥，不要在更新时重新生成数据库密码。
+HydroOJ 浏览器考试在每场考试中保存站点、比赛 ID 和监考插件 API-Key。使用协会外部登录时配置 `CWNUPAA_EXTERNAL_APP_KEY`；内置管理员登录无需该项。保留现有部署的密码和密钥，不要在更新时重新生成数据库密码。
 
 ### 3. 启动与验证
 
@@ -534,7 +522,7 @@ curl -f http://127.0.0.1:4031/api/health
 先覆盖 Hydro 当前启用的监考插件目录并重启 Hydro，再更新两个网页容器。插件位置可用 `hydrooj addon list` 查看；如果不是 addon 安装方式，使用已有插件的实际安装目录。不要把仓库中的源码目录误当成 Hydro 已启用目录。
 
 ```bash
-cd /srv/proctoring-system-public
+cd /opt/proctoring-system
 git pull --ff-only
 bash scripts/deploy-caddy.sh
 docker compose -f docker-compose.caddy.yml logs --tail=100 web
@@ -542,33 +530,11 @@ docker compose -f docker-compose.caddy.yml logs --tail=100 web
 
 只有镜像构建成功才会更新容器。若出现 `ERROR` 或 `failed to solve`，先解决构建错误；单独执行 `up --force-recreate` 会继续使用已有旧镜像，页面仍会显示旧版。
 
-网页容器启动时自动进行数据库升级：保留旧用户 ID、权限和考室关系，增加姓名＋学号身份索引、官网登录绑定及永久测试账号表。无需重建数据库、删除卷或重新创建 `.env`。当前 Caddy、域名及媒体端口配置可继续使用。两端保留已有 API-Key 与题库域，后台点击「检测连接与配置」，然后分别提交试运行、公开测试和正式考试的 Python 3 代码。
-
-本次评测设置页面显示版本 `2026.10.08.2`。更新后可通过下列只读检查确认实际运行服务：
-
-```bash
-curl -fsS http://127.0.0.1:4031/api/health
-curl -fsS https://proctoring.example.org/api/health
-```
-
-两处都应包含 `settingsVersion: "2026.10.08.2"`。若本机地址返回新版本而公网没有，检查 Caddy 的监考域名是否仍转发到其他容器或端口。若两处都没有新版本，重新构建并强制重建 `web` 容器。更新后刷新设置页面；页面与服务版本不一致会显示明确提示。
-
-配置检测支持新版嵌套及平铺返回格式。能够识别旧插件返回，显示需要升级 Hydro 实际启用插件目录，而不再把缺少 `authMode` 的旧格式笼统报告为“配置检测结果无效”，也不会把旧协议误报为新版判题正常。Hydro 插件 `0.2.1` 的检查返回包含版本号。
+升级已有数据库前，先备份并应用迁移文件。需要保留旧考试的 Hydro 题库时，按 [题库迁移说明](docs/problem-authoring.md) 离线导入。在切换 Web 容器后，可以用 `/api/health` 核对后台与数据库是否可访问。
 
 ## HydroOJ 插件部署
 
-插件源码位于：
-
-```text
-hydro-plugin/cwnupaa-proctor-auth
-```
-
-1. 将整个目录覆盖到 Hydro 当前正在启用的插件目录，重启 Hydro。仅更新监考 Docker 容器不会替换 Hydro 插件。
-2. Hydro「系统设置 → 考试监考平台」保留已有 API-Key 与题库域；在监考后台填写 Hydro 主地址及同样的 API-Key、题库域。
-3. 点击「检测连接与配置」验证 API-Key 和题库域。当前接口不需要签名、服务账号、密码或 UID。
-4. 分别提交后台试运行、公开测试和正式考试的 Python 3 代码验证实际评测。旧记录和题库继续保留。
-
-完整接口及升级说明见 [插件说明](hydro-plugin/cwnupaa-proctor-auth/README.md)。
+将 [监考插件](hydro-plugin/cwnupaa-proctor-auth/README.md) 安装到 Hydro 实际启用的插件目录并重启 Hydro。在 Hydro「系统设置 → 考试监考平台」配置 API-Key，在监考后台对应浏览器考试中填入该 Key。题库与评测由监考平台直接提供。
 
 ## 域名变更后如何更新各端
 
@@ -661,7 +627,7 @@ Markdown 和 HTML 题面的 `file://文件名`、相对附件链接及 Hydro 题
 
 ### 公开系统测试考试
 
-管理员在后端环境变量中设置 `PUBLIC_TEST_PROBLEM_ID`，默认 `A1`，填写 Hydro 题库中已有编程题的题号（PID，也支持数字 docId）。题库域沿用系统设置中的 Hydro 题库域。Docker 部署在根目录 `.env` 设置后重建 `web` 容器，本地部署修改后重启后端。答题页读取该题的真实题面、语言限制和判题编号；不存在或不是编程题时会显示配置错误，不再自动创建 A+B 题。此次语言修复需要覆盖 Hydro 实际启用的完整插件目录并重启 Hydro，以加载新增的 `judge-language-list.ts`；随后重新构建后台与考生网页。
+后端环境变量 `PUBLIC_TEST_PROBLEM_ID` 指定本机题库中的编程题，接受题号或数字 ID，默认 `A1`。首次进入系统测试时，如果本机题库里没有 `A1`，系统创建一道 A + B 入门题。其他题号需要提前导入或创建。测试答题页从同一题目版本加载题面、语言限制和测试数据。Docker 部署修改根目录的 `.env` 后重建 `web` 容器。
 
 下载主页的「参加系统测试考试」进入 `/test`，服务启动后自动准备长期开放的测试考试。使用协会官网用户名或邮箱及密码验证后领取永久绑定的虚构测试账号；同一官网用户更换浏览器或重复领取仍返回原账号，领取不创建监考管理员，在监考客户端选择「二维码登录」，用手机浏览器扫描与正式考试相同的登录二维码或输入配对码后填写领取的考试编号、姓名、考号和密码。测试账号支持扫码或配对码登录，不支持桌面密码登录；直接创建临时会话，不创建登录请求或进行审核。测试考试不出现在后台考试监考、登录请求或录像列表，必须连接手机第二机位。点击「开始考试」前，屏幕、电脑摄像头及手机第二机位都必须通过媒体服务器真实接收检测（画面就绪且已接收数据），每次体验计时 30 分钟，提供管理员配置的编程题。
 
@@ -710,7 +676,7 @@ module.exports = {
 
 | 平台 | 架构与运行时 | 命令 |
 | --- | --- | --- |
-| Windows 7 SP1 至 Windows 11 | x86、x64、ARM64 三架构 NSIS 统一安装包，wxWidgets + WebView2 | 按 [Windows 构建说明](apps/desktop/wx/README.md) 准备各架构运行时并构建三个架构，然后运行 `pnpm dist:desktop:win` |
+| Windows 7 SP1 至 Windows 11 | x86 与 x64 统一 NSIS 安装包，wxWidgets + WebView2 109.0.1518.140 | 按 [Windows 构建说明](apps/desktop/wx/README.md) 准备固定版并构建两个架构，然后运行 `pnpm dist:desktop:win` |
 | macOS 14 及以上 | wxWidgets + 系统 WKWebView，Apple Silicon arm64 和 Intel x64 各一个 DMG | 按 [macOS 构建说明](apps/desktop/wx/README.md#macos-wkwebview) 准备依赖后运行 `pnpm dist:desktop:mac` |
 
 Windows 安装包输出到 `apps/desktop/release/wx-webview2-109/`。Mac 安装包默认输出到 `apps/desktop/release/wx-wkwebview/`，文件名分别包含 `mac-arm64` 和 `mac-x64`。需要单独重打某个 Mac 架构时使用 `pnpm --filter @cwnupaa/proctor-desktop dist:mac:arm64` 或 `pnpm --filter @cwnupaa/proctor-desktop dist:mac:x64`。
@@ -1040,7 +1006,7 @@ macOS 的屏幕录制权限不是服务器控制的，也不能由客户端强�
 
 首轮后台优化兼容现有桌面、手机和考生网页。后续 USB、屏幕控制和清晰度修复需要桌面 0.1.35 与新版考生网页，部署步骤见下文。
 
-- 提交结果轮询直接读取本地结果，由常驻后台任务统一同步 Hydro；轮询不再重新生成整份试卷、获取语言列表或重复请求评测服务。他人提交只读取摘要，判题状态没有变化时不写数据库，Hydro 超时或 5xx 不再放大为大量单条请求。
+- 提交结果轮询直接读取本机评测结果。他人提交只读取摘要，轮询不触发新的评测任务。
 - 健康检查先筛选需要改变状态的会话，同场重叠刷新共享一次检查；健康会话、已上报且未达到注销条件的单端离线会话不再反复获取写锁。登录按考生加锁，避免不同考生之间的串行化范围锁；材料校验复用事务连接，避免连接池耗尽时等待第二条连接。
 - 登录照片与环境视频保留独立上传名额，录像繁忙不会占用这些名额；通过容量检查后才计入速率限制，正式材料与录像使用独立全局限额，避免忙时重试反复消耗登录次数。恢复二维码也会重试配对码冲突；已取得令牌且心跳新鲜的二维码轮询不再重复锁定会话。
 - 存储和评测连接设置缓存 1 秒，同一批读取合并；本进程保存后立即失效，其他进程最迟下次缓存过期刷新。会话权限、考试保存开关和注销状态仍实时检查。生产路由与任务共享 Prisma 连接池。
@@ -1242,12 +1208,6 @@ pnpm dist:desktop:win
 
 部署需同步数据库新增的告警排序索引（`pnpm db:push`，Docker 后台启动时自动执行）并重建后台；桌面本地防抖与补传变化需要重新打包、分发 1.0.6。未在此开发环境操作生产数据库。生产依赖复查仍为 0 条公告，完整依赖审计的 41 条旧 Electron/构建工具公告仍存在，Windows 7 支持与风险边界同上节。
 
-## 公网与内网考试双向同步
-
-本机考试可按考试编号和考号双向同步源代码、提交结果和排行榜，支持双方手动重测、断网续传、版本冲突处理和考试专用 API-KEY。仅更新后台及数据库，无须改动客户端；NovaJudge 不使用此功能。配置和数据库升级见 [公网内网考试双向同步](docs/公网内网考试双向同步.md)。
-
-公告、答疑完整讨论、公开状态与系统上传的图片也双向同步，任意一端均可回复，并保留并发回复和固定消息编号。详情、后续增量 SQL 及本轮并发修复见 [公告答疑双向同步与并发复查](docs/公告答疑双向同步与并发复查.md)。
-
 ## 外部直播接收与转发
 
-超级管理员先在「XCPC 工具 → 推流管理」创建流 ID，再使用“系统设置”中的通用直播 API-KEY 推流和播放。推流采用 `POST /api/live-relay/publish/流ID?apikey=系统密钥`（WHIP），观看使用 `GET /api/live/流ID?apikey=系统密钥`，也可通过同一播放地址的 POST 请求使用 WHEP。转发和监考共用媒体服务。转发支持 WHIP、RTMP 和 RTMPS 推流，同一流 ID 同时只允许一个推流设备。WebRTC 复用监考媒体的 ICE 端口，裸 RTMP 默认使用 TCP 1940。部署、资源限额和接入方式见 [直播接收与转发使用文档](docs/直播接收与转发使用文档.md)。赛事导播和独立大屏请参阅 [赛事直播与大屏](docs/hydro-live-deployment.md)。
+超级管理员可在「XCPC 工具 → 推流管理」为外部直播系统生成推流和只读播放密钥，接收 `rtmp://服务器:1940/relay/流ID?apikey=推流密钥`，通过 `GET /api/live/流ID?apikey=只读播放密钥` 获取 HLS 播放。接收和视频出口独立运行，无须修改监考客户端。部署、资源限额和接入方式见 [直播接收与转发使用文档](docs/直播接收与转发使用文档.md)。赛事导播和独立大屏请参阅 [赛事直播与大屏](docs/hydro-live-deployment.md)。

@@ -215,8 +215,10 @@ bool HydroRequest(const ContestPolicy& policy, const HttpUrl& url, std::string_v
 }
 
 bool NovaRequest(const ContestPolicy& policy, const HttpUrl& url, std::string_view type) {
+    static const std::regex pdf(R"(\.pdf$)", std::regex::icase);
     return url.origin == policy.origin && (!Frame(type) || Within(url.path, "/contest/" + policy.contestId)
-        || url.path == "/api/contests/" + policy.contestId + "/editorial");
+        || url.path == "/api/contests/" + policy.contestId + "/editorial"
+        || (NovaAsset(url.path) && std::regex_search(url.path, pdf)));
 }
 
 bool CandidateRequest(const ContestPolicy& policy, const HttpUrl& url, std::string_view type) {
@@ -242,6 +244,34 @@ bool NovaId(std::string_view value) {
     std::uint64_t number = 0;
     const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
     return parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() && number <= 9007199254740991ULL;
+}
+
+std::vector<std::string> BrowserRules(const Json& policy, const std::string& key) {
+    std::vector<std::string> rules;
+    if (!policy.is_object() || !policy.contains(key) || !policy[key].is_array()) return rules;
+    for (const auto& rule : policy[key]) {
+        if (!rule.is_string() || rules.size() >= 100) continue;
+        const auto raw = rule.get<std::string>();
+        if (raw.size() > 2048 || raw.find_first_of("\\\r\n\t ") != std::string::npos) continue;
+        try {
+            const bool prefix = raw.ends_with("/**");
+            const auto address = prefix ? raw.substr(0, raw.size() - 2) : raw;
+            const auto parsed = ParseHttpUrl(address);
+            if (parsed.Url() == address && address.find('*') == std::string::npos && parsed.fragment.empty()
+                && (!prefix || parsed.query.empty())) rules.push_back(raw);
+        } catch (const std::exception&) {}
+    }
+    return rules;
+}
+
+bool MatchesBrowserRule(const HttpUrl& url, const std::vector<std::string>& rules) {
+    const auto address = url.Url();
+    const auto path = url.origin + url.path;
+    return std::any_of(rules.begin(), rules.end(), [&address, &path](const auto& rule) {
+        if (!rule.ends_with("/**")) return address == rule;
+        const auto prefix = std::string_view(rule).substr(0, rule.size() - 2);
+        return path.starts_with(prefix) || path == prefix.substr(0, prefix.size() - 1);
+    });
 }
 
 }  // namespace
@@ -291,6 +321,37 @@ ContestPolicy MakeContestPolicy(const Json& args) {
 
 bool ContestPolicy::External() const { return platform == "NOVAJUDGE" || platform == "HYDRO_BROWSER"; }
 
+void ContestPolicy::SetBrowserRules(const Json& policy) {
+    externalLinks = BrowserRules(policy, "allowedExternalUrls");
+    blockedUrls = BrowserRules(policy, "blockedUrls");
+}
+
+bool ContestPolicy::IsBlocked(std::string_view raw) const {
+    try {
+        const auto url = raw.starts_with("ws://") || raw.starts_with("wss://") ? ParseSocket(raw) : ParseHttpUrl(raw);
+        return MatchesBrowserRule(url, blockedUrls);
+    } catch (const std::exception&) { return false; }
+}
+
+bool ContestPolicy::OpensReference(std::string_view raw) const {
+    if (!External()) return false;
+    try {
+        const auto url = ParseHttpUrl(raw);
+        return url.origin != origin && MatchesBrowserRule(url, externalLinks) && !MatchesBrowserRule(url, blockedUrls);
+    } catch (const std::exception&) { return false; }
+}
+
+bool ContestPolicy::AllowsReferenceResource(std::string_view source, std::string_view raw, std::string_view type, std::string_view method) const {
+    if (method != "GET" && method != "HEAD") return false;
+    if (Frame(type)) return OpensReference(raw);
+    if (!OpensReference(source) || IsBlocked(raw)) return false;
+    try {
+        return ParseHttpUrl(source).origin == ParseHttpUrl(raw).origin
+            && (type == "script" || type == "stylesheet" || type == "font" || type == "image"
+                || type == "media" || type == "xhr" || type == "other");
+    } catch (const std::exception&) { return false; }
+}
+
 std::string ContestPolicy::Home() const {
     if (!External()) return clientOrigin.empty() ? "" : clientOrigin + "/contest";
     return origin.empty() ? "" : origin + basePath + "/contest/" + contestId;
@@ -302,6 +363,7 @@ bool ContestPolicy::Allows(std::string_view url, std::string_view type) const {
 
 ContestResource ContestPolicy::InspectResource(std::string_view url, std::string_view type, std::string_view method) const {
     if (url == "about:blank") return {true, std::nullopt};
+    if (IsBlocked(url)) return {};
     try {
         const bool external = External();
         if (url.starts_with("blob:")) {
@@ -327,7 +389,7 @@ ContestResource ContestPolicy::InspectResource(std::string_view url, std::string
 }
 
 bool ContestPolicy::IsFile(std::string_view url) const {
-    if (!External()) return false;
+    if (!External() || IsBlocked(url)) return false;
     try {
         const auto target = ParseHttpUrl(url);
         if (target.origin != origin) return false;
@@ -353,20 +415,23 @@ std::string ContestPolicy::RecordId(const HttpUrl& target) const {
 }
 
 bool ContestPolicy::IsInlinePdf(std::string_view url) const {
+    static const std::regex pdf(R"(\.pdf$)", std::regex::icase);
     if (platform == "NOVAJUDGE") {
         try {
             const auto target = ParseHttpUrl(url);
-            return target.origin == origin && target.path == "/api/contests/" + contestId + "/editorial";
+            return target.origin == origin && (target.path == "/api/contests/" + contestId + "/editorial"
+                || (NovaAsset(target.path) && std::regex_search(target.path, pdf)));
         } catch (const std::exception&) { return false; }
     }
     if (platform != "HYDRO_BROWSER" || !IsFile(url)) return false;
     const auto target = ParseHttpUrl(url);
-    static const std::regex pdf(R"(\.pdf$)", std::regex::icase);
     return target.path.ends_with("/domjudge-ui/booklet.pdf") || (target.path.find("/file/") != std::string::npos &&
         std::regex_search(target.path, pdf) && Param(ParseParams(target.query), "noDisposition") == "1");
 }
 
 bool ContestPolicy::AllowsDownload(std::string_view source, std::string_view url) const {
+    if (IsBlocked(url)) return false;
+    if (OpensReference(source)) return OpensReference(url);
     if (source == "about:blank" || !Allows(source, "mainFrame")) return false;
     try {
         const bool blob = url.starts_with("blob:");

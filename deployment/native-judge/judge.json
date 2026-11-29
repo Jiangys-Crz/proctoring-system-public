@@ -1,0 +1,15 @@
+{
+  "sandbox_host": "http://judge-sandbox:5050",
+  "cache_dir": "/judge-data",
+  "tmp_dir": "/judge-data",
+  "parallelism": 1,
+  "concurrency": 1,
+  "singleTaskParallelism": 1,
+  "testcases_max": 500,
+  "total_time_limit": 180,
+  "memoryMax": "768m",
+  "processLimit": 32,
+  "stdio_size": "4m",
+  "detail": "case",
+  "env": "PATH=/usr/local/bin:/usr/bin:/bin\nHOME=/w\nLANG=C.UTF-8\nGOCACHE=/tmp/go"
+}

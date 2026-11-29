@@ -133,6 +133,8 @@ export interface ProctorApi {
   confirmPeripheralBaseline(): Promise<string>;
   setAllowedHosts(hosts: string[]): Promise<void>;
   setContestScope(baseUrl: string, contestId: string, clientWebUrl?: string, platform?: string, backendOrigin?: string): Promise<void>;
+  setExamBrowserPolicy(policy: unknown): Promise<void>;
+  setExamBrowserOpen(open: boolean): Promise<void>;
   installNovaJudgeLogin(login: { loginUrl: string; cookie: { name: string; value: string } }): Promise<string>;
   installHydroBrowserLogin(login: unknown): Promise<string>;
   getNovaJudgeSubmitStatus(): Promise<NovaJudgeSubmitStatus>;
@@ -149,6 +151,7 @@ export interface ProctorApi {
   stopRtmpPipes(): Promise<void>;
   stopRtmpStreams(): Promise<void>;
   onRefreshShortcut(callback: () => void): () => void;
+  onExamBrowserAction(callback: (event: { action: string; url?: string }) => void): () => void;
 }
 
 export interface RendererRecoveryState {

@@ -191,6 +191,12 @@ NSHTTPCookie* MakeContestCookie(NSURL* origin, std::string_view name, std::strin
 std::vector<std::string> CandidateRules(const ContestPolicy& scope) {
     std::vector<std::string> rules{"^about:blank$", "^data:", "^blob:"};
     if (scope.External() && !ParseHttpUrl(scope.origin).secure) return rules;
+    std::set<std::string> references;
+    for (const auto& rule : scope.externalLinks) {
+        const auto url = ParseHttpUrl(rule);
+        if (url.origin != scope.origin) references.insert(url.origin);
+    }
+    for (const auto& origin : references) rules.push_back(UrlExpression(origin) + "/");
     if (scope.platform == "NOVAJUDGE") {
         rules.push_back(UrlExpression(scope.origin) + "/");
         rules.push_back(UrlExpression("wss" + scope.origin.substr(5)) + "/");
@@ -226,6 +232,23 @@ std::vector<std::string> CandidateRules(const ContestPolicy& scope) {
         const auto origin = UrlExpression(scope.origin);
         rules.push_back(UrlExpression(scope.origin + "/contest/" + scope.contestId) + "([/?#].*)?$");
         for (const auto* path : {"/api/", "/fs/", "/file/"}) rules.push_back(origin + path);
+    }
+    return rules;
+}
+
+Json ExamRules(const ContestPolicy& scope) {
+    auto rules = BlockExcept(CandidateRules(scope));
+    for (const auto& rule : scope.blockedUrls) {
+        const bool folder = rule.ends_with("/**");
+        const auto suffix = folder ? "([/?#].*)?$" : "(#.*)?$";
+        const auto absolute = folder ? rule.substr(0, rule.size() - 3) : rule;
+        const auto append = [&](const std::string& address) {
+            rules.push_back({{"trigger", {{"url-filter", UrlExpression(address) + suffix}, {"url-filter-is-case-sensitive", true}}},
+                {"action", {{"type", "block"}}}});
+        };
+        append(absolute);
+        if (absolute.starts_with("https:")) append("wss:" + absolute.substr(6));
+        if (absolute.starts_with("http:")) append("ws:" + absolute.substr(5));
     }
     return rules;
 }
@@ -300,7 +323,7 @@ MacBrowser::MacBrowser(wxWindow& frame, NSView* parent, Bridge& bridge, Push pus
     };
     hooks.changed = [this] {
         const auto url = Address(view_.URL);
-        if (!view_.loading && !url.empty() && url != lastUrl_ && scope_.Allows(url, "mainFrame")) {
+        if (!view_.loading && !url.empty() && url != lastUrl_ && CanOpenExamPage(url)) {
             lastUrl_ = url;
             Event("did-navigate-in-page", url);
         }
@@ -350,6 +373,19 @@ bool MacBrowser::Dispatch(std::string_view channel, const Json& args, Bridge::Re
         bridge_.SetAllowedHosts(Json(hosts_));
         reply(nullptr, {});
     } else if (channel == "browser:setContestScope") Scope(args, std::move(reply));
+    else if (channel == "browser:setExamBrowserPolicy") UpdateBrowserRules(args.at(0), std::move(reply));
+    else if (channel == "browser:setExamBrowserOpen") {
+        const bool open = args.at(0) == true;
+        if (open && (!scope_.External() || !browserAuthorized_ || !ready_ || blocked_())) {
+            reply(nullptr, "答题平台尚未就绪");
+            return true;
+        }
+        if (open && !examPageOpen_ && !HydroContest(scope_)) {
+            bridge_.ConnectNovaJudge({scope_.origin, scope_.contestId, scope_.backendOrigin, sessionCookie_, proctoringKey_, novaContestAccess_});
+        }
+        examPageOpen_ = open;
+        reply(nullptr, {});
+    }
     else if (channel == "browser:installHydroBrowserLogin" || channel == "browser:installNovaJudgeLogin")
         InstallContestLogin(channel == "browser:installHydroBrowserLogin", args.at(0), std::move(reply));
     else return false;
@@ -499,9 +535,8 @@ void MacBrowser::RenewContestCredentials(Bridge::Reply first) {
                     credentialTimer_.StartOnce(static_cast<int>(std::max<NSInteger>(3, age / 2) * 1000));
                     if (first) {
                         browserAuthorized_ = true;
-                        if (!HydroContest(scope)) {
-                            bridge_.ConnectNovaJudge({scope.origin, scope.contestId, scope.backendOrigin, sid, key,
-                                std::move(novaContestAccess_)});
+                        if (!HydroContest(scope) && examPageOpen_) {
+                            bridge_.ConnectNovaJudge({scope.origin, scope.contestId, scope.backendOrigin, sid, key, novaContestAccess_});
                         }
                         first(scope.Home(), {});
                     }
@@ -561,7 +596,7 @@ void MacBrowser::Scope(const Json& args, Bridge::Reply reply) {
     const auto weak = std::weak_ptr<int>(alive_);
     void (^configure)(void) = ^{
         if (weak.expired() || generation != generation_) { reply(nullptr, "考试页面状态已变化，请稍后重试"); return; }
-        CompileRules(view_, BlockExcept(CandidateRules(policy)), [this, weak, generation, policy, reply](bool compiled) {
+        CompileRules(view_, ExamRules(policy), [this, weak, generation, policy, reply](bool compiled) {
             if (weak.expired() || generation != generation_) { reply(nullptr, "考试页面状态已变化，请稍后重试"); return; }
             clearing_ = false;
             if (!compiled || blocked_()) { reply(nullptr, "考试页面请求策略加载失败"); return; }
@@ -573,7 +608,7 @@ void MacBrowser::Scope(const Json& args, Bridge::Reply reply) {
             ready_ = true;
             Resize();
             reply(nullptr, {});
-        });
+        }, [this, weak, generation] { return !weak.expired() && generation == generation_; });
     };
     if (clear) {
         // The Electron contest reset clears site state and keeps the HTTP cache.
@@ -587,6 +622,10 @@ void MacBrowser::Scope(const Json& args, Bridge::Reply reply) {
 
 void MacBrowser::Reset(bool resetLayout) {
     ++generation_;
+    ++rulesRevision_;
+    examPageOpen_ = false;
+    requestedPage_.clear();
+    referenceDocument_.clear();
     CancelDraftRestore();
     StopContestCredentials();
     CloseReference();
@@ -608,6 +647,33 @@ void MacBrowser::SetVisible(bool visible) {
     visible_ = visible;
     if (referenceFrame_) referenceFrame_->Show(visible && !blocked_());
     Resize();
+}
+
+bool MacBrowser::ExamTabsOpen() const { return examPageOpen_ && scope_.External() && !blocked_(); }
+
+bool MacBrowser::CanOpenExamPage(std::string_view url) const {
+    return (!scope_.External() || examPageOpen_) && (scope_.Allows(url, "mainFrame") || scope_.OpensReference(url));
+}
+
+void MacBrowser::UpdateBrowserRules(const Json& value, Bridge::Reply reply) {
+    auto next = scope_;
+    next.SetBrowserRules(value);
+    const auto generation = generation_;
+    const auto revision = ++rulesRevision_;
+    const auto weak = std::weak_ptr<int>(alive_);
+    const auto current = [this, weak, generation, revision] {
+        return !weak.expired() && generation == generation_ && revision == rulesRevision_;
+    };
+    const auto url = Address(view_.URL);
+    if (examPageOpen_ && url != "about:blank" && !next.Allows(url, "mainFrame") && !next.OpensReference(url)) {
+        [view_ stopLoading];
+        Load(view_, "about:blank");
+    }
+    CompileRules(view_, ExamRules(next), [this, current, next, reply](bool compiled) {
+        if (!current() || !compiled) { reply(nullptr, "考试页面请求策略加载失败"); return; }
+        scope_ = next;
+        reply(nullptr, {});
+    }, current);
 }
 
 void MacBrowser::Resize() {
@@ -677,7 +743,7 @@ void MacBrowser::Message(const Json& message) {
 void MacBrowser::Navigate(const std::string& url, std::uint64_t request, const Json& options) {
     const bool blank = url == "about:blank";
     if (!blank && (!ready_ || clearing_ || (scope_.External() && !browserAuthorized_) ||
-        !scope_.Allows(url, "mainFrame") || blocked_())) {
+        !CanOpenExamPage(url) || blocked_())) {
         throw std::runtime_error("当前不允许访问该地址：" + url);
     }
     NSURL* address = [NSURL URLWithString:Ns(url)];
@@ -730,6 +796,7 @@ void MacBrowser::BeginNavigation(NSURLRequest* target, const std::string& script
         [view_.configuration.userContentController addUserScript:source];
         draftScript_ = true;
     }
+    requestedPage_ = Address(target.URL);
     pending_ = [view_ loadRequest:target];
     if (!pending_) {
         CancelDraftRestore();
@@ -745,20 +812,36 @@ void MacBrowser::CancelDraftRestore() {
 
 WKNavigationActionPolicy MacBrowser::Action(WKNavigationAction* action) {
     const auto url = Address(action.request.URL);
-    if (url == "about:blank" && action.targetFrame.isMainFrame) return WKNavigationActionPolicyAllow;
-    if (!ready_ || clearing_ || blocked_() || (scope_.External() && !browserAuthorized_)) return WKNavigationActionPolicyCancel;
+    if (url == "about:blank" && action.targetFrame.isMainFrame) {
+        referenceDocument_.clear();
+        return WKNavigationActionPolicyAllow;
+    }
+    if (!ready_ || clearing_ || blocked_() || (scope_.External() && (!browserAuthorized_ || !examPageOpen_))) return WKNavigationActionPolicyCancel;
     if (!action.targetFrame) {
-        if (scope_.IsFile(url) && !scope_.IsInlinePdf(url) && scope_.AllowsDownload(Address(view_.URL), url)) {
+        if (referenceDocument_.empty() && scope_.IsFile(url) && !scope_.IsInlinePdf(url) && scope_.AllowsDownload(Address(view_.URL), url)) {
             const auto weak = std::weak_ptr<int>(alive_);
             const auto generation = generation_;
             [view_ startDownloadUsingRequest:action.request completionHandler:^(WKDownload* download) {
                 if (weak.expired() || generation != generation_) [download cancel:nil]; else Download(download);
             }];
-        } else if (scope_.External() && scope_.Allows(url, "mainFrame")) Load(view_, url);
+        } else if (scope_.External() && CanOpenExamPage(url)) bridge_.Push("browser:tab-action", {{"action", "open"}, {"url", url}});
         else if (!scope_.External()) OpenReference(url);
         return WKNavigationActionPolicyCancel;
     }
-    const bool allowed = scope_.Allows(url, action.targetFrame.isMainFrame ? "mainFrame" : "subFrame");
+    const bool reference = scope_.OpensReference(url);
+    const bool sourceReference = !referenceDocument_.empty();
+    const bool main = action.targetFrame.isMainFrame;
+    const bool requested = main && std::exchange(requestedPage_, "") == url;
+    const auto method = Utf8(action.request.HTTPMethod);
+    if (scope_.External() && main && !requested && reference != sourceReference) {
+        if ((reference || scope_.Allows(url, "mainFrame")) && action.navigationType == WKNavigationTypeLinkActivated) {
+            bridge_.Push("browser:tab-action", {{"action", "open"}, {"url", url}});
+        }
+        return WKNavigationActionPolicyCancel;
+    }
+    const bool allowed = reference || (sourceReference && !main)
+        ? scope_.AllowsReferenceResource(referenceDocument_, url, main ? "mainFrame" : "subFrame", method)
+        : scope_.Allows(url, main ? "mainFrame" : "subFrame");
     if ((action.shouldPerformDownload || (scope_.IsFile(url) && !scope_.IsInlinePdf(url))) && scope_.AllowsDownload(Address(view_.URL), url))
         return WKNavigationActionPolicyDownload;
     if (!allowed) {
@@ -766,16 +849,19 @@ WKNavigationActionPolicy MacBrowser::Action(WKNavigationAction* action) {
             OpenReference(url);
         else Event(action.targetFrame.isMainFrame ? "will-navigate" : "will-frame-navigate", url, 0, action.targetFrame.isMainFrame);
     }
+    if (allowed && main) referenceDocument_ = reference ? url : "";
     return allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel;
 }
 
 WKNavigationResponsePolicy MacBrowser::Response(WKNavigationResponse* response) {
     const auto url = Address(response.response.URL);
     if (url == "about:blank" && response.isForMainFrame) return WKNavigationResponsePolicyAllow;
-    if (!ready_ || clearing_ || blocked_() || (scope_.External() && !browserAuthorized_)) return WKNavigationResponsePolicyCancel;
+    if (!ready_ || clearing_ || blocked_() || (scope_.External() && (!browserAuthorized_ || !examPageOpen_))) return WKNavigationResponsePolicyCancel;
     if ((!response.canShowMIMEType || IsAttachment(response.response)) &&
         scope_.AllowsDownload(Address(view_.URL), url)) return WKNavigationResponsePolicyDownload;
-    return response.canShowMIMEType && scope_.Allows(url, response.isForMainFrame ? "mainFrame" : "subFrame")
+    const bool allowed = referenceDocument_.empty() ? scope_.Allows(url, response.isForMainFrame ? "mainFrame" : "subFrame")
+        : scope_.OpensReference(url);
+    return response.canShowMIMEType && allowed
         ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel;
 }
 

@@ -2,6 +2,7 @@ export { languageFamily, languageFamilyName, groupJudgeLanguages, resolveJudgeLa
 export { problemTypeLabel } from './problem-types';
 export { statementDownloadTarget, statementAttachmentHref } from './statement-download';
 export { ROOM_VIDEO_MIN_SECONDS, ROOM_VIDEO_MAX_SECONDS, isValidRoomVideoDuration } from './room-video';
+export { ExamBrowserPolicySchema, examBrowserPolicy, type ExamBrowserPolicy } from './exam-browser-policy';
 import { z } from 'zod';
 
 export const ExamPlatformSchema = z.enum(['HYDRO', 'NOVAJUDGE', 'HYDRO_BROWSER']);
@@ -88,7 +89,6 @@ export const CreateExamSchema = z.object({
   freezeMinutes: z.coerce.number().int().min(0).nullable().optional(),
   administratorIds: z.array(z.string().min(1)).max(100).optional(),
   problemIds: z.array(z.string().trim().min(1)).max(200).optional(),
-  platformSyncEnabled: z.boolean().optional(),
   allowedLanguages: z.array(z.string().trim().min(1).max(64).regex(/^[a-z][a-z0-9_+-]*$/)).max(100).default([]),
   showTestCaseCount: z.boolean().default(false),
   showObjectiveScore: z.boolean().default(false),

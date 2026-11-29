@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { CreateExamSchema, isBrowserExam } from '@cwnupaa/proctor-shared';
+import { CreateExamSchema } from '@cwnupaa/proctor-shared';
 import { Prisma, ReactionLogoMatchBy } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { AuthError, requireUser } from '@/lib/auth';
@@ -70,27 +70,16 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       hydroBrowserApiKey: input.hydroBrowserApiKey?.trim() || current.hydroBrowserApiKey,
       hydroBrowserEventFeedApiKey: input.hydroBrowserEventFeedApiKey?.trim() || current.hydroBrowserEventFeedApiKey });
     const normalized = normalizeExamSettings(merged);
-    const targetChanged = normalized.platformBaseUrl !== current.platformBaseUrl || normalized.platformContestId !== current.platformContestId;
-    if (current.platform === 'HYDRO_BROWSER' && current.published && targetChanged) {
-      return fail('发布后不能更换已启用监考的 HydroOJ 比赛，请另行发布考试', 409);
-    }
-    if (targetChanged
-      && await prisma.reactionConfig.count({where:{examId:id,initializedAt:{not:null}}})) {
-      return fail('本场 Reaction 已绑定比赛来源，请新建考试关联其他比赛，避免混用历史提交与录像',409);
-    }
-    if (isBrowserExam(current.platform) && targetChanged
-      && await prisma.clientSession.count({ where: { examId: id, status: { not: 'FINISHED' } } })) {
-      return fail('已有未结束的监考会话时不能更换浏览器考试地址或比赛 ID，请先结束这些会话', 409);
-    }
     if ((normalized.teamAccountMode !== current.teamAccountMode || normalized.contestType !== current.contestType)
       && await prisma.candidate.count({ where: { examId: id } })) {
       return fail('已有考生后不能切换比赛类型或团队账号方式，请先清空考生名单', 400);
     }
-    const exam = await saveExam({ ...merged, reactionLogoMatchBy }, user.id, id, input.novaJudgeApiKey, input.hydroBrowserApiKey, input.hydroBrowserEventFeedApiKey);
+    const exam = await saveExam({ ...merged, reactionLogoMatchBy }, user.id, id, input.novaJudgeApiKey,
+      input.hydroBrowserApiKey, input.hydroBrowserEventFeedApiKey, current.updatedAt);
     return ok(exam);
   } catch (error) {
     if (error instanceof AuthError) return fail(error.message, error.status);
-    if (error instanceof ExamSettingsError) return fail(error.message, 400);
+    if (error instanceof ExamSettingsError) return fail(error.message, error.status);
     if (error instanceof RequestParseError) return fail(error.message, 400, error.details);
     return fail(toErrorMessage(error), 500);
   }

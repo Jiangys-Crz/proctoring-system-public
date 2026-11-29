@@ -122,6 +122,11 @@
             <span id="browserZoomPercent" class="browserZoomPercent">100%</span>
           </div>
           <div id="browserUrl" class="browserUrl" title="考试页面地址">-</div>
+          <nav id="examBrowserTabs" class="examBrowserTabs hidden" aria-label="考试浏览器标签页">
+            <div id="examBrowserTabList" class="examBrowserTabList" role="tablist"></div>
+            <button id="examBrowserNewTab" type="button" aria-label="新建标签页" title="新建标签页">＋</button>
+            <button id="examBrowserDuplicateTab" type="button" aria-label="复制当前标签页" title="复制当前标签页">⧉</button>
+          </nav>
           <div id="submitCliStatus" class="submitCliStatus hidden" role="status" aria-live="polite">
             <span id="submitCliMessage"></span>
             <button id="submitCliRetry" class="hidden" type="button">重新准备 submit</button>
@@ -151,6 +156,7 @@
               </div>
             </div>
             <p id="examStartWaitingMessage" class="hidden"></p>
+            <p id="examBrowserLoginProgress" role="status"></p>
           </div>
           <div id="novaJudgeLoading" class="hidden">
             <p id="novaJudgeLoginStatus">正在自动登录NovaJudge 请稍等</p>
@@ -158,8 +164,6 @@
           </div>
           <button id="novaJudgeRetryBtn" class="primary hidden" type="button">重新登录</button>
         </section>
-        <!-- Deliver target=_blank requests to the main-process handler, which
-             validates the exam URL, opens it in this guest, and denies the popup. -->
         <webview id="ojView" class="browser" src="about:blank" partition="persist:proctor-oj" allowpopups webpreferences="contextIsolation=yes, nodeIntegration=no, sandbox=yes, webSecurity=yes, allowRunningInsecureContent=no"></webview>
       </section>
 

@@ -3,7 +3,9 @@ import { isXcpcRule, normalizeContestFormat } from './contest-format';
 import { novaJudgeOrigin, novaJudgeContestId } from './novajudge';
 import { hydroBrowserTarget } from './hydro-browser';
 
-export class ExamSettingsError extends Error {}
+export class ExamSettingsError extends Error {
+  constructor(message: string, readonly status = 400) { super(message); }
+}
 
 export function assertNovaJudgeOriginKey(currentBaseUrl: string, nextOrigin: string, suppliedKey?: string | null) {
   if (suppliedKey?.trim()) return;

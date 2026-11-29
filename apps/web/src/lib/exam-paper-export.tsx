@@ -14,12 +14,12 @@ import { unified } from 'unified';
 import * as XLSX from 'xlsx';
 import { prisma } from '@/lib/db';
 import { effectiveEnd, IGNORED_SUBMISSION_STATUS, isXcpcScoring, problemLabel, scaledSubmissionScore, scoreRows, type Rule, type ScoreRecord } from '@/lib/contest-rules';
-import { requestHydroProblemAnswerKey, requestHydroProblemFile } from '@/lib/hydro-contest';
+import { nativeProblemAnswers, nativeProblemFile } from '@/lib/native-problems';
 
 type ExportProblem = {
   id: string;
   order: number; label?: string | null;
-  hydroProblemId: string;
+  nativeRevisionId: string | null;
   title: string;
   content: string;
   html: boolean;
@@ -521,15 +521,16 @@ function fileNames(files: unknown) {
   return files.map(item => typeof item === 'string' ? item : item && typeof item === 'object' ? String((item as Record<string, unknown>).name || '') : '').filter(Boolean);
 }
 
-async function problemAssets(exam: { platformBaseUrl: string }, problem: ExportProblem, budget: PdfAssetBudget) {
+async function problemAssets(problem: ExportProblem, budget: PdfAssetBudget) {
   const content = localizedContent(problem.content);
   const names = new Set(fileNames(problem.files));
   for (const match of content.matchAll(/file:\/\/([^\s)'"<>]+)/gi)) names.add(assetName(match[0]));
   const assets = new Map<string, string>();
-  await runPool([...names], 4, async name => {
+  const revisionId = problem.nativeRevisionId;
+  if (revisionId) await runPool([...names], 4, async name => {
     claimPdfAsset(budget);
     try {
-      const response = await requestHydroProblemFile(exam, problem.hydroProblemId, name);
+      const response = await nativeProblemFile(revisionId, name);
       assets.set(name, await normalizePdfRaster(await readPdfAsset(response, budget)));
     } catch (error) {
       if (error instanceof PdfAssetLimitError) throw error;
@@ -634,14 +635,13 @@ export async function buildExamPaperArchive(examId: string, options: { candidate
     select: { id: true, candidateId: true, problemId: true, status: true, statusText: true, score: true, manualScore: true, createdAt: true, lang: true, code: true, testCases: true, subtasks: true },
   }) as ExportSubmission[];
   const problems = await Promise.all((exam.problems as ExportProblem[]).map(async problem => {
-    if (!['objective', 'submit_answer'].includes(problem.problemType.toLowerCase())) return problem;
+    if (!problem.nativeRevisionId || !['objective', 'submit_answer'].includes(problem.problemType.toLowerCase())) return problem;
     try {
-      const answers = await requestHydroProblemAnswerKey(exam, problem.hydroProblemId);
+      const answers = await nativeProblemAnswers(problem.nativeRevisionId);
       const config = problem.config && typeof problem.config === 'object' ? problem.config as Record<string, unknown> : {};
       return { ...problem, config: { ...config, answers } };
     } catch {
-      // Older Hydro bridge versions do not expose the protected answer-key
-      // endpoint. The PDF remains exportable and uses a dash until upgraded.
+      // Keep historical papers exportable when their answer key is unavailable.
       return problem;
     }
   }));
@@ -649,7 +649,7 @@ export async function buildExamPaperArchive(examId: string, options: { candidate
   const rankingByCandidate = new Map(ranking.rows.map(row => [allCandidates.find(candidate => candidate.examNumber === row.username)?.id || '', row]));
   const assets = new Map<string, Map<string, string>>();
   const assetBudget: PdfAssetBudget = { bytes: 0, count: 0 };
-  await runPool(problems, 2, async problem => { assets.set(problem.id, await problemAssets(exam, problem, assetBudget)); });
+  await runPool(problems, 2, async problem => { assets.set(problem.id, await problemAssets(problem, assetBudget)); });
   const temporary = await mkdtemp(join(tmpdir(), 'proctor-papers-'));
   const chrome = await pdfChromePath();
   const generated: Array<{ candidate: ExportCandidate; path: string; fileName: string }> = [];

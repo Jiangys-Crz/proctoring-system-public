@@ -1,0 +1,3 @@
+ALTER TABLE `Exam` ADD COLUMN `browserPolicy` JSON NULL;
+UPDATE `Exam` SET `browserPolicy` = JSON_OBJECT() WHERE `browserPolicy` IS NULL;
+ALTER TABLE `Exam` MODIFY COLUMN `browserPolicy` JSON NOT NULL DEFAULT (JSON_OBJECT());

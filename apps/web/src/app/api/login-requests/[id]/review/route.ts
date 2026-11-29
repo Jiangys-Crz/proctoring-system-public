@@ -4,7 +4,6 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { AuthError, requireUser } from '@/lib/auth';
 import { canAccessCandidate } from '@/lib/permissions';
-import { issueApprovedSessionOjTicket } from '@/lib/login-approval';
 import { assertReviewMaterials } from '@/lib/upload-security';
 import { LoginFlowError } from '@/lib/room-login-policy';
 import { getStorageSettings } from '@/lib/settings';
@@ -76,7 +75,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     }
 
     const pairing = loginRequest.pairingSessions[0];
-    if (!pairing && !boundSession.syncImported) return fail('该登录请求没有绑定电脑客户端，请重新扫码提交', 400);
+    if (!pairing && !boundSession.isHistoricalCopy) return fail('该登录请求没有绑定电脑客户端，请重新扫码提交', 400);
 
     const storage = await getStorageSettings();
     const verifiedFiles = await assertReviewMaterials(prisma, id, loginRequest.candidateId, loginRequest.examId, storage);
@@ -102,14 +101,8 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
         where: { id: loginRequest.candidateId },
         data: { status: pendingSession.lockdown || pendingSession.candidate.abnormal ? 'ONLINE_ABNORMAL' : firstStartedAt ? 'ONLINE_NORMAL' : 'APPROVED' }
       });
-      return { updated, session, exam: pendingSession.exam, candidate: pendingSession.candidate };
+      return { updated, session };
     });
-
-    void issueApprovedSessionOjTicket({
-      exam: approved.exam,
-      candidate: approved.candidate,
-      sessionId: approved.session.id
-    }).catch(error => console.error('Failed to issue OJ ticket after review', error));
 
     return ok({ updated: approved.updated, session: publicClientSession(approved.session) });
   } catch (error) {

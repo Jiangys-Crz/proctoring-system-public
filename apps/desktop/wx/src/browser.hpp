@@ -60,6 +60,7 @@ private:
     void FilterResponses(const std::shared_ptr<WebView>& view, const std::string& reference = {}, bool file = false);
     void ConfigureGuestResponseFilter(Bridge::Reply reply);
     void ConfigureDownloads(const std::shared_ptr<WebView>& view, const std::string& reference = {}, bool file = false);
+    bool CanOpenExamPage(std::string_view url) const;
 
     wxFrame& frame_;
     HWND guestWindow_ = nullptr;
@@ -98,6 +99,9 @@ private:
     RECT appliedBounds_{};
     std::vector<std::array<LONG, 4>> appliedCuts_;
     std::optional<std::pair<Json, Bridge::Reply>> pendingScope_;
+    std::optional<Bridge::NovaJudgeLogin> pendingNovaLogin_;
+    std::string requestedPage_, referenceDocument_;
+    bool examPageOpen_ = false;
     bool visible_ = true;
     bool guestWindowVisible_ = false;
     bool attached_ = false;

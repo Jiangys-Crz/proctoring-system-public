@@ -1,7 +1,7 @@
 import { cheatingLockReason, formatLockReason, peripheralLockReason, resumedSessionStatus } from '@/lib/session-resume';
 import { isRetiredDesktopCredential } from '@/lib/retired-desktop-credential';
 import { createHash } from 'node:crypto';
-import { ClientHeartbeatSchema, isBrowserExam, type ClientHeartbeatInput } from '@cwnupaa/proctor-shared';
+import { ClientHeartbeatSchema, examBrowserPolicy, isBrowserExam, type ClientHeartbeatInput } from '@cwnupaa/proctor-shared';
 import type { AlertType, CandidateStatus } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { isPublicTestExam } from '@/lib/public-test';
@@ -52,7 +52,7 @@ export async function POST(request: Request) {
         candidate: { select: { startedAt: true, abnormal: true, status: true } },
         exam: { select: {
           id: true, updatedAt: true,
-          platform: true,
+          platform: true, browserPolicy: true, platformBaseUrl: true, platformContestId: true,
           startAt: true, latestStartAt: true, endAt: true, durationMinutes: true, contestRule: true, flexible: true,
           requireFrontCamera: true, requireMiniProgram: true, saveFullRecording: true, saveIncidentRecording: true, reactionEnabled: true
         } }
@@ -78,7 +78,13 @@ export async function POST(request: Request) {
         saveFullRecording: !publicTest && session.exam.saveFullRecording,
         saveIncidentRecording: !publicTest && session.exam.saveIncidentRecording };
       const effectiveEndAt = effectiveEnd(session.exam, session.candidate.startedAt || session.startedAt);
-      const examTiming = clientExamTiming(session.exam);
+      const examTiming = {
+        ...clientExamTiming(session.exam),
+        ...(input.side === 'DESKTOP' && isBrowserExam(session.exam.platform) ? {
+          platformBaseUrl: session.exam.platformBaseUrl, platformContestId: session.exam.platformContestId,
+          browserPolicy: examBrowserPolicy(session.exam.browserPolicy),
+        } : {}),
+      };
       const heartbeatData = input.side === 'DESKTOP'
         ? { lastDesktopSeenAt: now, desktopOfflineAt: null }
         : { lastMiniProgramSeenAt: now, miniProgramOfflineAt: null };

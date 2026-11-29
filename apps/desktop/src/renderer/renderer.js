@@ -108,6 +108,11 @@ const state = {
   contestFailureGeneration: -1,
   ojLoginRetryId: '',
   contestLoadGeneration: 0,
+  nativeContestScope: '',
+  nativeBrowserPolicy: '',
+  browserLogin: null,
+  browserTabs: [],
+  activeBrowserTab: null,
   finishedScreenVisible: false,
   browserZoomFactor: 1,
   monitorPreviewHidden: false,
@@ -240,12 +245,7 @@ async function restoreRendererRecovery(saved) {
   setOnly('waitingPanel');
   $('waitingHint').textContent = '正在恢复考试，请稍等…';
   $('app').inert = true;
-  const contestOrigin = contestWebsiteOrigin();
-  const hosts = [new URL(state.serverUrl).hostname, new URL(state.exam.platformBaseUrl).hostname];
-  if (contestOrigin) hosts.push(new URL(contestOrigin).hostname);
-  await window.proctorApi.setAllowedHosts(hosts);
-  if (contextVersion !== state.loginContextVersion) return;
-  await window.proctorApi.setContestScope(state.exam.platformBaseUrl, state.exam.platformContestId, contestOrigin, state.exam.platform, state.serverUrl);
+  await configureContestBrowser();
   if (contextVersion !== state.loginContextVersion) return;
   // Revalidate the original token and current session before reopening the
   // contest. The server retains the start time, lock state and exam deadline.
@@ -324,7 +324,11 @@ function acceptExamTiming(timing, sessionId) {
   // The running clock reads state.exam on every tick. Keep the session,
   // drafts, capture and browser in place when an administrator changes time.
   state.exam = { ...state.exam, startAt: timing.startAt, latestStartAt: timing.latestStartAt, endAt: timing.endAt,
-    durationMinutes: timing.durationMinutes, flexible: timing.flexible, contestRule: timing.contestRule, updatedAt: timing.updatedAt };
+    durationMinutes: timing.durationMinutes, flexible: timing.flexible, contestRule: timing.contestRule, updatedAt: timing.updatedAt,
+    ...(isBrowserExam() && typeof timing.platformBaseUrl === 'string' && typeof timing.platformContestId === 'string' ? {
+      platformBaseUrl: timing.platformBaseUrl, platformContestId: timing.platformContestId, browserPolicy: timing.browserPolicy,
+    } : {}),
+  };
   return true;
 }
 
@@ -468,6 +472,9 @@ async function allowCurrentServerHost() {
 
 function currentServerHosts() {
   const addresses = [state.serverUrl, contestWebsiteOrigin(), mobileWebsiteOrigin(), state.exam?.platformBaseUrl];
+  if (isBrowserExam()) {
+    addresses.push(...browserPolicyRules('allowedExternalUrls').map(rule => rule.endsWith('/**') ? rule.slice(0, -2) : rule));
+  }
   // Each backend has independent student and media domains.
   if (state.serverUrl.replace(/\/+$/, '') === 'https://proctoring.example.test') {
     addresses.push('https://proctorstream.example.test', 'https://proctorrtc.example.test');
@@ -550,12 +557,62 @@ function isNovaJudgeExam() { return state.exam?.platform === 'NOVAJUDGE'; }
 function isHydroBrowserExam() { return state.exam?.platform === 'HYDRO_BROWSER'; }
 function isBrowserExam() { return isNovaJudgeExam() || isHydroBrowserExam(); }
 
+function browserPolicyRules(field) {
+  const rules = state.exam?.browserPolicy?.[field];
+  return Array.isArray(rules) ? rules.filter(rule => typeof rule === 'string') : [];
+}
+
+function browserPolicyMatches(url, field) {
+  const address = new URL(url.href);
+  address.hash = '';
+  return browserPolicyRules(field).some(rule => {
+    if (!rule.endsWith('/**')) return address.href === rule;
+    const prefix = rule.slice(0, -2);
+    const path = address.origin + address.pathname;
+    return path.startsWith(prefix) || path === prefix.slice(0, -1);
+  });
+}
+
+async function configureContestBrowser() {
+  if (!state.exam || !state.session) return;
+  const { id, platform, platformBaseUrl, platformContestId } = state.exam;
+  const sessionId = state.session.id;
+  const contestOrigin = contestWebsiteOrigin();
+  const scope = JSON.stringify([state.serverUrl, sessionId, id, platform, platformBaseUrl, platformContestId, contestOrigin]);
+  const contextVersion = state.loginContextVersion;
+  const current = () => contextVersion === state.loginContextVersion && state.session?.id === sessionId
+    && state.exam?.id === id && state.exam.platformBaseUrl === platformBaseUrl && state.exam.platformContestId === platformContestId;
+  if (state.nativeContestScope !== scope) {
+    await window.proctorApi.setAllowedHosts(currentServerHosts());
+    if (!current()) return;
+    await window.proctorApi.setContestScope(platformBaseUrl, platformContestId, contestOrigin, platform, state.serverUrl);
+    if (!current()) return;
+    state.nativeContestScope = scope;
+    state.nativeBrowserPolicy = '';
+    resetBrowserLogin();
+    resetBrowserTabs();
+  }
+  if (!isBrowserExam()) return;
+  const policy = { allowedExternalUrls: browserPolicyRules('allowedExternalUrls'), blockedUrls: browserPolicyRules('blockedUrls') };
+  const version = JSON.stringify(policy);
+  if (state.nativeBrowserPolicy === version) return;
+  await window.proctorApi.setExamBrowserPolicy(policy);
+  if (!current()) return;
+  state.nativeBrowserPolicy = version;
+  for (const tab of [...state.browserTabs]) {
+    if (!browserNavigationAllowed(tab.url)) closeBrowserTab(tab, true);
+  }
+}
+
 function showBrowserLogin(phase) {
   $('novaJudgeWaiting').classList.toggle('hidden', phase === 'ready');
   $('novaJudgeCountdown').classList.toggle('hidden', phase !== 'waiting');
   $('novaJudgeLoading').classList.toggle('hidden', phase !== 'loading');
-  $('novaJudgeRetryBtn').classList.toggle('hidden', phase !== 'failed');
-  $('ojView').classList.toggle('hidden', phase === 'waiting' || phase === 'failed');
+  $('novaJudgeRetryBtn').classList.toggle('hidden', phase !== 'failed' && !(phase === 'waiting' && state.contestPageRetryAt === Infinity));
+  const visible = phase === 'ready' || phase === 'loading';
+  $('ojView').classList.toggle('hidden', !visible || Boolean(state.browserTabs.length && state.activeBrowserTab?.view !== $('ojView')));
+  for (const tab of state.browserTabs) tab.view?.classList.toggle('hidden', !visible || tab !== state.activeBrowserTab);
+  $('examBrowserTabs').classList.toggle('hidden', phase !== 'ready');
   document.body.classList.toggle('novaJudgeConnecting', phase === 'loading' || phase === 'failed');
   updateLocalPreviews();
 }
@@ -577,13 +634,18 @@ function browserNavigationAllowed(url) {
   try {
     const parsed = new URL(url);
     if (parsed.protocol === 'about:' || parsed.protocol === 'data:' || parsed.protocol === 'blob:') return true;
+    if (isBrowserExam()) {
+      if (browserPolicyMatches(parsed, 'blockedUrls')) return false;
+      if (parsed.origin !== new URL(state.exam.platformBaseUrl).origin) return browserPolicyMatches(parsed, 'allowedExternalUrls');
+    }
     // Native Hydro uses several paths; the main process validates each route and record.
     if (isHydroBrowserExam()) return parsed.origin === new URL(state.exam.platformBaseUrl).origin;
     if (isNovaJudgeExam()) {
       const origin = new URL(state.exam.platformBaseUrl).origin;
       const prefix = `/contest/${state.exam.platformContestId}`;
       return parsed.origin === origin && (parsed.pathname === prefix || parsed.pathname.startsWith(`${prefix}/`)
-        || parsed.pathname === '/api/contests/' + state.exam.platformContestId + '/editorial');
+        || parsed.pathname === '/api/contests/' + state.exam.platformContestId + '/editorial'
+        || (/\.pdf$/i.test(parsed.pathname) && /^\/api\/problems\/[^/]+\/assets\/[^/]+$/.test(parsed.pathname)));
     }
     const candidateOrigin = contestWebsiteOrigin();
     if (candidateOrigin && parsed.origin === candidateOrigin) {
@@ -2426,7 +2488,7 @@ async function pollPair() {
     }
     state.loginRequest = result.testLogin ? null : login;
     state.candidate = login.candidate;
-    state.exam = login.exam;
+    if (state.exam?.id !== login.exam.id || !(Date.parse(state.exam.updatedAt) > Date.parse(login.exam.updatedAt))) state.exam = login.exam;
     // Once monitoring starts, its serialized heartbeat owns policy refreshes.
     // A slower pair poll must not restore older camera/recording requirements.
     if (!state.heartbeatTimer || state.monitoringSessionId !== login.session?.id) {
@@ -2440,12 +2502,7 @@ async function pollPair() {
       ? '正在采集电脑屏幕；前置摄像头可用时自动采集并推流，录像按考试设置保存。请勿触碰显示器及电脑。'
       : '正在采集电脑屏幕，并上传请求登录阶段录像。请勿触碰显示器及电脑。';
     if (!result.testLogin) setOnly('waitingPanel');
-    const contestOrigin = contestWebsiteOrigin();
-    const allowedHosts = [new URL(state.serverUrl).hostname, new URL(state.exam.platformBaseUrl).hostname];
-    if (contestOrigin) allowedHosts.push(new URL(contestOrigin).hostname);
-    await window.proctorApi.setAllowedHosts(allowedHosts);
-    if (contextVersion !== state.loginContextVersion || state.pairCode !== pairCode || state.pairPollToken !== pollToken || state.serverUrl !== serverUrl || state.finishedScreenVisible) return;
-    await window.proctorApi.setContestScope(state.exam.platformBaseUrl, state.exam.platformContestId, contestOrigin, state.exam.platform, state.serverUrl);
+    await configureContestBrowser();
     if (contextVersion !== state.loginContextVersion || state.pairCode !== pairCode || state.pairPollToken !== pollToken || state.serverUrl !== serverUrl || state.finishedScreenVisible) return;
     watchScreenControl();
     if (state.session?.approvedAt && ['APPROVED', 'IN_EXAM', 'LOCKED'].includes(state.session.status)) {
@@ -2589,6 +2646,10 @@ async function clearWaitingLogin(message) {
   state.pairPollContext = null;
   state.pairPollBusy = false;
   state.contestLoadGeneration++;
+  state.nativeContestScope = '';
+  state.nativeBrowserPolicy = '';
+  resetBrowserLogin();
+  resetBrowserTabs();
   await window.proctorApi.setContestScope('', '').catch(() => {});
   state.session = null;
   state.loginRequest = null;
@@ -2649,6 +2710,10 @@ async function showFinishedScreen(message) {
   state.rtmpWriteFailures = {};
   state.rtmpStreaming = false;
   state.contestLoadGeneration++;
+  state.nativeContestScope = '';
+  state.nativeBrowserPolicy = '';
+  resetBrowserLogin();
+  resetBrowserTabs();
   $('ojView').src = 'about:blank';
   await window.proctorApi.setContestScope('', '').catch(() => {});
   $('lockPanel').classList.add('hidden');
@@ -2683,10 +2748,11 @@ async function enterApproved() {
   $('ojView').classList.toggle('hidden', isBrowserExam());
   if (isBrowserExam()) {
     $('novaJudgeLoginStatus').textContent = isHydroBrowserExam() ? '正在自动登录 HydroOJ，请稍等' : '正在自动登录NovaJudge 请稍等';
+    $('examBrowserLoginProgress').textContent = '';
     showBrowserLogin('waiting');
   }
   state.ojLoginRetryId = '';
-  $('rulesBox').textContent = isBrowserExam() ? state.exam.rules : state.requirements?.isPublicTest ? state.exam.rules : `${state.exam.rules || '请遵守考试规则，独立完成答题。'}\n\n题目、提交和排行榜将在独立比赛网页中显示，并由 HydroOJ 提供数据与判题服务。`;
+  $('rulesBox').textContent = isBrowserExam() || state.requirements?.isPublicTest ? state.exam.rules : `${state.exam.rules || '请遵守考试规则，独立完成答题。'}\n\n请在考试网页查看题目、提交答案和查看排行榜。`;
   state.contestPageLoaded = false;
   state.contestPageLoading = false;
   state.contestPageRetryAt = 0;
@@ -2696,17 +2762,50 @@ async function enterApproved() {
   openContestHome();
 }
 
-async function requestOjAndOpen() {
-  if (isBrowserExam()) { state.contestPageLoaded = false; state.contestPageRetryAt = 0; openContestHome(); return; }
-  try {
-    const ticket = await api('/api/client/oj-cookie', {
-      method: 'POST',
-      body: JSON.stringify({ sessionId: state.session.id })
-    });
-    if (ticket.loginUrl) $('ojView').src = ticket.loginUrl;
-  } catch (error) {
-    showError(error, '考试平台登录失败，请稍后重试或联系监考老师');
+function resetBrowserLogin() {
+  state.contestLoadGeneration++;
+  state.browserLogin = null;
+  state.contestPageLoading = false;
+  state.contestPageLoaded = false;
+  state.contestPageRetryAt = 0;
+  state.contestPageFailures = 0;
+}
+
+function ensureBrowserLogin() {
+  if (state.browserLogin) return state.browserLogin.promise;
+  const sessionId = state.session.id;
+  const scope = state.nativeContestScope;
+  const loginRequest = { promise: null, target: '' };
+  const current = () => state.browserLogin === loginRequest && state.session?.id === sessionId
+    && state.nativeContestScope === scope && !state.session.lockdown && !state.loginResetting && !state.finishedScreenVisible;
+  loginRequest.promise = (async () => {
+    $('examBrowserLoginProgress').textContent = '正在登录答题平台…';
+    const login = await api('/api/client/oj-cookie', { method: 'POST', body: JSON.stringify({ sessionId }) });
+    if (!current()) throw new Error('当前考试登录状态已变化');
+    const target = await (isHydroBrowserExam() ? window.proctorApi.installHydroBrowserLogin(login) : window.proctorApi.installNovaJudgeLogin(login));
+    if (!current()) throw new Error('当前考试登录状态已变化');
+    loginRequest.target = target;
+    $('examBrowserLoginProgress').textContent = '已登录答题平台。确认开始考试后打开答题页面。';
+    return target;
+  })().catch(error => {
+    if (state.browserLogin === loginRequest) state.browserLogin = null;
+    throw error;
+  });
+  state.browserLogin = loginRequest;
+  return loginRequest.promise;
+}
+
+function browserLoginError(error, generation, started) {
+  if (errorMessage(error).includes('[OJ_LOGIN_REJECTED]')) {
+    state.contestPageRetryAt = Infinity;
+    const message = errorMessage(error).split('[OJ_LOGIN_REJECTED]').pop().trim();
+    $('examBrowserLoginProgress').textContent = message;
+    showError(new Error(message));
+  } else {
+    scheduleContestPageRetry(generation);
+    $('examBrowserLoginProgress').textContent = '答题平台连接暂时失败，正在重试。';
   }
+  showBrowserLogin(started ? 'failed' : 'waiting');
 }
 
 function scheduleContestPageRetry(generation = state.contestLoadGeneration) {
@@ -2720,18 +2819,32 @@ function scheduleContestPageRetry(generation = state.contestLoadGeneration) {
 function openContestHome() {
   if (!state.exam || !state.session || state.loginResetting || state.finishedScreenVisible) return;
   const browser = isBrowserExam();
-  if (browser && (!state.session?.startedAt || state.session.status !== 'IN_EXAM' || state.session.lockdown)) return;
+  const started = state.session.status === 'IN_EXAM' && Boolean(state.session.startedAt);
+  if (browser && ((!started && state.session.status !== 'APPROVED') || state.session.lockdown || !state.nativeContestScope)) return;
   const url = contestWebsiteUrl();
   if (!url) {
     $('examStatus').textContent = '比赛网页地址未配置，请在客户端 config.js 中配置 PROCTOR_CLIENT_WEB_URL。';
     return;
   }
-  if (state.contestPageLoading || state.contestPageLoaded || performance.now() < state.contestPageRetryAt) return;
+  if (state.contestPageLoading || state.contestPageLoaded || performance.now() < state.contestPageRetryAt || (browser && !started && state.browserLogin?.target)) return;
   const generation = ++state.contestLoadGeneration;
   const sessionId = state.session.id;
   const current = () => generation === state.contestLoadGeneration && state.session?.id === sessionId
     && !state.loginResetting && !state.finishedScreenVisible;
-  $('examStatus').textContent = browser ? `正在自动登录 ${isHydroBrowserExam() ? 'HydroOJ' : 'NovaJudge'} 比赛` : '已打开项目内置比赛网页，题目由本项目发布，HydroOJ 负责判题。';
+  $('examStatus').textContent = browser ? `正在连接 ${isHydroBrowserExam() ? 'HydroOJ' : 'NovaJudge'} 比赛` : '已打开比赛网页。';
+  if (browser && !started) {
+    state.contestPageLoading = true;
+    void ensureBrowserLogin().then(() => {
+      if (current()) state.contestPageRetryAt = 0;
+    }).catch(error => {
+      if (current() && !state.session.lockdown) browserLoginError(error, generation, false);
+    }).finally(() => {
+      if (!current()) return;
+      state.contestPageLoading = false;
+      if (state.session.status === 'IN_EXAM' && state.browserLogin?.target) openContestHome();
+    });
+    return;
+  }
   if (browser) {
     showBrowserLogin('loading');
   }
@@ -2776,9 +2889,9 @@ function openContestHome() {
     if (!current()) return;
     let target = url;
     if (browser) {
-      const login = await api('/api/client/oj-cookie', { method: 'POST', body: JSON.stringify({ sessionId }) });
+      target = await ensureBrowserLogin();
       if (!current() || state.session.status !== 'IN_EXAM' || state.session.lockdown) return;
-      target = await (isHydroBrowserExam() ? window.proctorApi.installHydroBrowserLogin(login) : window.proctorApi.installNovaJudgeLogin(login));
+      await window.proctorApi.setExamBrowserOpen(true);
     }
     if (!current()) return;
     const restoreLegacyDrafts = state.session?.status === 'IN_EXAM' && Boolean(state.session.startedAt) && !state.session.lockdown;
@@ -2800,22 +2913,24 @@ function openContestHome() {
       if (!current() || (browser && (state.session.status !== 'IN_EXAM' || state.session.lockdown))) return;
       state.contestPageLoaded = true;
       state.contestPageFailures = 0;
-      if (browser) showBrowserLogin('ready');
+      if (browser) {
+        if (!state.browserTabs.length) {
+          const tab = { view, url: targetBrowserUrl(view, url), label: '比赛主页', loaded: true, history: [], historyIndex: -1 };
+          state.browserTabs = [tab];
+          state.activeBrowserTab = tab;
+          updateBrowserTabLocation(tab, tab.url);
+        }
+        showBrowserLogin('ready');
+        renderBrowserTabs();
+      }
       state.contestPageRetryAt = 0;
       view.setZoomFactor?.(state.browserZoomFactor);
     })
     .catch((error) => {
       if (!current()) return;
-      if (browser) {
-        showBrowserLogin('failed');
-      }
       state.contestPageLoaded = false;
-      if (browser && errorMessage(error).includes('[OJ_LOGIN_REJECTED]')) {
-        // Account/configuration denials require correction; repeatedly posting
-        // the same wrong password can lock the account at the judge service.
-        state.contestPageRetryAt = Infinity;
-        showError(new Error(errorMessage(error).split('[OJ_LOGIN_REJECTED]').pop().trim()));
-      } else scheduleContestPageRetry(generation);
+      if (browser) browserLoginError(error, generation, true);
+      else scheduleContestPageRetry(generation);
       if (!browser) showError(error, '考试页面暂时无法打开，正在自动重试');
     })
     .finally(() => { if (current()) state.contestPageLoading = false; });
@@ -2825,7 +2940,7 @@ function refreshContestPage() {
   // While native login or navigation is in progress, the guest can still
   // report about:blank. Reuse that load instead of starting another login.
   if (state.contestPageLoading || state.loginResetting || state.finishedScreenVisible) return;
-  const view = $('ojView');
+  const view = state.activeBrowserTab?.view || $('ojView');
   const currentUrl = typeof view.getURL === 'function' ? view.getURL() : '';
   if (currentUrl && currentUrl !== 'about:blank' && browserNavigationAllowed(currentUrl)) {
     view.reload();
@@ -2835,6 +2950,168 @@ function refreshContestPage() {
   state.contestPageRetryAt = 0;
   openContestHome();
 }
+
+function targetBrowserUrl(view, fallback = '') {
+  try {
+    const url = view.getURL();
+    return url && url !== 'about:blank' ? url : fallback;
+  } catch { return fallback; }
+}
+
+function renderBrowserTabs() {
+  const list = $('examBrowserTabList');
+  const fragment = document.createDocumentFragment();
+  for (const tab of state.browserTabs) {
+    const item = document.createElement('div');
+    item.className = 'examBrowserTab';
+    const select = document.createElement('button');
+    select.type = 'button';
+    select.setAttribute('role', 'tab');
+    select.setAttribute('aria-selected', String(tab === state.activeBrowserTab));
+    select.textContent = tab.label;
+    select.title = tab.label;
+    select.addEventListener('click', () => void activateBrowserTab(tab));
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.textContent = '×';
+    close.setAttribute('aria-label', `关闭 ${tab.label}`);
+    close.disabled = state.browserTabs.length === 1;
+    close.addEventListener('click', () => closeBrowserTab(tab));
+    item.append(select, close);
+    fragment.append(item);
+  }
+  list.replaceChildren(fragment);
+  $('examBrowserNewTab').disabled = state.browserTabs.length >= 16;
+  $('examBrowserDuplicateTab').disabled = state.browserTabs.length >= 16;
+}
+
+function updateBrowserTabLocation(tab, url, label) {
+  if (!url || url === 'about:blank' || !browserNavigationAllowed(url)) return;
+  tab.url = url;
+  if (tab.history[tab.historyIndex] !== url) {
+    tab.history.splice(tab.historyIndex + 1, Infinity, url);
+    if (tab.history.length > 60) tab.history.shift();
+    tab.historyIndex = tab.history.length - 1;
+  }
+  if (label) tab.label = label;
+  if (tab === state.activeBrowserTab) {
+    updateBrowserAddress(url);
+    updateBrowserHistoryButtons();
+  }
+  renderBrowserTabs();
+}
+
+async function loadBrowserTab(tab) {
+  const view = tab.view;
+  const native = view.tagName !== 'WEBVIEW';
+  const request = {};
+  tab.loading = request;
+  try {
+    let attached = native;
+    try { attached ||= view.getWebContentsId() > 0; } catch { /* Wait for the guest to attach below. */ }
+    if (!attached) {
+      await new Promise((resolve, reject) => {
+        const timeout = window.setTimeout(() => reject(new Error('标签页容器尚未准备完成')), 3000);
+        view.addEventListener('dom-ready', () => { window.clearTimeout(timeout); resolve(); }, { once: true });
+      });
+    }
+    if (!state.browserTabs.includes(tab) || !browserTabsAvailable() || !browserNavigationAllowed(tab.url)) return;
+    await view.loadURL(tab.url, { examTab: true });
+    if (!state.browserTabs.includes(tab) || tab.loading !== request) return;
+    tab.loaded = true;
+    if (!native || tab === state.activeBrowserTab) updateBrowserTabLocation(tab, targetBrowserUrl(view, tab.url));
+  } catch (error) {
+    if (state.browserTabs.includes(tab) && !/ERR_ABORTED|取消/.test(errorMessage(error))) showError(error, '标签页暂时无法打开');
+  } finally { if (tab.loading === request) tab.loading = null; }
+}
+
+async function activateBrowserTab(tab) {
+  if (!browserTabsAvailable() || !state.browserTabs.includes(tab) || tab === state.activeBrowserTab) return;
+  state.activeBrowserTab = tab;
+  const singleGuest = $('ojView').tagName !== 'WEBVIEW';
+  if (!singleGuest) {
+    $('ojView').classList.toggle('hidden', tab.view !== $('ojView'));
+    for (const other of state.browserTabs) other.view.classList.toggle('hidden', other !== tab);
+  }
+  updateBrowserAddress(tab.url);
+  renderBrowserTabs();
+  if (!tab.loaded || singleGuest) await loadBrowserTab(tab);
+  if (state.activeBrowserTab === tab) {
+    tab.view.focus();
+    updateBrowserHistoryButtons();
+  }
+}
+
+function browserTabsAvailable() {
+  return isBrowserExam() && state.session?.status === 'IN_EXAM' && !state.session.lockdown
+    && !state.loginResetting && !state.finishedScreenVisible && $('novaJudgeWaiting').classList.contains('hidden');
+}
+
+function openBrowserTab(url = contestWebsiteUrl()) {
+  if (!browserTabsAvailable() || state.browserTabs.length >= 16 || !browserNavigationAllowed(url)) return;
+  const original = $('ojView');
+  let view = original;
+  if (original.tagName === 'WEBVIEW') {
+    view = document.createElement('webview');
+    for (const key of ['partition', 'allowpopups', 'webpreferences']) view.setAttribute(key, original.getAttribute(key) || '');
+    view.setAttribute('src', 'about:blank');
+    view.className = 'browser hidden';
+    installWebviewGuards(view);
+    original.after(view);
+  }
+  const parsed = new URL(url);
+  const label = parsed.href === contestWebsiteUrl() ? '比赛主页' : parsed.hostname;
+  const tab = { view, url, label, loaded: false, history: [url], historyIndex: 0 };
+  state.browserTabs.push(tab);
+  void activateBrowserTab(tab);
+}
+
+function closeBrowserTab(tab = state.activeBrowserTab, fromPolicy = false) {
+  if (!tab || (!fromPolicy && state.browserTabs.length <= 1)) return;
+  const index = state.browserTabs.indexOf(tab);
+  if (index < 0) return;
+  state.browserTabs.splice(index, 1);
+  if (tab.view !== $('ojView')) tab.view.remove();
+  else if (tab.view.tagName === 'WEBVIEW' && tab.view.getURL?.() !== 'about:blank') {
+    tab.view.classList.add('hidden');
+    tab.view.src = 'about:blank';
+  }
+  if (tab === state.activeBrowserTab) {
+    state.activeBrowserTab = null;
+    const next = state.browserTabs[Math.min(index, state.browserTabs.length - 1)];
+    if (next) void activateBrowserTab(next);
+    else {
+      state.contestPageLoaded = false;
+      state.contestPageRetryAt = 0;
+      if (!browserNavigationAllowed(contestWebsiteUrl())) {
+        $('examBrowserLoginProgress').textContent = '管理员已拦截比赛主页。';
+        showBrowserLogin('failed');
+      }
+    }
+  }
+  renderBrowserTabs();
+}
+
+function resetBrowserTabs() {
+  for (const tab of state.browserTabs) if (tab.view !== $('ojView')) tab.view.remove();
+  state.browserTabs = [];
+  state.activeBrowserTab = null;
+  renderBrowserTabs();
+}
+
+window.proctorApi.onExamBrowserAction?.(({ action, url }) => {
+  if (!browserTabsAvailable()) return;
+  if (action === 'open') openBrowserTab(url);
+  else if (action === 'new') openBrowserTab();
+  else if (action === 'duplicate') openBrowserTab(url || state.activeBrowserTab?.url);
+  else if (action === 'close') closeBrowserTab();
+  else if (action === 'back' || action === 'forward') navigateContestHistory(action);
+  else if (action === 'next-tab' || action === 'previous-tab') {
+    const index = state.browserTabs.indexOf(state.activeBrowserTab);
+    const count = state.browserTabs.length;
+    if (count) void activateBrowserTab(state.browserTabs[(index + count + (action === 'next-tab' ? 1 : -1)) % count]);
+  }
+});
 
 window.proctorApi.onRefreshShortcut(() => {
   if (state.session) {
@@ -2890,10 +3167,14 @@ function contestParentUrl() {
 }
 
 function updateBrowserHistoryButtons() {
-  const view = $('ojView');
+  const tab = state.activeBrowserTab;
+  const view = tab?.view || $('ojView');
   try {
-    $('browserBackBtn').disabled = !contestParentUrl();
-    $('browserForwardBtn').disabled = !view.canGoForward?.();
+    $('browserBackBtn').disabled = tab
+      ? !(view.tagName === 'WEBVIEW' ? view.canGoBack?.() : tab.historyIndex > 0)
+      : !contestParentUrl();
+    $('browserForwardBtn').disabled = tab && view.tagName !== 'WEBVIEW'
+      ? tab.historyIndex >= tab.history.length - 1 : !view.canGoForward?.();
   } catch {
     $('browserBackBtn').disabled = true;
     $('browserForwardBtn').disabled = true;
@@ -2901,8 +3182,24 @@ function updateBrowserHistoryButtons() {
 }
 
 function navigateContestHistory(direction) {
-  const view = $('ojView');
+  const tab = state.activeBrowserTab;
+  const view = tab?.view || $('ojView');
   try {
+    if (tab) {
+      if (view.tagName === 'WEBVIEW') {
+        if (direction === 'back' && view.canGoBack?.()) view.goBack();
+        if (direction === 'forward' && view.canGoForward?.()) view.goForward();
+      } else {
+        const index = tab.historyIndex + (direction === 'back' ? -1 : 1);
+        const url = tab.history[index];
+        if (url && browserNavigationAllowed(url)) {
+          tab.historyIndex = index;
+          tab.url = url;
+          void loadBrowserTab(tab);
+        }
+      }
+      return;
+    }
     if (direction === 'back') {
       const parent = contestParentUrl();
       if (parent) view.src = parent;
@@ -2916,11 +3213,20 @@ function navigateContestHistory(direction) {
 function setContestZoom(nextFactor) {
   state.browserZoomFactor = Math.round(clamp(nextFactor, 0.5, 2) * 10) / 10;
   $('browserZoomPercent').textContent = `${Math.round(state.browserZoomFactor * 100)}%`;
-  $('ojView').setZoomFactor?.(state.browserZoomFactor);
+  (state.activeBrowserTab?.view || $('ojView')).setZoomFactor?.(state.browserZoomFactor);
 }
 
-function installWebviewGuards() {
-  const view = $('ojView');
+function updateBrowserAddress(url) {
+  try {
+    const visible = new URL(url);
+    visible.search = '';
+    visible.hash = '';
+    $('browserUrl').textContent = visible.toString();
+    $('browserUrl').title = visible.toString();
+  } catch { /* Leave the last address visible when a navigation has failed. */ }
+}
+
+function installWebviewGuards(view = $('ojView')) {
   if (view.dataset.guardsInstalled === '1') return;
   view.dataset.guardsInstalled = '1';
   const block = (event) => {
@@ -2937,29 +3243,32 @@ function installWebviewGuards() {
       } catch {}
     }
     event.preventDefault?.();
+    if (isBrowserExam() && state.browserTabs.length) {
+      void reportAlert('NETWORK_POLICY', 4, '内置浏览器尝试访问未授权页面', true);
+      return;
+    }
     state.contestPageLoaded = false;
     void reportAlert('NETWORK_POLICY', 4, `内置浏览器尝试访问非考试范围页面：${url}`, true);
     openContestHome();
   };
   const updateVisibleUrl = (event) => {
     if (event.isMainFrame === false) return;
-    try {
-      const visibleUrl = new URL(event.url);
-      visibleUrl.search = '';
-      visibleUrl.hash = '';
-      $('browserUrl').textContent = visibleUrl.toString();
-      $('browserUrl').title = visibleUrl.toString();
-    } catch {
-      // 加载失败时保留最近一次有效考试地址。
-    }
+    const tab = view.tagName === 'WEBVIEW' ? state.browserTabs.find(item => item.view === view) : state.activeBrowserTab;
+    if (tab && (view.tagName === 'WEBVIEW' || !tab.loading)) updateBrowserTabLocation(tab, event.url);
+    else if (!state.browserTabs.length) updateBrowserAddress(event.url);
     updateBrowserHistoryButtons();
   };
   view.addEventListener('will-navigate', block);
   view.addEventListener('will-frame-navigate', block);
   view.addEventListener('did-navigate', updateVisibleUrl);
   view.addEventListener('did-navigate-in-page', updateVisibleUrl);
+  view.addEventListener('page-title-updated', event => {
+    const tab = state.browserTabs.find(item => item.view === view);
+    if (tab && event.title) updateBrowserTabLocation(tab, tab.url, event.title);
+  });
   view.addEventListener('did-fail-load', (event) => {
     if (event.errorCode === -3 || event.isMainFrame === false) return;
+    if (state.browserTabs.length) return;
     state.contestPageLoaded = false;
     // The loadURL promise owns the in-flight flag. Clearing it here can start
     // another remote login before that same failed navigation has settled.
@@ -2969,8 +3278,10 @@ function installWebviewGuards() {
   view.addEventListener('dom-ready', () => {
     if (isBrowserExam() && state.session?.status === 'IN_EXAM') {
       void view.executeJavaScript("Boolean(document.querySelector('input[name=\"password\"]'))").then(needsLogin => {
-        if (!needsLogin || state.contestPageLoading) return;
-        state.contestPageLoaded = false; state.contestPageRetryAt = 0; openContestHome();
+        if (!needsLogin || state.contestPageLoading || new URL(targetBrowserUrl(view, contestWebsiteUrl())).origin !== new URL(contestWebsiteUrl()).origin) return;
+        resetBrowserLogin();
+        resetBrowserTabs();
+        openContestHome();
       }).catch(() => {});
     }
     view.setZoomFactor?.(state.browserZoomFactor);
@@ -3692,7 +4003,10 @@ async function sendHeartbeat() {
   const wasLocked = window.proctorWindowPolicy(state.session).mode === 'locked';
   const previousSessionId = state.session.id;
   const accepted = acceptSessionSnapshot(result.session);
-  if (accepted) acceptExamTiming(result.examTiming, sessionId);
+  if (accepted && acceptExamTiming(result.examTiming, sessionId) && isBrowserExam()) {
+    await configureContestBrowser().catch(error => console.warn('[browser-policy]', errorMessage(error)));
+    if (generation !== state.monitoringGeneration || state.session?.id !== sessionId || state.finishedScreenVisible) return;
+  }
   if (state.requirements?.reactionEnabled && state.session.status !== 'FINISHED') refreshReactionClock();
   if (accepted && state.session.peripheralsBaselineFingerprint) {
     // Also covers format migrations and an unlock that happened entirely between
@@ -3705,7 +4019,8 @@ async function sendHeartbeat() {
   }
   if (isBrowserExam() && result.ojLoginRetryId && result.ojLoginRetryId !== state.ojLoginRetryId) {
     state.ojLoginRetryId = result.ojLoginRetryId;
-    state.contestLoadGeneration++; state.contestPageLoading = false; state.contestPageLoaded = false; state.contestPageRetryAt = 0;
+    resetBrowserLogin();
+    resetBrowserTabs();
     openContestHome();
   }
   watchScreenControl();
@@ -4454,12 +4769,14 @@ $('browserBackBtn').addEventListener('click', () => navigateContestHistory('back
 $('browserForwardBtn').addEventListener('click', () => navigateContestHistory('forward'));
 $('browserZoomInBtn').addEventListener('click', () => setContestZoom(state.browserZoomFactor + 0.1));
 $('browserZoomOutBtn').addEventListener('click', () => setContestZoom(state.browserZoomFactor - 0.1));
+$('examBrowserNewTab').addEventListener('click', () => openBrowserTab());
+$('examBrowserDuplicateTab').addEventListener('click', () => openBrowserTab(state.activeBrowserTab?.url));
 $('browserUrl').addEventListener('copy', (event) => event.preventDefault());
 $('browserUrl').addEventListener('contextmenu', (event) => event.preventDefault());
 $('browserUrl').addEventListener('dragstart', (event) => event.preventDefault());
 $('testDisconnectBtn').addEventListener('click', () => void testDesktopDisconnect().catch(showError));
 $('mobileReconnectQrRefresh').addEventListener('click', () => void ensureMobileReconnectQr(true));
-$('novaJudgeRetryBtn').addEventListener('click', () => { state.contestPageRetryAt = 0; state.contestPageFailures = 0; state.contestPageLoaded = false; openContestHome(); });
+$('novaJudgeRetryBtn').addEventListener('click', () => { resetBrowserLogin(); resetBrowserTabs(); openContestHome(); });
 $('startBtn').addEventListener('click', () => openStartConfirmation());
 $('startConfirmCancel').addEventListener('click', closeStartConfirmation);
 $('startConfirmSubmit').addEventListener('click', () => void startExam().catch(showError));

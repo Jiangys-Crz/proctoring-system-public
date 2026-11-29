@@ -12,7 +12,7 @@ import { createMediaPublishToken } from '../src/lib/media-publish-token';
 import { hashClientSessionToken } from '../src/lib/client-auth';
 import { liveChannels } from '../src/lib/media-read-token';
 import { requiredTestMediaReady, testMediaState } from '../src/lib/test-media-state';
-import { requestHydroLanguages } from '../src/lib/hydro-contest';
+import { nativeJudgeLanguages } from '../src/lib/native-judge';
 import { languageFamily } from '../src/lib/exam-languages';
 
 const desktopToken = randomBytes(32).toString('base64url');
@@ -72,7 +72,7 @@ try {
     body: JSON.stringify({ sessionId: session.id, confirm: true }),
   });
   assert.equal(started.status, 200, JSON.stringify(await started.json()));
-  const language = (await requestHydroLanguages()).find(item => languageFamily(item.id) === 'python');
+  const language = (nativeJudgeLanguages).find(item => languageFamily(item.id) === 'python');
   assert.ok(language, 'Python judge language is required for this integration fixture');
   const submitted = await fetch('http://localhost:4031/api/client/contest/submit', {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-proctor-session-token': desktopToken },

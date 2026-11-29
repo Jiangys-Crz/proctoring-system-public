@@ -32,7 +32,6 @@
     "test:screen:integration": "tsx --env-file-if-exists=.env tests/screen-control-integration.ts",
     "test:screen:personalization": "tsx tests/screen-control-personalization-integration.ts",
     "test:code-check": "tsx --test tests/code-check.test.ts tests/code-check-service.test.ts",
-    "test:hydro": "tsx --test tests/hydro-connection-check.test.ts",
     "test:leaderboards": "tsx --test tests/leaderboards.test.ts tests/exam-settings.test.ts tests/problem-score.test.ts",
     "test:external-board": "tsx --test tests/external-board.test.ts tests/hydro-board.test.ts",
     "test:external-board:integration": "tsx tests/external-board-integration.ts",
@@ -68,11 +67,7 @@
     "test:alerts:acknowledgement": "tsx tests/alert-acknowledgement-integration.ts",
     "test:alerts:acknowledgement:http": "tsx tests/alert-acknowledgement-http-integration.ts",
     "test:security:attachments": "tsx tests/attachment-browser-integration.ts",
-    "test:security:pairing": "tsx tests/pairing-security-integration.ts",
-    "test:platform-sync": "tsx --test tests/platform-sync.test.ts tests/platform-sync-runtime-policy.test.ts tests/platform-sync-retry.test.ts",
-    "test:platform-sync:integration": "tsx tests/platform-sync-integration.ts",
-    "test:platform-sync:live-sessions": "tsx tests/platform-sync-live-session-integration.ts",
-    "test:platform-sync:browser": "tsx tests/platform-sync-browser-integration.ts"
+    "test:security:pairing": "tsx tests/pairing-security-integration.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.948.0",
@@ -80,9 +75,11 @@
     "@emotion/is-prop-valid": "1.4.0",
     "@prisma/client": "6.19.3",
     "@reduxjs/toolkit": "^2.14.0",
+    "@zip.js/zip.js": "2.8.21",
     "bcryptjs": "^3.0.3",
     "ffprobe-static": "^3.1.0",
     "hls.js": "^1.7.0",
+    "js-yaml": "4.3.2",
     "jszip": "^3.10.1",
     "katex": "^0.18.7",
     "lodash": "^4.18.1",
@@ -108,6 +105,7 @@
     "zod": "^4.6.6"
   },
   "devDependencies": {
+    "@types/js-yaml": "4.0.9",
     "@types/lodash": "^4.17.27",
     "@types/luxon": "^3.7.6",
     "@types/node": "^24.10.1",

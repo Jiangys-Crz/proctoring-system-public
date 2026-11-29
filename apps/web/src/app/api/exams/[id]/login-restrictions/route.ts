@@ -6,7 +6,6 @@ import { canAccessExam, candidateRoomScope, canManageExam } from '@/lib/permissi
 import { isPublicTestExam } from '@/lib/public-test';
 import { fail, ok, options, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 import { examRoomLoginIpPolicies, restrictedCandidateWhere, setRoomLoginIpPolicy } from '@/lib/room-login-ip';
-import { federationTransaction } from '@/lib/exam-federation-store';
 
 const Action = z.discriminatedUnion('action', [
   z.object({ action: z.literal('toggle'), enabled: z.boolean() }),
@@ -57,7 +56,8 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     const input = await parseBody(request, Action);
     if (input.action === 'toggle' || input.action === 'set-room') {
       if (!await canManageExam(user, id)) return fail('只有考试管理员可以更改考室的登录限制', 403);
-      await federationTransaction(id, async tx => {
+      await prisma.$transaction(async tx => {
+        await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${id} FOR UPDATE`;
         if (input.action === 'set-room') {
           const room = await tx.examRoom.findFirst({ where: { id: input.roomId, examId: id }, select: { id: true } });
           if (!room) throw new AuthError('考室不存在或不属于本场考试', 404);
@@ -67,7 +67,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
           const rooms = await tx.examRoom.findMany({ where: { examId: id }, select: { id: true } });
           for (const room of rooms) await setRoomLoginIpPolicy(tx, id, room.id, input.enabled);
         }
-      });
+      }, { isolationLevel: 'ReadCommitted' });
       return ok({ enabled: input.enabled }, noStore);
     }
     const ids = [...new Set(input.candidateIds)].sort();

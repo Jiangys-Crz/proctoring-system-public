@@ -20,7 +20,7 @@ const reasonNames: Record<string, string> = {
   CCS_DISCONNECTED_OR_INVALID_EVENT: 'CCS 连接中断或事件格式无效，正在重试',
   HYDRO_DISCONNECTED_OR_INVALID_RECORD: 'Hydro 提交来源中断或数据无效，请检查来源服务，正在重试',
   REACTION_HYDRO_CONFIGURATION: '请检查 Hydro 评测地址、API-Key，或在本场考试填写目标站点的监考插件 API-Key',
-  REACTION_HYDRO_CCS_CONFIGURATION: '请部署管理员配置独立 Hydro CCS 的站点和读取密钥，并重启 Web 与 Recorder',
+  REACTION_HYDRO_CCS_CONFIGURATION: '请检查独立 Hydro CCS 授权，HydroOJ 浏览器考试可在本场考试填写 EventFeed 密钥',
   HYDRO_HTTP_400: 'Hydro CCS 请求无效：仅支持固定起止时间的 XCPC（acm）比赛，请检查赛制和事件续传配置',
   HYDRO_HTTP_401: 'Hydro CCS 授权失败，请检查独立 CCS 的未封榜读取密钥',
   HYDRO_HTTP_403: 'Hydro CCS 拒绝访问，请确认比赛已加入 CCS 允许清单，并检查代理规则',
@@ -182,7 +182,9 @@ export function ReactionAdminClient({ examId }: { examId: string }) {
           {!data.config.credentialsConfigured ? <p className={styles.warning}>CCS 服务端授权尚未配置，或平台地址不匹配。请展开下方“CCS 授权在哪里填写”，由部署管理员完成配置。</p> : null}
           <ReactionCcsSetupHelp />
         </> : data?.exam.reactionSource === 'HYDRO_CONTEST' || data?.exam.platform === 'HYDRO_BROWSER' ? <>
-          {!data.config.credentialsConfigured ? <p className={styles.warning}>独立 Hydro CCS 授权尚未配置或站点不匹配，请部署管理员按 docs/hydro-ccs.md 配置 Web 与 Recorder。</p> : null}
+          {!data.config.credentialsConfigured ? <p className={styles.warning}>{data.exam.platform === 'HYDRO_BROWSER'
+            ? '请在本场考试的「HydroOJ 接入」中填写 EventFeed 密钥，并核对站点地址和比赛 ID。'
+            : '独立 Hydro CCS 授权尚未配置或站点不匹配，请部署管理员按 docs/hydro-ccs.md 配置 Web 与 Recorder。'}</p> : null}
           <p className="muted">原生 XCPC 使用独立 hydro-ccs-api 插件。请将比赛加入 CCS 允许清单，配置未封榜读取密钥，并启动 Recorder。开赛前开启 Reaction，等待“已连接”；考号须与实际提交账号一致。</p>
           <p className="muted">Reaction 保存有依据的判题前后名次；首次接入的历史结果或证据不足时隐藏名次。直播使用单独的 Basic 账号并遵守封榜。</p>
         </> : data ? <>

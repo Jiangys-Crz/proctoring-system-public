@@ -33,6 +33,7 @@ import { requestNovaJudgeSubmit } from './novajudge-submit-network';
 import { HYDRO_PROCTOR_HEADER, hydroBrowserClientKey, hydroBrowserCookie, hydroBrowserDownloadAllowed, hydroBrowserFileUrl,
   hydroBrowserHeaders, hydroBrowserInlinePdf, hydroBrowserNavigationAllowed, hydroBrowserRecordId,
   hydroBrowserRequestAllowed, hydroBrowserScope as parseHydroBrowserScope, type HydroBrowserScope } from './hydro-browser-policy';
+import { examBrowserBlocked, examBrowserExternalLink, examBrowserExternalRequest, readExamBrowserPolicy } from './exam-browser-policy';
 
 let mainWindow: BrowserWindow | null = null;
 const rendererRecovery = new RendererRecoveryStore();
@@ -66,13 +67,42 @@ let novaJudgeClientAccessKey = '';
 let novaJudgeBackendOrigin = '';
 let novaJudgeLoginGeneration = 0;
 let novaJudgeSubmitLogin: SubmitLogin | null = null;
+let examBrowserPolicy = readExamBrowserPolicy(null);
+let examBrowserOpen = false;
+const examGuests = new Set<WebContents>();
 
 function externalBrowserNavigationAllowed(url: string) {
+  if (!examBrowserOpen || examBrowserBlocked(url, examBrowserPolicy)) return false;
   return hydroBrowserScope ? hydroBrowserNavigationAllowed(url, hydroBrowserScope)
     : Boolean(novaJudgeScope && novaJudgeNavigationAllowed(url, novaJudgeScope));
 }
 
+function judgeBrowserOrigin() { return (hydroBrowserScope || novaJudgeScope)?.origin || ''; }
+
+function browserReferenceAllowed(url: string) {
+  return examBrowserOpen && examBrowserExternalLink(url, judgeBrowserOrigin(), examBrowserPolicy);
+}
+
+function browserPageMayOpen(url: string) {
+  return externalBrowserNavigationAllowed(url) || browserReferenceAllowed(url);
+}
+
+function hydroStoragePdfAddress(raw: string) {
+  if (!hydroBrowserScope || examBrowserBlocked(raw, examBrowserPolicy)) return false;
+  try {
+    const url = new URL(raw);
+    return url.origin === hydroBrowserScope.origin && url.pathname.startsWith('/fs/');
+  } catch { return false; }
+}
+
+function sendBrowserTabAction(action: string, url?: string) {
+  if (examBrowserOpen && judgeBrowserOrigin() && !screenControlWatcher.isDisplaying && windowMode !== 'locked') {
+    mainWindow?.webContents.send('browser:tab-action', { action, url });
+  }
+}
+
 function externalBrowserFileUrl(url: string) {
+  if (!examBrowserOpen || examBrowserBlocked(url, examBrowserPolicy)) return false;
   return hydroBrowserScope ? hydroBrowserFileUrl(url, hydroBrowserScope) && !hydroBrowserInlinePdf(url, hydroBrowserScope)
     : Boolean(novaJudgeScope && novaJudgeFileUrl(url, novaJudgeScope) && !novaJudgeInlinePdf(url, novaJudgeScope));
 }
@@ -1019,6 +1049,15 @@ function createWindow() {
       const opensDeveloperTools = key === 'f12' || (command && input.shift && ['i', 'j', 'c'].includes(key)) || (input.meta && input.alt && key === 'i');
       const navigatesAway = (input.alt && ['arrowleft', 'arrowright'].includes(key)) || (input.meta && ['[', ']'].includes(key));
       const changesWindowState = key === 'f11' || (input.meta && ['m', 'h'].includes(key)) || (input.alt && key === ' ');
+      if (examBrowserOpen && judgeBrowserOrigin()) {
+        const tabAction = command && ({ t: 'new', w: 'close', tab: input.shift ? 'previous-tab' : 'next-tab' } as Record<string, string>)[key]
+          || (navigatesAway && (key === 'arrowleft' || key === '[' ? 'back' : 'forward'));
+        if (tabAction) {
+          event.preventDefault();
+          sendBrowserTabAction(tabAction);
+          return;
+        }
+      }
       if (refresh) {
         event.preventDefault();
         mainWindow?.webContents.send('browser:refresh-shortcut');
@@ -1028,16 +1067,35 @@ function createWindow() {
     });
     contents.setWindowOpenHandler((details) => {
       if (contestGuest && (novaJudgeScope || hydroBrowserScope)) {
-        if (hydroBrowserScope && externalBrowserFileUrl(details.url)) contents.downloadURL(details.url);
-        else if (externalBrowserNavigationAllowed(details.url)) void contents.loadURL(details.url);
-        // File links with target=_blank can download in the existing guest.
-        else if (externalBrowserFileUrl(details.url)) contents.downloadURL(details.url);
+        if (externalBrowserFileUrl(details.url) && !browserReferenceAllowed(contents.getURL())) contents.downloadURL(details.url);
+        else if (browserPageMayOpen(details.url)) sendBrowserTabAction('open', details.url);
         return { action: 'deny' };
       }
       if (contestGuest) openRestrictedExternalWindow(details.url);
       return { action: 'deny' };
     });
     contents.on('will-navigate', (event, url) => {
+      if (contestGuest && judgeBrowserOrigin() && url !== 'about:blank') {
+        const source = contents.getURL();
+        if (browserReferenceAllowed(url) && !browserReferenceAllowed(source)) {
+          event.preventDefault();
+          sendBrowserTabAction('open', url);
+          return;
+        }
+        if (browserReferenceAllowed(source) && !browserReferenceAllowed(url)) {
+          event.preventDefault();
+          if (externalBrowserNavigationAllowed(url)) sendBrowserTabAction('open', url);
+          return;
+        }
+        if (externalBrowserFileUrl(url)) {
+          event.preventDefault();
+          contents.downloadURL(url);
+          return;
+        }
+        if (externalBrowserNavigationAllowed(url) || browserReferenceAllowed(url)) return;
+        event.preventDefault();
+        return;
+      }
       if (contestGuest && externalBrowserFileUrl(url)) {
         event.preventDefault(); contents.downloadURL(url); return;
       }
@@ -1047,10 +1105,22 @@ function createWindow() {
       }
     });
     contents.on('will-redirect', (event, url, _inPlace, isMainFrame) => {
-      if (contestGuest && (novaJudgeScope || hydroBrowserScope) && isMainFrame && !externalBrowserNavigationAllowed(url)
+      if (contestGuest && judgeBrowserOrigin() && isMainFrame && !browserPageMayOpen(url)
         && ![...hydroPdfRedirects.values()].some(pdf => pdf.scope === hydroBrowserScope && pdf.contentsId === contents.id && pdf.url === url)) event.preventDefault();
     });
-    contents.on('context-menu', (event) => event.preventDefault());
+    contents.on('context-menu', (event, params) => {
+      event.preventDefault();
+      if (!contestGuest || !browserPageMayOpen(contents.getURL()) || screenControlWatcher.isDisplaying || windowMode === 'locked') return;
+      const link = params.linkURL;
+      const navigation = link && browserPageMayOpen(link)
+        ? [{ label: '在新标签页打开链接', click: () => sendBrowserTabAction('open', link) }]
+        : [];
+      Menu.buildFromTemplate([...navigation,
+        ...(params.selectionText ? [{ role: 'copy' as const, label: '复制' }] : []),
+        ...(params.isEditable ? [{ role: 'paste' as const, label: '粘贴' }] : []),
+        { label: '复制标签页', click: () => sendBrowserTabAction('duplicate', contents.getURL()) },
+      ]).popup({ window: mainWindow || undefined });
+    });
     if (process.env.PROCTOR_DEV !== '1') {
       contents.on('devtools-opened', () => contents.closeDevTools());
     }
@@ -1067,8 +1137,13 @@ function createWindow() {
     preferences.contextIsolation = true;
     preferences.sandbox = true;
     preferences.webSecurity = true;
+    preferences.plugins = true;
   });
-  mainWindow.webContents.on('did-attach-webview', (_event, guestContents) => protectLoginShortcuts(guestContents, true));
+  mainWindow.webContents.on('did-attach-webview', (_event, guestContents) => {
+    examGuests.add(guestContents);
+    guestContents.once('destroyed', () => examGuests.delete(guestContents));
+    protectLoginShortcuts(guestContents, true);
+  });
   // A refresh or crashed renderer no longer owns the media it previously started.
   mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
     if (isMainFrame && !isInPlace) cleanupMonitoring();
@@ -1142,7 +1217,11 @@ function configureSession(targetSession: Electron.Session) {
   targetSession.on('will-download', (event, item, contents) => {
     const embedded = Boolean(contents && mainWindow && contents.hostWebContents?.id === mainWindow.webContents.id
       && targetSession === session.fromPartition('persist:proctor-oj') && !screenControlWatcher.isDisplaying);
-    const permitted = hydroBrowserScope
+    const source = contents?.getURL() || '';
+    const external = judgeBrowserOrigin();
+    const permitted = external && (!examBrowserOpen || windowMode === 'locked' || item.getURLChain().some(url => examBrowserBlocked(url, examBrowserPolicy))) ? false
+      : external && browserReferenceAllowed(source) ? embedded && item.getURLChain().every(url => browserReferenceAllowed(url))
+      : hydroBrowserScope
       ? hydroBrowserDownloadAllowed(contents?.getURL() || '', item.getURLChain(), hydroBrowserScope, embedded)
       : novaJudgeScope
       ? novaJudgeDownloadAllowed(contents?.getURL() || '', item.getURLChain(), novaJudgeScope, embedded)
@@ -1188,6 +1267,15 @@ function configureSession(targetSession: Electron.Session) {
   });
 
   targetSession.webRequest.onBeforeRequest((details, callback) => {
+    const external = judgeBrowserOrigin();
+    if (external && targetSession === session.fromPartition('persist:proctor-oj') && details.url !== 'about:blank') {
+      if (!examBrowserOpen || examBrowserBlocked(details.url, examBrowserPolicy)
+        || (details.resourceType === 'mainFrame' && (screenControlWatcher.isDisplaying || windowMode === 'locked'))) return callback({ cancel: true });
+      const source = details.webContents?.getURL() || '';
+      if (browserReferenceAllowed(source) || browserReferenceAllowed(details.url)) {
+        return callback({ cancel: !examBrowserExternalRequest(details.url, source, external, details.resourceType, details.method, examBrowserPolicy) });
+      }
+    }
     if ((hydroBrowserScope || novaJudgeScope) && targetSession === session.fromPartition('persist:proctor-oj')
       && (details.url.startsWith('chrome:') || details.url.startsWith('chrome-extension:'))) {
       const viewer = details.webContents;
@@ -1534,6 +1622,8 @@ handleClient('browser:setAllowedHosts', (_event, hosts: string[]) => {
 });
 
 handleClient('browser:setContestScope', async (_event, baseUrl: string, contestId: string, clientWebUrl?: string, platform?: string, backendOrigin?: string) => {
+  examBrowserOpen = false;
+  examBrowserPolicy = readExamBrowserPolicy(null);
   void resetNovaJudgeSubmit();
   novaJudgeBackendOrigin = '';
   if (backendOrigin) {
@@ -1586,6 +1676,26 @@ handleClient('browser:setContestScope', async (_event, baseUrl: string, contestI
   }
 });
 
+handleClient('browser:setExamBrowserPolicy', (_event, policy: unknown) => {
+  examBrowserPolicy = readExamBrowserPolicy(policy);
+  if (!examBrowserOpen || !judgeBrowserOrigin()) return;
+  for (const guest of examGuests) {
+    const url = guest.getURL();
+    if (url && url !== 'about:blank' && !browserPageMayOpen(url) && !hydroStoragePdfAddress(url)) {
+      guest.stop();
+      void guest.loadURL('about:blank').catch(() => {});
+    }
+  }
+});
+
+handleClient('browser:setExamBrowserOpen', (_event, open: boolean) => {
+  if (open === true && (!(novaJudgeClientAccessKey || hydroBrowserAccessKey) || screenControlWatcher.isDisplaying || windowMode === 'locked')) {
+    throw new Error('答题平台尚未就绪');
+  }
+  if (open === true && !examBrowserOpen && novaJudgeSubmitLogin) void novaJudgeSubmit.connect(novaJudgeSubmitLogin);
+  examBrowserOpen = open === true;
+});
+
 handleClient('browser:installNovaJudgeLogin', async (_event, login: unknown) => {
   const blocked = () => screenControlWatcher.isDisplaying || windowMode === 'locked';
   if (!novaJudgeScope || blocked()) throw new Error('当前不能登录 NovaJudge');
@@ -1604,7 +1714,7 @@ handleClient('browser:installNovaJudgeLogin', async (_event, login: unknown) => 
   novaJudgeSubmitLogin = { scope, backendOrigin: novaJudgeBackendOrigin, cookieToken: cookie.value, proctoringKey: key,
     contestAccessToken: (login as { contestAccessToken?: unknown }).contestAccessToken };
   // CLI preparation never blocks or invalidates the successful web login.
-  void novaJudgeSubmit.connect(novaJudgeSubmitLogin);
+  if (examBrowserOpen) void novaJudgeSubmit.connect(novaJudgeSubmitLogin);
   return `${scope.origin}/contest/${scope.contestId}`;
 });
 handleClient('browser:installHydroBrowserLogin', async (_event, login: unknown) => {
@@ -1627,7 +1737,7 @@ handleClient('browser:installHydroBrowserLogin', async (_event, login: unknown) 
 });
 handleClient('novajudge-submit:status', () => novaJudgeSubmit.status);
 handleClient('novajudge-submit:retry', () => {
-  if (novaJudgeSubmitLogin && !screenControlWatcher.isDisplaying && windowMode !== 'locked') void novaJudgeSubmit.connect(novaJudgeSubmitLogin);
+  if (examBrowserOpen && novaJudgeSubmitLogin && !screenControlWatcher.isDisplaying && windowMode !== 'locked') void novaJudgeSubmit.connect(novaJudgeSubmitLogin);
 });
 
 let windowMode: 'setup' | 'floating' | 'locked' = 'setup';

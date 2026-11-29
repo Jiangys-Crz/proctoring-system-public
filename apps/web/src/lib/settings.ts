@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { prisma } from './db';
-import { FederationError } from './exam-federation-protocol';
 import type { HydroConnectionSettings } from './hydro-settings-contract';
 import type { Prisma } from '@prisma/client';
 import { createSettingCache } from './setting-cache';
@@ -37,22 +36,14 @@ const HydroBaseUrlSchema = z.string().trim().url().refine((value) => {
     && url.pathname === '/' && !url.search && !url.hash;
 }, '服务地址必须是 HTTP 或 HTTPS 主地址，不能包含账号、空白、子路由、查询参数或片段').transform(value => new URL(value).origin);
 
-/**
- * Hydro is the shared problem-bank and judge service.  Keep its connection
- * details in the local database so changing the OJ does not require changing
- * every exam or rebuilding the web container.
- */
+// Legacy per-site browser credentials remain readable for published HydroOJ exams.
 export const HydroSettingsSchema = z.object({
   baseUrl: HydroBaseUrlSchema.default(process.env.HYDRO_PROCTOR_PUBLIC_URL || 'http://localhost'),
   apiKey: z.string().default(process.env.HYDRO_PROCTOR_API_KEY || ''),
-  sharedSecret: z.string().default(process.env.HYDRO_PROCTOR_SHARED_SECRET || ''),
-  problemDomainId: z.string().trim().min(1).max(100).regex(/^[^\s/\\?#\0]+$/, '题库域 ID 不能包含空白或路径字符').default(process.env.HYDRO_PROCTOR_PROBLEM_DOMAIN || 'Problems'),
-  judgeUsername: z.string().trim().default(process.env.HYDRO_PROCTOR_JUDGE_ACCOUNT || 'proctor-judge'),
-  judgePassword: z.string().default(process.env.HYDRO_PROCTOR_JUDGE_PASSWORD || '')
+  problemDomainId: z.string().trim().min(1).max(100).regex(/^[^\s/\\?#\0]+$/, '题库域 ID 不能包含空白或路径字符').default(process.env.HYDRO_PROCTOR_PROBLEM_DOMAIN || 'Problems')
 });
 
 export type HydroSettings = z.infer<typeof HydroSettingsSchema>;
-export const HydroConnectionSettingsSchema = HydroSettingsSchema.pick({ baseUrl: true, apiKey: true, problemDomainId: true });
 
 export const defaultStorageSettings: StorageSettings = {
   provider: 'LOCAL',
@@ -71,10 +62,7 @@ export const defaultExternalLoginSettings: ExternalLoginSettings = {
 export const defaultHydroSettings: HydroSettings = {
   baseUrl: process.env.HYDRO_PROCTOR_PUBLIC_URL || 'http://localhost',
   apiKey: process.env.HYDRO_PROCTOR_API_KEY || '',
-  sharedSecret: process.env.HYDRO_PROCTOR_SHARED_SECRET || '',
-  problemDomainId: process.env.HYDRO_PROCTOR_PROBLEM_DOMAIN || 'Problems',
-  judgeUsername: process.env.HYDRO_PROCTOR_JUDGE_ACCOUNT || 'proctor-judge',
-  judgePassword: process.env.HYDRO_PROCTOR_JUDGE_PASSWORD || ''
+  problemDomainId: process.env.HYDRO_PROCTOR_PROBLEM_DOMAIN || 'Problems'
 };
 
 const storageCache = createSettingCache<StorageSettings>();
@@ -128,14 +116,7 @@ export async function getHydroSettings() {
 
 export async function saveHydroSettings(input: HydroConnectionSettings) {
   const value = HydroSettingsSchema.parse({ ...await getHydroSettings(), ...input });
-  await prisma.$transaction(async tx => {
-    await tx.platformSyncState.upsert({ where: { id: 'peer' }, create: { id: 'peer' }, update: {} });
-    await tx.$queryRaw`SELECT id FROM PlatformSyncState WHERE id = 'peer' FOR UPDATE`;
-    const binding = await tx.systemSetting.findUnique({ where: { key: 'platform-bank-binding' } });
-    const bank = binding?.value as { baseUrl: string; domain: string } | undefined;
-    if (bank && (bank.baseUrl !== value.baseUrl || bank.domain !== value.problemDomainId)) throw new FederationError('已有题库同步映射，不能直接更换评测服务或题库域；如仅为 HydroOJ 浏览器比赛使用其他站点，请在本场考试填写该站点监考插件 API-Key，无需修改此处', 409);
-    await tx.systemSetting.upsert({ where: { key: 'hydro' }, update: { value }, create: { key: 'hydro', value } });
-  }, { isolationLevel: 'ReadCommitted' });
+  await prisma.systemSetting.upsert({ where: { key: 'hydro' }, update: { value }, create: { key: 'hydro', value } });
   hydroCache.invalidate();
   return value;
 }

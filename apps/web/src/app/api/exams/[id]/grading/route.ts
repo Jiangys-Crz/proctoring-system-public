@@ -149,7 +149,7 @@ async function patchGrading(request: Request, context: { params: Promise<{ id: s
     const submission = await prisma.contestSubmission.findFirst({
       where: { id: input.submissionId, examId: id, status: { not: IGNORED_SUBMISSION_STATUS } },
       select: {
-        id: true, examId: true, candidateId: true, problemId: true, federationWriteToken: true,
+        id: true, examId: true, candidateId: true, problemId: true, judgeWriteToken: true,
         problem: { select: { id: true, score: true, problemType: true } },
       },
     });

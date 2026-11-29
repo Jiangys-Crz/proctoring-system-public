@@ -1,3 +1,4 @@
+import type { Exam } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from './db';
 import { ccsCredential, reactionChannels } from './reaction-domain';
@@ -9,7 +10,7 @@ import { hydroReactionConnection, reactionSource, supportsReaction } from './rea
 import { getHydroSettings } from './settings';
 import { hydroCcsConnection } from './reaction-hydro-credentials';
 
-async function checkReactionCredentials(exam: { id: string; platform: string; platformBaseUrl: string; platformContestId: string }) {
+async function checkReactionCredentials(exam: Pick<Exam, 'id' | 'platform' | 'platformBaseUrl' | 'platformContestId' | 'hydroBrowserEventFeedApiKey'>) {
   if (exam.platform === 'NOVAJUDGE') ccsCredential(exam);
   else if (reactionSource(exam) === 'HYDRO_CONTEST') hydroCcsConnection(exam);
   else hydroReactionConnection(exam, await getHydroSettings());

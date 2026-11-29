@@ -116,3 +116,23 @@ test('oversized responses are bounded', async t => {
   t.mock.method(globalThis, 'fetch', async () => new Response(' '.repeat(5_000_001)));
   await assert.rejects(read(), /过大/);
 });
+
+test('forwards normalized HydroOJ balloon colors to external board problems', async t => {
+  const page = {
+    ...data(),
+    problems: [
+      { id: '9', label: 'A', title: 'Short hex', score: 100, hydroScore: 100, timeLimitMs: 1000, memoryLimitMb: 256, color: '#0f8' },
+      { id: '10', label: 'B', title: 'Full hex', score: 100, hydroScore: 100, timeLimitMs: 1000, memoryLimitMb: 256, color: '#cef69b' },
+      { id: '11', label: 'C', title: 'Cleared', score: 100, hydroScore: 100, timeLimitMs: 1000, memoryLimitMb: 256, color: null },
+      { id: '12', label: 'D', title: 'Legacy plugin', score: 100, hydroScore: 100, timeLimitMs: 1000, memoryLimitMb: 256 },
+    ],
+  };
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, data: page }));
+  const result = await read();
+  assert.deepEqual(result.problems.map(p => [p.display_id, 'color' in p ? p.color : 'OMITTED']), [
+    ['A', '#00ff88'],
+    ['B', '#cef69b'],
+    ['C', null],
+    ['D', 'OMITTED'],
+  ]);
+});

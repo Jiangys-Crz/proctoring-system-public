@@ -1,29 +1,20 @@
-import { assertFederationDefinitionMutable } from './exam-federation-contract';
 import { isBrowserExam, type CreateExamInput } from '@cwnupaa/proctor-shared';
-import type { Prisma, ReactionLogoMatchBy } from '@prisma/client';
+import type { ReactionLogoMatchBy } from '@prisma/client';
+import { nativeExamProblem, NativeProblemError } from './native-problems';
 import { nextExamCode } from './exam-code';
 import { prisma } from './db';
-import { requestHydroProblem } from './hydro-contest';
 import { getHydroSettings } from './settings';
 import { assertHydroBrowserOriginKey, assertNovaJudgeOriginKey, ExamSettingsError, normalizeExamSettings, sameUrlOrigin } from './exam-settings';
-import { problemLimits } from './problem-limits';
-import { hydroProblemDocId } from './hydro-problem-identity';
-import { problemFullScore } from './problem-score';
 import { enableHydroBrowserContest, hydroBrowserConnection } from './hydro-browser';
-import { enablePlatformSyncForNewExam } from './platform-sync-exams';
-import { getPlatformSyncSettings } from './platform-sync-settings';
-import { FederationError } from './exam-federation-protocol';
 import { revokeInvalidContestLiveSchedule } from './contest-live-config';
 import { removeContestLiveConnections } from './contest-live-media';
+import { candidateLoginOpensAt } from './contest-rules';
 
-export async function saveExam(input: CreateExamInput & { reactionLogoMatchBy?: ReactionLogoMatchBy }, userId: string, examId?: string, suppliedNovaJudgeKey?: string | null, suppliedHydroBrowserKey?: string | null, suppliedHydroBrowserEventFeedKey?: string | null) {
-  const { administratorIds, problemIds, platformSyncEnabled, scoreboardFrozenAt: _frozen, ...fields } = input;
+export async function saveExam(input: CreateExamInput & { reactionLogoMatchBy?: ReactionLogoMatchBy }, userId: string, examId?: string, suppliedNovaJudgeKey?: string | null, suppliedHydroBrowserKey?: string | null, suppliedHydroBrowserEventFeedKey?: string | null, expectedUpdatedAt?: Date) {
+  const { administratorIds, problemIds, scoreboardFrozenAt: _frozen, ...fields } = input;
   const settings = normalizeExamSettings(input);
   const browser = isBrowserExam(input.platform);
-  if (examId && platformSyncEnabled !== undefined) throw new ExamSettingsError('请使用编辑页的跨网同步开关');
-  if (browser && platformSyncEnabled) throw new ExamSettingsError('跨网同步仅支持监考系统本机考试');
-  const syncSettings = platformSyncEnabled ? await getPlatformSyncSettings() : null;
-  const hydro = input.platform === 'NOVAJUDGE' ? null : await getHydroSettings();
+  const hydro = input.platform === 'HYDRO_BROWSER' ? await getHydroSettings() : null;
   if (input.platform === 'HYDRO_BROWSER') {
     try { hydroBrowserConnection(settings, hydro!); }
     catch (error) { throw new ExamSettingsError(error instanceof Error ? error.message : 'HydroOJ 配置无效'); }
@@ -34,40 +25,49 @@ export async function saveExam(input: CreateExamInput & { reactionLogoMatchBy?: 
   }
   const selected = browser || problemIds === undefined ? undefined : [...new Set(problemIds)];
   const currentProblems = examId ? await prisma.examProblem.findMany({ where: { examId } }) : [];
-  // Finish all remote reads before the transaction: a Hydro failure must not create a partial exam.
   const problems = selected ? await Promise.all(selected.map(async (id, order) => {
     const existing = currentProblems.find(problem => problem.hydroProblemId === id);
     if (existing) return { existing, order };
-    const problem = await requestHydroProblem({ platformBaseUrl: hydro!.baseUrl }, id);
-    const config = problem.config || {};
-    const limits = problemLimits(config);
-    const hydroScore = problemFullScore(problem) ?? 100;
-    return { order, data: {
-      hydroDomain: hydro!.problemDomainId, hydroProblemId: hydroProblemDocId(problem),
-      title: problem.title, content: problem.content || '', html: Boolean(problem.html),
-      problemType: String(config.type || 'default'), config: config as Prisma.InputJsonValue,
-      hydroScore, scorePercent: 100, score: 100,
-      timeLimitMs: limits.timeLimitMs, memoryLimitMb: limits.memoryLimitMb,
-      languages: Array.isArray(config.langs) ? config.langs as string[] : [],
-      files: (problem.files || []) as Prisma.InputJsonValue,
-    } };
+    try {
+      return { order, data: { ...await nativeExamProblem(id), scorePercent: 100, score: 100 } };
+    } catch (error) {
+      if (error instanceof NativeProblemError) throw new ExamSettingsError(error.message, error.status);
+      throw error;
+    }
   })) : undefined;
   const { exam, staleLiveConnections } = await prisma.$transaction(async tx => {
+    let enableHydro = !examId && input.platform === 'HYDRO_BROWSER';
     if (examId) {
-      await assertFederationDefinitionMutable(tx, examId);
-      if (input.platform === 'NOVAJUDGE') {
-        const current = await tx.exam.findUniqueOrThrow({ where: { id: examId }, select: { platformBaseUrl: true, novaJudgeApiKey: true } });
-        assertNovaJudgeOriginKey(current.platformBaseUrl, settings.platformBaseUrl, suppliedNovaJudgeKey);
-        // Preserve the current key rather than restoring an earlier copy from
-        // a concurrent edit that did not explicitly provide a replacement.
-        settings.novaJudgeApiKey = suppliedNovaJudgeKey?.trim() || current.novaJudgeApiKey;
-      }
-      if (input.platform === 'HYDRO_BROWSER') {
-        const current = await tx.exam.findUniqueOrThrow({ where: { id: examId }, select: { platformBaseUrl: true, hydroBrowserApiKey: true, hydroBrowserEventFeedApiKey: true } });
-        assertHydroBrowserOriginKey(current.platformBaseUrl, settings.platformBaseUrl, suppliedHydroBrowserKey);
-        settings.hydroBrowserApiKey = suppliedHydroBrowserKey?.trim() || current.hydroBrowserApiKey;
-        settings.hydroBrowserEventFeedApiKey = suppliedHydroBrowserEventFeedKey?.trim()
-          || (sameUrlOrigin(current.platformBaseUrl, settings.platformBaseUrl) ? current.hydroBrowserEventFeedApiKey : null);
+      await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${examId} FOR UPDATE`;
+      if (browser) {
+        const current = await tx.exam.findUniqueOrThrow({ where: { id: examId } });
+        if (expectedUpdatedAt && +current.updatedAt !== +expectedUpdatedAt) {
+          throw new ExamSettingsError('考试配置已更新，请刷新后重试', 409);
+        }
+        const targetChanged = current.platformBaseUrl !== settings.platformBaseUrl || current.platformContestId !== settings.platformContestId;
+        if (targetChanged) {
+          if ((current.published && new Date() >= candidateLoginOpensAt(current))
+            || await tx.loginRequest.count({ where: { examId } })) {
+            throw new ExamSettingsError('考试开放登录后不能更换答题平台地址或比赛 ID', 409);
+          }
+          if (await tx.reaction.count({ where: { examId } })) throw new ExamSettingsError('该考试已有 Reaction 记录，请另行发布考试以更换比赛来源', 409);
+          await tx.reactionEvent.deleteMany({ where: { examId } });
+          await tx.reactionConfig.updateMany({
+            where: { examId, initializedAt: { not: null } },
+            data: { initializedAt: new Date(), feedStatus: 'STOPPED', lastEventAt: null, lastError: null, leaseToken: null, leaseUntil: null },
+          });
+        }
+        if (input.platform === 'NOVAJUDGE') {
+          assertNovaJudgeOriginKey(current.platformBaseUrl, settings.platformBaseUrl, suppliedNovaJudgeKey);
+          settings.novaJudgeApiKey = suppliedNovaJudgeKey?.trim() || current.novaJudgeApiKey;
+        }
+        if (input.platform === 'HYDRO_BROWSER') {
+          assertHydroBrowserOriginKey(current.platformBaseUrl, settings.platformBaseUrl, suppliedHydroBrowserKey);
+          settings.hydroBrowserApiKey = suppliedHydroBrowserKey?.trim() || current.hydroBrowserApiKey;
+          settings.hydroBrowserEventFeedApiKey = suppliedHydroBrowserEventFeedKey?.trim()
+            || (sameUrlOrigin(current.platformBaseUrl, settings.platformBaseUrl) ? current.hydroBrowserEventFeedApiKey : null);
+          enableHydro = !current.published || targetChanged || +current.endAt !== +settings.endAt || current.hydroBrowserApiKey !== settings.hydroBrowserApiKey;
+        }
       }
       if (problems) {
         const fresh = await tx.examProblem.findMany({ where: { examId } });
@@ -75,7 +75,7 @@ export async function saveExam(input: CreateExamInput & { reactionLogoMatchBy?: 
       }
     }
     const allData = {
-      ...fields, ...settings, platformBaseUrl: browser ? settings.platformBaseUrl : hydro!.baseUrl,
+      ...fields, ...settings, platformBaseUrl: browser ? settings.platformBaseUrl : (process.env.APP_BASE_URL || 'http://localhost:4031'),
       ...(browser ? { published: true } : selected ? { published: selected.length > 0 } : {}),
     };
     // Existing exams control live push settings through their dedicated endpoint.
@@ -104,16 +104,9 @@ export async function saveExam(input: CreateExamInput & { reactionLogoMatchBy?: 
         else await tx.examProblem.create({ data: { ...problem.data!, examId: exam.id, order: problem.order } });
       }
     }
-    if (input.platform === 'HYDRO_BROWSER') {
+    if (enableHydro) {
       try { await enableHydroBrowserContest(exam, hydro!); }
       catch (error) { throw new ExamSettingsError(error instanceof Error ? error.message : 'HydroOJ 比赛接入失败'); }
-    }
-    if (syncSettings) {
-      try { await enablePlatformSyncForNewExam(tx, exam, syncSettings); }
-      catch (error) {
-        if (error instanceof FederationError) throw new ExamSettingsError(error.message);
-        throw error;
-      }
     }
     const staleLiveConnections = examId ? await revokeInvalidContestLiveSchedule(tx, exam) : [];
     return { exam, staleLiveConnections };

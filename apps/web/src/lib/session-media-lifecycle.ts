@@ -55,12 +55,12 @@ export async function stopTerminalSessionMedia(sessionIds: readonly string[], re
 
 export async function reconcileTerminalSessionMedia() {
   const initial = await prisma.clientSession.findMany({
-    where: { ...terminal, liveMediaStoppedAt: null, syncImported: false },
+    where: { ...terminal, liveMediaStoppedAt: null, isHistoricalCopy: false },
     orderBy: [{ endedAt: 'desc' }, { id: 'asc' }], take: batchSize, select: { id: true },
   });
   await stopTerminalSessionMedia([...initial.map(row => row.id), ...[...retry].slice(0, batchSize)]);
   const recheck = await prisma.clientSession.findMany({
-    where: { ...terminal, liveMediaRechecked: false, syncImported: false,
+    where: { ...terminal, liveMediaRechecked: false, isHistoricalCopy: false,
       liveMediaStoppedAt: { lt: new Date(Date.now() - lateHandshakeWindowMs) } },
     orderBy: [{ liveMediaStoppedAt: 'asc' }, { id: 'asc' }], take: batchSize, select: { id: true },
   });

@@ -104,11 +104,23 @@ fi
 # bake does not name images for Compose services that omit `image:`, so the
 # Compose image name is set explicitly, otherwise `up` would try to pull it.
 project=${COMPOSE_PROJECT_NAME:-$(basename "$PWD")}
-# One image at a time; failed/OOM builds leave the running images intact.
+build_targets=("${services[@]}")
+update_judge=0
 for service in "${services[@]}"; do
+  if [[ "$service" == web ]]; then
+    build_targets=(judge-sandbox native-judge "${build_targets[@]}")
+    update_judge=1
+    break
+  fi
+done
+# One image at a time; failed/OOM builds leave the running images intact.
+for service in "${build_targets[@]}"; do
   bake=(docker buildx bake --builder "$builder" --load "${compose_files[@]}" \
     --set "${service}.tags=${project}-${service}")
   "${bake[@]}" "$service"
 done
+if (( update_judge )); then
+  "${compose[@]}" up -d --no-build --wait --wait-timeout 60 native-judge
+fi
 "${compose[@]}" up -d --no-deps --no-build "${services[@]}"
 "${compose[@]}" ps

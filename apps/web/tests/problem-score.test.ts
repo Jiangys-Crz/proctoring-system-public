@@ -33,17 +33,18 @@ test('real four-problem KS scores normalize 25/50/75/100 into exam maxima 20/20/
   assert.deepEqual(records.map(record => record.score), points, 'raw Hydro scores must remain unchanged');
 });
 
-test('exam imports recover the real full score from old bridge metadata and default to normalized 100 points', async t => {
+test('exam setup keeps the native revision full score and defaults to normalized 100 points', async t => {
   const replace = (target: any, key: string, implementation: any) => {
     const previous = target[key]; target[key] = implementation; t.after(() => { target[key] = previous; });
   };
-  replace(prisma.systemSetting, 'findUnique', async () => ({ value: { baseUrl: 'https://judge.example.org', apiKey: 'test', problemDomainId: 'Problems' } }));
   replace(prisma.examProblem, 'findMany', async () => []);
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, data: { id: '9', title: 'A', score: 100, config: { type: 'default', subtasks: [{ score: 25 }] } } }));
+  replace(prisma.nativeProblem, 'findFirst', async () => ({ id: 9, title: 'A', revisionId: 'native-version' }));
+  replace(prisma.nativeProblemRevision, 'findUnique', async () => ({
+    id: 'native-version', problemId: 9, content: 'Statement', score: 25, config: { type: 'default', subtasks: [{ score: 25 }] }, files: [],
+  }));
   const writes: any[] = [];
   replace(prisma, '$transaction', async (operation: any) => operation({
     $queryRaw: async () => [],
-    examFederation: { findUnique: async () => null },
     contestLiveSettings: { findUnique: async () => null },
     exam: { update: async () => ({ id: 'e' }) },
     examProblem: { findMany: async () => [], deleteMany: async () => ({}), create: async ({ data }: any) => { writes.push(data); return data; } },
@@ -51,6 +52,7 @@ test('exam imports recover the real full score from old bridge metadata and defa
   const input = CreateExamSchema.parse({ name: 'Import', startAt: '2026-11-01T07:10:00Z', latestStartAt: '2026-11-01T07:10:00Z',
     endAt: '2026-11-01T08:40:00Z', durationMinutes: 90, platform: 'HYDRO', contestType: 'INDIVIDUAL', contestRule: 'KS', problemIds: ['9'] });
   await saveExam(input, 'admin', 'e');
+  assert.equal(writes[0].nativeRevisionId, 'native-version');
   assert.equal(writes[0].hydroScore, 25);
   assert.equal(writes[0].scorePercent, 100);
   assert.equal(writes[0].score, 100);

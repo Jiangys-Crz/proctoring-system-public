@@ -44,9 +44,11 @@ sudo install -m 755 .cache/caddy-build/caddy /usr/local/bin/caddy-l4
 
 ## 2. 修改现有 Caddyfile
 
-`deployment/Caddyfile.hydro.gateway` 是仅包含示例监考站点与可选 Hydro 反向代理的通用配置。所有 `example.org` 和 `example.test` 域名均须替换为自己的域名；示例中的 Hydro 上游端口也须按安装情况调整。它不包含其他业务站点，不能直接覆盖共享服务器上的现有配置。
+`deployment/Caddyfile.hydro.gateway` 是基于现有 Hydro Caddyfile 整理的完整配置，保留协会、OJ、XCPC 和题库等原站点，并将监考后台转发到 `127.0.0.1:4031`。确认原站点路径及端口与服务器一致后，可备份当前配置并使用这个完整文件替换；若服务器有后续新增站点，则按下面的方法合并。
 
-先备份当前 Caddyfile。将 `deployment/Caddyfile.gateway` 开头的 `{ ... }` 全局配置合并到现有 Caddyfile 的最前面；若已有全局配置，应合并到同一个全局块。保留服务器已有的其他站点，再添加文件末尾的 `proctoring`、`proctorstu`、`proctorstream` 三个站点块；已有同名块时替换，不重复声明。
+备份当前 Caddyfile。将 `deployment/Caddyfile.gateway` 开头的 `{ ... }` 全局配置放到现有 Caddyfile **最前面**，在 `(association_site)` 和所有站点块之前；若已有全局配置，应合并到同一个全局块。
+
+保留原有 `cwnupaa.com`、`www.example.org`、`contest`、`oj`、`xcpc`、`algospark`、`problems` 等站点。将文件末尾的 `proctoring`、`proctorstu`、`proctorstream` 三个站点块添加到现有 Caddyfile 的末尾；已有同名块时替换，不重复声明。
 
 `proctorstream` 的 HTTPS 404 站点用于触发 Caddy 自动申请、续期域名证书。RTMPS 连接由 Layer 4 接入并使用同一个证书缓存，MediaMTX 无需读取或挂载任何公网私钥。
 
@@ -97,7 +99,9 @@ MEDIA_AUTH_HTTP_ADDRESS=http://web:4031/api/media/auth
 
 已有部署更新使用以下命令。脚本将构建限制在 2048 MiB 内存和 2 个 CPU 内，顺序构建后台与考生网页；两个镜像均成功后才更新运行容器。依赖安装使用单个导入工作线程、单个安装脚本进程和 512 MiB Node 堆上限；镜像编译使用 Webpack、1024 MiB Node 堆上限和单个页面生成进程，保留完整类型检查。构建失败时继续运行旧镜像。不要在共享服务器上并行执行 `up -d --build` 或同时构建两个 Next.js 应用。
 
-本次只更新后台时，在脚本后加 `web`：`bash scripts/deploy-caddy.sh web`。该模式只构建和替换后台容器，保留当前客户端；省略参数仍更新两个服务。
+更新后台时运行 `bash scripts/deploy-caddy.sh web`。脚本依次构建隔离执行器、内置判题服务和后台镜像，待判题服务健康后更新后台。省略参数会同时更新考生网页。
+
+从使用跨网同步的版本升级时，先备份数据库，执行 `deployment/migrations/20261129-preserve-room-login-policies.sql`、`deployment/migrations/20261129-native-problem-bank.sql` 和 `deployment/migrations/20261129-exam-browser-policy.sql`，然后使用新后台镜像按[题库迁移说明](../docs/problem-authoring.md#导入-hydrooj-题包)导入保留原题号的 HydroOJ 导出包。已有数据库若保留旧同步记录，在服务器 `.env` 设置 `PROCTOR_DB_PUSH_ON_START=0` 后再启动新版后台，避免 Prisma 尝试删除历史数据。全新安装使用默认值，由后台首次启动创建表。
 
 ```bash
 git pull --ff-only

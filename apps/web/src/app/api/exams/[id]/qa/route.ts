@@ -1,8 +1,6 @@
 import { admittedQaRead, admittedQaWrite } from '@/lib/qa-admission';
 import { appendQuestionMessage, ensureQuestionMessages, nextPublicationId, qaAnnouncementVisibility, qaAuthorLabel, qaContentDto, qaMessagesForRead, qaQuestionTransaction, refreshQuestionSummary, requireQuestionExam, reconcileQuestionPublication } from '@/lib/qa-thread';
 import { publicQuestionAnnouncement } from '@/lib/public-question-announcement';
-import { CommunicationSnapshotSchema, QuestionSnapshotSchema } from '@/lib/exam-communication-protocol';
-import { contentIdentity } from '@/lib/exam-communication-entry';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { AuthError, requireUser } from '@/lib/auth';
@@ -87,24 +85,11 @@ async function postQa(request: Request, context: { params: Promise<{ id: string 
       if (input.action === 'publish') {
         if (current!.isPublished !== input.published || (input.published && !current!.publicationId)) {
           const publicationId = nextPublicationId(input.published);
-          const fresh = await tx.examQuestion.update({ where: { id: question.id }, data: { isPublished: input.published, publicationId,
-            federationDirty: true, federationRevision: { increment: 1 } } });
+          const fresh = await tx.examQuestion.update({ where: { id: question.id }, data: { isPublished: input.published, publicationId } });
           await reconcileQuestionPublication(tx, question.id, input.published, publicationId);
           if (input.published) {
-            const stored = await tx.examFederationContent.findUnique({ where: contentIdentity(id, 'question', question.id), select: { snapshot: true } });
-            let content = fresh.content, answer = fresh.answer;
-            if (stored) {
-              content = QuestionSnapshotSchema.parse(stored.snapshot).content;
-              const lastReply = await tx.examQuestionMessage.findFirst({ where: { questionId: question.id, sender: 'ADMIN' },
-                select: { id: true }, orderBy: [{ threadOrder: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }] });
-              const reply = lastReply && await tx.examFederationContent.findUnique({ where: contentIdentity(id, 'message', lastReply.id), select: { snapshot: true } });
-              if (reply) {
-                const snapshot = CommunicationSnapshotSchema.parse(reply.snapshot);
-                if (snapshot.kind === 'message') answer = snapshot.content;
-              }
-            }
             await tx.examAnnouncement.create({ data: { examId: id, candidateId: null,
-              deliveredAt: new Date(), content: publicQuestionAnnouncement({ ...fresh, content, answer }), createdById: user.id, creatorLabel: qaAuthorLabel(user),
+              deliveredAt: new Date(), content: publicQuestionAnnouncement(fresh), createdById: user.id, creatorLabel: qaAuthorLabel(user),
               sourceQuestionId: question.id, sourcePublicationId: publicationId } });
           }
         }

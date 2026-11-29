@@ -41,6 +41,8 @@ const api: ProctorApi = {
   confirmPeripheralBaseline: () => ipcRenderer.invoke('security:confirmPeripheralBaseline'),
   setAllowedHosts: (hosts: string[]) => ipcRenderer.invoke('browser:setAllowedHosts', hosts),
   setContestScope: (baseUrl: string, contestId: string, clientWebUrl?: string, platform?: string, backendOrigin?: string) => ipcRenderer.invoke('browser:setContestScope', baseUrl, contestId, clientWebUrl, platform, backendOrigin),
+  setExamBrowserPolicy: policy => ipcRenderer.invoke('browser:setExamBrowserPolicy', policy),
+  setExamBrowserOpen: open => ipcRenderer.invoke('browser:setExamBrowserOpen', open),
   installNovaJudgeLogin: (login: unknown) => ipcRenderer.invoke('browser:installNovaJudgeLogin', login),
   installHydroBrowserLogin: (login: unknown) => ipcRenderer.invoke('browser:installHydroBrowserLogin', login),
   getNovaJudgeSubmitStatus: () => ipcRenderer.invoke('novajudge-submit:status'),
@@ -64,6 +66,11 @@ const api: ProctorApi = {
     const listener = () => callback();
     ipcRenderer.on('browser:refresh-shortcut', listener);
     return () => ipcRenderer.removeListener('browser:refresh-shortcut', listener);
+  },
+  onExamBrowserAction: callback => {
+    const listener = (_event: Electron.IpcRendererEvent, action: { action: string; url?: string }) => callback(action);
+    ipcRenderer.on('browser:tab-action', listener);
+    return () => ipcRenderer.removeListener('browser:tab-action', listener);
   }
 };
 

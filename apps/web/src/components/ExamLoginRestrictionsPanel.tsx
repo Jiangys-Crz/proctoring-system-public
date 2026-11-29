@@ -24,7 +24,7 @@ export function ExamLoginRestrictionsPanel({ examId }: { examId: string }) {
     try {
       await api(`/api/exams/${examId}/login-restrictions`, { method: 'POST', body: JSON.stringify(input) });
       setSelected([]); await load();
-      setMessage(input.action === 'release' ? '已解除一次 IP 绑定，下次成功登录后将绑定新的 IP。' : input.enabled ? '考室 IP 登录限制已启用，跨网同步开启时会同步到另一端。' : '考室 IP 登录限制已关闭，跨网同步开启时会同步到另一端。');
+      setMessage(input.action === 'release' ? '已解除一次 IP 绑定，下次成功登录后将绑定新的 IP。' : input.enabled ? '考室 IP 登录限制已启用。' : '考室 IP 登录限制已关闭。');
     } catch (cause) { setError(cause instanceof Error ? cause.message : '操作失败'); }
     finally { setBusy(false); }
   }
@@ -38,7 +38,7 @@ export function ExamLoginRestrictionsPanel({ examId }: { examId: string }) {
       <strong>{data.rooms.some(room => room.enabled) ? <LockKeyhole size={17} /> : <LockOpen size={17} />} 已启用 {data.rooms.filter(room => room.enabled).length} / {data.rooms.length} 个考室的 IP 限制</strong>
       {data.canManage ? <><button className="button secondary" disabled={busy} onClick={() => void action({ action: 'toggle', enabled: true })}>全部启用</button><button className="button secondary" disabled={busy} onClick={() => void action({ action: 'toggle', enabled: false })}>全部关闭</button></> : null}
     </div> : <p>正在加载…</p>}
-    <p className="muted" style={{ margin: 0 }}>按考室设置是否限制登录 IP。开启跨网同步后，考室开关在公网、内网保持一致；考生绑定的具体 IP 留在各自服务器。下方仅列出实际启用限制的考生。</p>
+    <p className="muted" style={{ margin: 0 }}>按考室设置是否限制登录 IP。下方仅列出实际启用限制的考生。</p>
     {data?.rooms.length ? <div className="grid" aria-label="考室 IP 限制设置">{data.rooms.map(room => <label key={room.id} className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" aria-label={`${room.name} IP 登录限制`} disabled={busy || !data.canManage} checked={room.enabled} onChange={event => void action({ action: 'set-room', roomId: room.id, enabled: event.target.checked })} />{room.name}</label>)}</div> : null}
     {error ? <p role="alert" style={{ color: 'var(--danger)' }}>{error}</p> : null}
     {message ? <p role="status">{message}</p> : null}

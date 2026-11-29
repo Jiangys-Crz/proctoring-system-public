@@ -2,12 +2,11 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { prisma } from '../src/lib/db';
 import { createClientSessionToken } from '../src/lib/client-auth';
-import { syncContestSubmissionStatuses } from '../src/lib/contest-submission-sync';
 import { POST as submissions } from '../src/app/api/client/contest/submissions/route';
 import { POST as leaderboard } from '../src/app/api/client/contest/leaderboard/route';
 
 const token = createClientSessionToken();
-const exam = { id: 'exam', published: true, platformContestId: 'local', contestRule: 'IOI',
+const exam = { id: 'exam', platform: 'HYDRO', published: true, platformContestId: 'local', contestRule: 'IOI',
   startAt: new Date(Date.now() - 60_000), endAt: new Date(Date.now() + 3600_000),
   showObjectiveScore: true, showTestCaseCount: true,
   problems: [{ id: 'problem', order: 0, title: 'A', problemType: 'default', scorePercent: 100, score: 100, hydroScore: 100 }] };
@@ -16,11 +15,8 @@ const session = { id: 'session', examId: exam.id, candidateId: 'owner', status: 
 const row = { id: 'submission', candidateId: 'owner', actorKey: 'actor', problemId: 'problem',
   status: 22, statusText: 'Waiting', score: 0, totalTestCases: 0, passedTestCases: 0,
   time: 0, memory: 0, code: 'secret code', lang: 'cpp', testCases: [], subtasks: {},
-  createdAt: new Date(), hydroRecordId: 'remote', judgeAt: null, deferredJudge: true, federationWriteToken: 'observed-write',
+  createdAt: new Date(), hydroRecordId: 'remote', judgeAt: null, deferredJudge: true, judgeWriteToken: 'observed-write',
   judgeClaimedAt: null, judgeError: null };
-const remote = { id: 'remote', pid: 1, lang: 'cpp', code: 'secret code', status: 22, statusText: 'Waiting',
-  score: 0, time: 0, memory: 0, testCases: [], subtasks: {}, judgeAt: null, createdAt: row.createdAt.toISOString() };
-
 function replace(t: TestContext, target: object, key: string, implementation: unknown) {
   const record = target as Record<string, unknown>;
   const original = record[key];
@@ -40,7 +36,7 @@ function request(auth = token.token, input: Record<string, unknown> = {}) {
     body: JSON.stringify({ sessionId: session.id, ...input }) });
 }
 
-test('30 simultaneous history polls read local results without Hydro calls or database writes', async t => {
+test('30 simultaneous history polls read local results without judge calls or database writes', async t => {
   settings(t);
   const queries: any[] = [];
   const authentication: any[] = [];
@@ -50,7 +46,7 @@ test('30 simultaneous history polls read local results without Hydro calls or da
   });
   replace(t, prisma.contestSubmission, 'findMany', async (query: any) => { queries.push(query); return [row]; });
   replace(t, prisma.contestSubmission, 'updateMany', async () => { assert.fail('history poll must never write'); });
-  t.mock.method(globalThis, 'fetch', async () => { assert.fail('history poll must not wait for Hydro'); });
+  t.mock.method(globalThis, 'fetch', async () => { assert.fail('history poll must not wait for the judge'); });
   const responses = await Promise.all(Array.from({ length: 30 }, () => submissions(request())));
   assert.equal(queries.length, 30, 'private history is fetched exactly once per poll');
   for (const response of responses) {
@@ -255,56 +251,4 @@ test('concurrent leaderboards from separate exams cannot share scoring inputs', 
   const responses = await Promise.all(['first-exam', 'second-exam'].map(sessionId => leaderboard(request(token.token, { sessionId }))));
   assert.deepEqual(await Promise.all(responses.map(async response => (await response.json()).data.rows[0].score)), [10, 90]);
   assert.deepEqual(scopes.sort(), ['first-exam', 'second-exam']);
-});
-
-test('30 overlapping status syncs share one Hydro batch and skip writes for unchanged results', async t => {
-  settings(t);
-  let calls = 0;
-  t.mock.method(globalThis, 'fetch', async () => { calls++; await new Promise(resolve => setTimeout(resolve, 5)); return Response.json({ ok: true, data: [remote] }); });
-  replace(t, prisma.contestSubmission, 'updateMany', async () => { assert.fail('unchanged pending results must not produce writes'); });
-  await Promise.all(Array.from({ length: 30 }, () => syncContestSubmissionStatuses({ platformBaseUrl: 'https://judge.example.org' }, [row])));
-  assert.equal(calls, 1);
-});
-
-test('changed status preserves complete results and cannot overwrite a replaced/cancelled remote record', async t => {
-  settings(t);
-  const result = { ...remote, status: 1, statusText: 'Accepted', score: 100, testCases: [{ status: 1 }], judgeAt: new Date().toISOString() };
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, data: [result] }));
-  const updates: any[] = [];
-  replace(t, prisma.contestSubmission, 'updateMany', async (query: any) => { updates.push(query); return { count: 1 }; });
-  await syncContestSubmissionStatuses({ platformBaseUrl: 'https://judge.example.org' }, [row]);
-  assert.equal(updates.length, 1);
-  assert.deepEqual(updates[0].where, { id: row.id, federationWriteToken: row.federationWriteToken, hydroRecordId: row.hydroRecordId, judgeAt: null, status: { not: 30 } });
-  assert.equal(updates[0].data.passedTestCases, 1);
-  assert.equal(updates[0].data.deferredJudge, false);
-  assert.deepEqual(updates[0].data.testCases, result.testCases);
-});
-
-test('Hydro overload and timeouts never fan out into individual status requests', async t => {
-  settings(t);
-  const pending = Array.from({ length: 30 }, (_, index) => ({ ...row, id: `local-${index}`, hydroRecordId: `remote-${index}` }));
-  let calls = 0;
-  t.mock.method(globalThis, 'fetch', async () => { calls++; return Response.json({ ok: false, message: 'Overloaded' }, { status: 503 }); });
-  await assert.rejects(syncContestSubmissionStatuses({ platformBaseUrl: 'https://judge.example.org' }, pending), /Overloaded/);
-  assert.equal(calls, 1);
-  t.mock.method(globalThis, 'fetch', async () => { calls++; throw new Error('timeout'); });
-  await assert.rejects(syncContestSubmissionStatuses({ platformBaseUrl: 'https://judge.example.org' }, pending), /timeout/);
-  assert.equal(calls, 2);
-});
-
-test('old Hydro plugins retain compatible status queries with at most five concurrent requests', async t => {
-  settings(t);
-  let active = 0, peak = 0, singleCalls = 0;
-  t.mock.method(globalThis, 'fetch', async (url: any) => {
-    const path = new URL(String(url)).pathname;
-    if (path.endsWith('/judge-status')) return Response.json({ ok: false }, { status: 404 });
-    active++; singleCalls++; peak = Math.max(peak, active);
-    await new Promise(resolve => setTimeout(resolve, 5)); active--;
-    return Response.json({ ok: true, data: { ...remote, id: path.split('/').pop() } });
-  });
-  replace(t, prisma.contestSubmission, 'updateMany', async () => { assert.fail('unchanged fallback results must not write'); });
-  const pending = Array.from({ length: 23 }, (_, index) => ({ ...row, id: `local-${index}`, hydroRecordId: `remote-${index}` }));
-  await syncContestSubmissionStatuses({ platformBaseUrl: 'https://judge.example.org' }, pending);
-  assert.equal(singleCalls, 23);
-  assert.equal(peak, 5);
 });

@@ -26,8 +26,8 @@ flowchart LR
 
 1. 将独立仓库部署到 Hydro 可读的固定目录，例如 `/opt/hydro-ccs-api`。使用 Hydro 实际运行用户执行 `hydrooj addon add /opt/hydro-ccs-api`，随后按现有服务管理方式重启 Hydro。只注册一次；部署源码不需要额外安装一套 Hydro。
 2. 在 **Hydro → 系统设置 → CCS 比赛数据接口** 配置 `hydroCcsApi.contests`，如 `acm/691000000000000000000001`；主站域用 `system/比赛ID`。Basic 与未封榜读取密钥都受此清单限制。
-3. 生成独立随机密钥（推荐 32 字节的十六进制字符串），填入 **CCS 未封榜读取密钥** `hydroCcsApi.adminApiKey`。不要复用评测密钥。直播/大屏的 EventFeed 使用这把密钥，在对应 HydroOJ 浏览器考试的设置中填写，只填密钥。直播另配置 `hydroCcsApi.username/password`，默认用户名 `ccs`。
-4. 在监考 **Web 与 Recorder 两个实际运行进程**中配置相同的服务端环境变量：
+3. 生成独立随机密钥（推荐 32 字节的十六进制字符串），填入 **CCS 未封榜读取密钥** `hydroCcsApi.adminApiKey`。不要复用评测密钥。在对应 HydroOJ 浏览器考试的「HydroOJ 接入」中填写此 EventFeed 密钥，Reaction、直播和大屏优先使用本场的站点、比赛 ID 与密钥。直播直连另配置 `hydroCcsApi.username/password`，默认用户名 `ccs`。
+4. 其他 Hydro 原生比赛及尚未填写本场密钥的浏览器考试可沿用兼容配置。在监考 **Web 与 Recorder 两个实际运行进程**中配置相同的服务端环境变量：
 
 ```dotenv
 REACTION_HYDRO_CCS_ORIGIN=https://hydro.example
@@ -42,7 +42,7 @@ REACTION_HYDRO_CCS_API_KEY="填写独立插件的未封榜读取密钥"
 REACTION_HYDRO_CCS_CREDENTIALS={"EXAM_ID":{"origin":"https://hydro.example","apiKey":"填写该站点的独立密钥"}}
 ```
 
-这组配置与 NovaJudge 的 `REACTION_CCS_*`、监考评测 API-Key、直播 Basic 密码各自独立。缺失时明确报 `REACTION_HYDRO_CCS_CONFIGURATION`，不尝试旧接口或借用评测密钥。密钥只在服务端读取，不放进 `NEXT_PUBLIC_*` 或前端。
+CCS 未封榜读取密钥独立于 NovaJudge 的 `REACTION_CCS_*`、监考评测 API-Key 和直播 Basic 密码。Reaction 缺少有效授权时报告 `REACTION_HYDRO_CCS_CONFIGURATION`。密钥仅供服务端读取。
 
 Recorder 启动命令显式读取 `apps/web/.env`；Next.js 的 `.env.local` 不会自动被该独立进程读取。基础 Compose 已将根 `.env` 中三项 `REACTION_HYDRO_CCS_*` 通过 `environment` 传入 Web；已有 Recorder 服务仍须显式传入相同配置。更改后重新创建相应容器，单纯重启不会刷新注入值。本仓库基础 Compose 没有 Recorder 服务，仍须按 [Recorder 部署](../README.md#5-docker-部署需要补齐的内容) 准备运行环境。通过 `env_file` 覆盖时注意同名 `environment`（包括空值）优先级更高。
 
@@ -53,7 +53,7 @@ Recorder 启动命令显式读取 `apps/web/.env`；Next.js 的 `.env.local` 不
 建议赛前或维护窗口切换。先备份 Hydro MongoDB、监考数据库、插件目录与私有配置。
 
 1. 先与旧插件并行安装独立 `hydro-ccs-api`，填好新设置并验证 `/api/ccs` 的 `provider.name` 为 `hydro-ccs-api`。域内前缀为 `/d/域ID/api/ccs`。旧插件 0.3.x 的 `/api/proctor/ccs` 与新路径不同，可用于切换前验证。
-2. 配置 Web/Recorder 的新环境变量。更新两者代码，并将监考 Hydro 插件整体升级至 **0.4.1**。该版本不再注册旧 CCS 路由或设置；遗留 `ccs-*.ts` 文件不再加载，部署目录可在备份后清理。
+2. 在 HydroOJ 浏览器考试中保存 EventFeed 密钥，或为其他原生考试配置 Web/Recorder 的环境变量。更新两者代码，并将监考 Hydro 插件整体升级至 **0.4.1**。该版本停止注册旧 CCS 路由和设置，部署目录中遗留的 `ccs-*.ts` 文件可在备份后清理。
 3. 按原方式重启 Hydro、Web、Recorder。保持既有 Reaction 录制起点、记录和媒体存储；不要通过关闭再开启 Reaction 来迁移，因为关闭会取消待录制任务。
 4. Live/CDS 地址改为 `/api/ccs`，填写独立插件的 Basic 账号。备份其缓存，按客户端方式清除旧源游标/建立新缓存；不要让旧 URL 经代理重定向来传递凭据。
 5. 用测试比赛提交 WA/AC，验证新录像、账号映射、封榜、断线重连、重判和已有录像下载，再切换正式比赛。

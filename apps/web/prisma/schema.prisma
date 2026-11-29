@@ -191,6 +191,7 @@ model Exam {
   novaJudgeApiKey     String?             @db.Text
   hydroBrowserApiKey  String?             @db.Text
   hydroBrowserEventFeedApiKey String?     @db.Text
+  browserPolicy       Json                @default("{}")
   novaJudgeTimezone   String              @default("Asia/Shanghai") @db.VarChar(100)
   contestType        ContestType
   teamAccountMode    TeamAccountMode     @default(MEMBER_ACCOUNTS)
@@ -240,10 +241,6 @@ model Exam {
   cheatingRecords    CheatingRecord[]
   problems           ExamProblem[]
   submissions        ContestSubmission[]
-  federation         ExamFederation?
-  federationEntries  ExamFederationEntry[]
-  federationContent  ExamFederationContent[]
-  federationAssets   ExamFederationAsset[]
   codeCheckJobs      CodeCheckJob[]
   questions          ExamQuestion[]
   announcements      ExamAnnouncement[]
@@ -253,6 +250,11 @@ model Exam {
   contestLiveSettings ContestLiveSettings?
   contestDisplay      ContestDisplay?
   contestLivePhotos ContestLivePhoto[]
+  // Archived columns remain in the database for existing installations.
+  federation         LegacyExamExchange? @ignore
+  federationEntries  LegacySubmissionExchange[] @ignore
+  federationContent  LegacyDiscussionExchange[] @ignore
+  federationAssets   LegacyQaImage[] @ignore
 
   @@index([startAt])
   @@index([platform, platformContestId])
@@ -293,12 +295,12 @@ model NovaJudgeBoardRecord {
 
 model ExamProblem {
   id             String              @id @default(cuid())
+  nativeRevisionId String?
   examId         String
   order          Int
   hydroDomain    String              @default("system")
   hydroProblemId String
   label          String?             @db.VarChar(6)
-  syncKey        String?             @unique @db.VarChar(191)
   sourceDeleted  Boolean             @default(false)
   title          String
   content        String              @db.LongText
@@ -316,6 +318,8 @@ model ExamProblem {
   submissions    ContestSubmission[]
   createdAt      DateTime            @default(now())
   updatedAt      DateTime            @updatedAt
+  // Archived columns remain in the database for existing installations.
+  syncKey        String?             @unique @db.VarChar(191) @ignore
 
   @@unique([examId, order])
   @@unique([examId, hydroDomain, hydroProblemId])
@@ -353,18 +357,19 @@ model ContestSubmission {
   judgeAt              DateTime?
   createdAt            DateTime    @default(now())
   updatedAt            DateTime    @updatedAt
-  syncImported         Boolean     @default(false)
-  syncOriginNodeId     String?     @db.VarChar(36)
-  federationDirty      Boolean     @default(true)
-  federationAttemptAt  DateTime?
-  federationError      String?     @db.VarChar(500)
-  federationRevision   Int         @default(0)
-  federationWriteToken String      @default("") @db.VarChar(36)
+  judgeWriteToken      String      @default("") @map("federationWriteToken") @db.VarChar(36)
   judgeForced          Boolean     @default(false)
-  federationEntry      ExamFederationEntry?
+  isHistoricalCopy     Boolean     @default(false) @map("syncImported")
   exam                 Exam        @relation(fields: [examId], references: [id], onDelete: Cascade)
   candidate            Candidate   @relation(fields: [candidateId], references: [id], onDelete: Cascade)
   problem              ExamProblem @relation(fields: [problemId], references: [id], onDelete: Cascade)
+  // Archived columns remain in the database for existing installations.
+  syncOriginNodeId     String?     @db.VarChar(36) @ignore
+  federationDirty      Boolean     @default(true) @ignore
+  federationAttemptAt  DateTime? @ignore
+  federationError      String?     @db.VarChar(500) @ignore
+  federationRevision   Int         @default(0) @ignore
+  federationEntry      LegacySubmissionExchange? @ignore
 
   @@index([examId, candidateId, createdAt])
   @@index([examId, actorKey, createdAt])
@@ -378,67 +383,12 @@ model ContestSubmission {
   @@index([examId, federationDirty, federationAttemptAt, updatedAt, id], map: "ContestSubmission_federation_retry_idx")
 }
 
-// One durable, independently configured stream per exam and installation.
-model ExamFederation {
-  examId              String   @id
-  exam                Exam     @relation(fields: [examId], references: [id], onDelete: Cascade)
-  managedGlobally     Boolean  @default(false)
-  role                String   @db.VarChar(8)
-  enabled             Boolean  @default(false)
-  generation          Int      @default(0)
-  nodeId              String   @unique @db.VarChar(36)
-  apiKeyHash          String?  @db.VarChar(64)
-  apiKeyCiphertext    String?  @db.Text
-  remoteBaseUrl       String?  @db.VarChar(512)
-  boundHubId          String?  @db.VarChar(36)
-  contractHash        String?  @db.VarChar(64)
-  localContractHash   String?  @db.VarChar(64)
-  problemMapping      Json?
-  sequence            BigInt   @default(0)
-  pushCursor          BigInt   @default(0)
-  pullCursor          BigInt   @default(0)
-  contentSequence     BigInt   @default(0)
-  contentPushCursor   BigInt   @default(0)
-  contentPullCursor   BigInt   @default(0)
-  communicationSuccessAt DateTime?
-  communicationError  String?  @db.Text
-  communicationNextAttemptAt DateTime @default(now())
-  communicationFailures Int @default(0)
-  leaseToken          String?  @db.VarChar(36)
-  leaseUntil          DateTime?
-  nextAttemptAt       DateTime @default(now())
-  submissionNextAttemptAt DateTime @default(now())
-  failures            Int      @default(0)
-  lastSuccessAt       DateTime?
-  lastError           String?  @db.Text
-  createdAt           DateTime @default(now())
-  updatedAt           DateTime @updatedAt
-
-  @@index([enabled, nextAttemptAt])
-}
-
-// Latest authoritative snapshot, ordered under the exam lock. Retrying an
-// exchange can only update this identity, never append another submission.
-model ExamFederationEntry {
-  examId       String
-  originNodeId String   @db.VarChar(36)
-  submissionId String   @unique
-  writerNodeId String   @db.VarChar(36)
-  revision     Int
-  sequence     BigInt
-  payloadHash  String   @db.VarChar(64)
-  snapshot     Json
-  exam         Exam     @relation(fields: [examId], references: [id], onDelete: Cascade)
-  submission   ContestSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
-
-  @@id([examId, originNodeId, submissionId])
-  @@index([examId, sequence])
-  @@index([examId, writerNodeId, sequence])
-}
-
-// Hydro 使用共享判题账号，题库页面的提交记录必须在本地保存提交用户和代码。
+// Problem bank submissions retain their owner, source code and judge record.
 model ProblemSubmission {
   id              String    @id @default(cuid())
+  nativeRevisionId String?
+  judgeClaimedAt  DateTime?
+  judgeWriteToken String    @default("") @db.VarChar(36)
   problemId       String
   userId          String?
   ownerKey        String    @default("")
@@ -465,6 +415,51 @@ model ProblemSubmission {
   @@index([ownerKey, problemId, createdAt])
   @@index([recordExamId])
   @@index([hydroRecordId])
+  @@index([judgeAt, judgeClaimedAt])
+}
+
+model NativeProblem {
+  id                Int       @id @default(autoincrement())
+  pid               String?   @unique @db.VarChar(100)
+  title             String    @db.VarChar(255)
+  tags              Json
+  difficulty        Int       @default(0)
+  revisionId        String?   @unique
+  archivedAt        DateTime?
+  requestKey        String?   @unique @db.VarChar(64)
+  requestHash       String?   @db.VarChar(64)
+  legacyDomain      String?   @db.VarChar(100)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  revisions         NativeProblemRevision[]
+
+  @@index([archivedAt, updatedAt])
+}
+
+model NativeProblemRevision {
+  id             String              @id @default(cuid())
+  problemId      Int
+  content        String              @db.LongText
+  config         Json
+  draft          Json?
+  score          Int
+  problem        NativeProblem       @relation(fields: [problemId], references: [id], onDelete: Restrict)
+  files          NativeProblemFile[]
+  createdAt      DateTime            @default(now())
+
+  @@index([problemId, createdAt])
+}
+
+model NativeProblemFile {
+  revisionId String
+  scope      String @db.VarChar(8)
+  key        String @db.VarChar(64)
+  name       String @db.VarChar(255)
+  content    Bytes  @db.LongBlob
+  size       Int
+  revision   NativeProblemRevision @relation(fields: [revisionId], references: [id], onDelete: Restrict)
+
+  @@id([revisionId, scope, key])
 }
 
 model ExamRoom {
@@ -521,7 +516,6 @@ model Candidate {
   examNumber           String
   password             String
   seatNo               String
-  syncKey              String?             @unique @db.VarChar(191)
   memberOrder          Int                 @default(1)
   teamRoster           Json?
   isTeamLeader         Boolean             @default(false)
@@ -550,6 +544,8 @@ model Candidate {
   createdAt            DateTime            @default(now())
   updatedAt            DateTime            @updatedAt
   publicTestAccount    PublicTestAccount?
+  // Archived columns remain in the database for existing installations.
+  syncKey              String?             @unique @db.VarChar(191) @ignore
 
   @@unique([examId, examNumber])
   @@index([school, studentId])
@@ -649,7 +645,7 @@ model PairingSession {
 }
 
 model LoginRequest {
-  syncMaterialsVerified Boolean             @default(false)
+  historicalMaterialsVerified Boolean          @default(false) @map("syncMaterialsVerified")
   id                  String             @id @default(cuid())
   examId              String
   candidateId         String
@@ -675,7 +671,7 @@ model LoginRequest {
 }
 
 model ClientSession {
-  syncImported                   Boolean          @default(false)
+  isHistoricalCopy               Boolean          @default(false) @map("syncImported")
   id                             String           @id @default(cuid())
   examId                         String
   candidateId                    String
@@ -1128,10 +1124,6 @@ model ExamQuestion {
   publicationId String?  @db.VarChar(36)
   messageClock BigInt @default(0)
   initialMessageId String? @db.VarChar(191)
-  federationDirty Boolean @default(true)
-  federationAttemptAt DateTime?
-  federationRevision Int @default(0)
-  syncOriginNodeId String? @db.VarChar(36)
   answeredByLabel String? @db.VarChar(200)
   announcements ExamAnnouncement[] @relation("PublicQuestionAnnouncement")
   exam         Exam      @relation(fields: [examId], references: [id], onDelete: Cascade)
@@ -1140,11 +1132,16 @@ model ExamQuestion {
   messages     ExamQuestionMessage[]
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
+  // Archived columns remain in the database for existing installations.
+  federationDirty Boolean @default(true) @ignore
+  federationAttemptAt DateTime? @ignore
+  federationRevision Int @default(0) @ignore
+  syncOriginNodeId String? @db.VarChar(36) @ignore
 
-  @@index([examId, federationDirty, federationAttemptAt])
   @@index([examId, answeredAt, createdAt])
   @@index([examId, updatedAt])
   @@index([candidateId, createdAt])
+  @@index([examId, federationDirty, federationAttemptAt])
 }
 
 model ExamQuestionMessage {
@@ -1156,20 +1153,21 @@ model ExamQuestionMessage {
   acknowledgedAt DateTime?
   threadOrder BigInt @default(0)
   creatorLabel   String? @db.VarChar(200)
-  federationDirty Boolean @default(true)
-  federationAttemptAt DateTime?
-  syncOriginNodeId String? @db.VarChar(36)
   deliveredAt DateTime?
   question       ExamQuestion          @relation(fields: [questionId], references: [id], onDelete: Cascade)
   createdBy      User?                 @relation("ExamQuestionMessageCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
   createdAt      DateTime              @default(now())
+  // Archived columns remain in the database for existing installations.
+  federationDirty Boolean @default(true) @ignore
+  federationAttemptAt DateTime? @ignore
+  syncOriginNodeId String? @db.VarChar(36) @ignore
 
-  @@index([questionId, federationDirty, createdAt])
   @@index([questionId, deliveredAt])
   @@index([deliveredAt])
   @@index([questionId, threadOrder, createdAt])
   @@index([questionId, sender, acknowledgedAt])
   @@index([questionId, createdAt])
+  @@index([questionId, federationDirty, createdAt])
 }
 
 model ExamAnnouncement {
@@ -1186,18 +1184,19 @@ model ExamAnnouncement {
   sourceQuestion ExamQuestion? @relation("PublicQuestionAnnouncement", fields: [sourceQuestionId], references: [id], onDelete: Cascade)
   withdrawn Boolean @default(false)
   creatorLabel String? @db.VarChar(200)
-  federationDirty Boolean @default(true)
-  federationAttemptAt DateTime?
-  syncOriginNodeId String? @db.VarChar(36)
   deliveredAt DateTime?
   receipts    ExamAnnouncementReceipt[]
   createdAt   DateTime   @default(now())
   updatedAt   DateTime   @updatedAt
+  // Archived columns remain in the database for existing installations.
+  federationDirty Boolean @default(true) @ignore
+  federationAttemptAt DateTime? @ignore
+  syncOriginNodeId String? @db.VarChar(36) @ignore
 
-  @@index([examId, federationDirty, federationAttemptAt])
   @@index([examId, withdrawn, deliveredAt])
   @@index([examId, createdAt])
   @@index([candidateId, createdAt])
+  @@index([examId, federationDirty, federationAttemptAt])
 }
 
 model ExamAnnouncementReceipt {
@@ -1282,7 +1281,7 @@ model ScreenControlDisplay {
 // A report owns immutable source snapshots, so deleting or rejudging submissions
 // never changes the evidence used for an earlier comparison.
 model CodeCheckJob {
-  syncImported    Boolean  @default(false)
+  isHistoricalCopy Boolean  @default(false) @map("syncImported")
   id              String   @id @default(cuid())
   examId          String
   activeExamId    String?  @unique
@@ -1423,7 +1422,85 @@ model LiveRelayWebRtcConnection {
 }
 
 
-model ExamFederationContent {
+// Existing discussions can still reference images stored in this table.
+model LegacyQaImage {
+  id String @id @db.VarChar(36)
+  examId String @ignore
+  originNodeId String @db.VarChar(36) @ignore
+  sha256 String @db.VarChar(64) @ignore
+  accessKeyHash String @db.VarChar(64)
+  accessKeyCiphertext String @db.Text @ignore
+  bytes Bytes @db.MediumBlob
+  byteSize Int
+  expiresAt DateTime
+  sourceObjectKey String? @db.VarChar(512) @ignore
+  exam Exam @relation(fields: [examId], references: [id], onDelete: Cascade) @ignore
+  @@unique([examId, sourceObjectKey])
+  @@index([examId, sha256])
+  @@map("ExamFederationAsset")
+}
+
+// Retain existing data across upgrades. These tables are excluded from Prisma Client.
+model LegacyExamExchange {
+  examId              String   @id
+  exam                Exam     @relation(fields: [examId], references: [id], onDelete: Cascade)
+  managedGlobally     Boolean  @default(false)
+  role                String   @db.VarChar(8)
+  enabled             Boolean  @default(false)
+  generation          Int      @default(0)
+  nodeId              String   @unique @db.VarChar(36)
+  apiKeyHash          String?  @db.VarChar(64)
+  apiKeyCiphertext    String?  @db.Text
+  remoteBaseUrl       String?  @db.VarChar(512)
+  boundHubId          String?  @db.VarChar(36)
+  contractHash        String?  @db.VarChar(64)
+  localContractHash   String?  @db.VarChar(64)
+  problemMapping      Json?
+  sequence            BigInt   @default(0)
+  pushCursor          BigInt   @default(0)
+  pullCursor          BigInt   @default(0)
+  contentSequence     BigInt   @default(0)
+  contentPushCursor   BigInt   @default(0)
+  contentPullCursor   BigInt   @default(0)
+  communicationSuccessAt DateTime?
+  communicationError  String?  @db.Text
+  communicationNextAttemptAt DateTime @default(now())
+  communicationFailures Int @default(0)
+  leaseToken          String?  @db.VarChar(36)
+  leaseUntil          DateTime?
+  nextAttemptAt       DateTime @default(now())
+  submissionNextAttemptAt DateTime @default(now())
+  failures            Int      @default(0)
+  lastSuccessAt       DateTime?
+  lastError           String?  @db.Text
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@index([enabled, nextAttemptAt])
+  @@map("ExamFederation")
+  @@ignore
+}
+
+model LegacySubmissionExchange {
+  examId       String
+  originNodeId String   @db.VarChar(36)
+  submissionId String   @unique
+  writerNodeId String   @db.VarChar(36)
+  revision     Int
+  sequence     BigInt
+  payloadHash  String   @db.VarChar(64)
+  snapshot     Json
+  exam         Exam     @relation(fields: [examId], references: [id], onDelete: Cascade)
+  submission   ContestSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+
+  @@id([examId, originNodeId, submissionId])
+  @@index([examId, sequence])
+  @@index([examId, writerNodeId, sequence])
+  @@map("ExamFederationEntry")
+  @@ignore
+}
+
+model LegacyDiscussionExchange {
   examId String
   kind String @db.VarChar(16)
   entityId String @db.VarChar(191)
@@ -1437,26 +1514,11 @@ model ExamFederationContent {
   @@id([examId, kind, entityId])
   @@index([examId, sequence])
   @@index([examId, writerNodeId, sequence])
+  @@map("ExamFederationContent")
+  @@ignore
 }
 
-model ExamFederationAsset {
-  id String @id @db.VarChar(36)
-  examId String
-  originNodeId String @db.VarChar(36)
-  sha256 String @db.VarChar(64)
-  accessKeyHash String @db.VarChar(64)
-  accessKeyCiphertext String @db.Text
-  bytes Bytes @db.MediumBlob
-  byteSize Int
-  expiresAt DateTime
-  sourceObjectKey String? @db.VarChar(512)
-  exam Exam @relation(fields: [examId], references: [id], onDelete: Cascade)
-  @@unique([examId, sourceObjectKey])
-  @@index([examId, sha256])
-}
-
-// Shared platform settings select one peer; durable revisions and tombstones survive outages.
-model PlatformSyncState {
+model LegacyExchangeState {
   id            String   @id @default("peer")
   sequence      BigInt   @default(0)
   pushCursor    BigInt   @default(0)
@@ -1466,9 +1528,11 @@ model PlatformSyncState {
   lastSuccessAt DateTime?
   lastError     String?  @db.Text
   updatedAt     DateTime @updatedAt
+  @@map("PlatformSyncState")
+  @@ignore
 }
 
-model PlatformSyncItem {
+model LegacyExchangeItem {
   id          String   @id @db.VarChar(191)
   scope       String   @db.VarChar(64)
   kind        String   @db.VarChar(32)
@@ -1485,11 +1549,11 @@ model PlatformSyncItem {
   @@unique([scope, kind, localId])
   @@index([sequence])
   @@index([scope, kind])
+  @@map("PlatformSyncItem")
+  @@ignore
 }
 
-// Acknowledged incoming definitions remain durable even when their exam is paused
-// or a submission/announcement dependency has not arrived yet.
-model PlatformSyncInbox {
+model LegacyExchangeInbox {
   id            String   @id @db.VarChar(191)
   snapshot      Json
   lastAttemptAt DateTime @default(now())
@@ -1497,4 +1561,6 @@ model PlatformSyncInbox {
   createdAt     DateTime @default(now())
 
   @@index([lastAttemptAt])
+  @@map("PlatformSyncInbox")
+  @@ignore
 }

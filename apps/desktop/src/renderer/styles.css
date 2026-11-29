@@ -429,7 +429,7 @@ button.loading::before {
 }
 
 .novaJudgeWaiting { grid-row: 2; grid-column: 1; z-index: 2; display: grid; align-content: center; justify-items: center; text-align: center; padding: 36px; overflow: auto; background: #fff; }
-.novaJudgeWaiting + .browser { grid-row: 2; grid-column: 1; }
+.novaJudgeWaiting ~ .browser { grid-row: 2; grid-column: 1; }
 .novaJudgeWaiting > #novaJudgeCountdown { width: min(100%, 510px); }
 .examStartTimer { display: grid; gap: 14px; }
 .examStartTimer p { margin: 0; color: var(--muted); font-size: 18px; }
@@ -456,7 +456,13 @@ button.loading::before {
 body.novaJudgeMode #examPanel { grid-template-columns: minmax(0, 1fr); }
 body.novaJudgeConnecting #examPanel { grid-template-rows: minmax(0, 1fr); }
 body.novaJudgeConnecting #examPanel > header { display: none; }
-body.novaJudgeConnecting .novaJudgeWaiting, body.novaJudgeConnecting .novaJudgeWaiting + .browser { grid-row: 1; }
+body.novaJudgeConnecting .novaJudgeWaiting, body.novaJudgeConnecting .novaJudgeWaiting ~ .browser { grid-row: 1; }
+.examBrowserTabs { display: flex; flex: 0 1 340px; min-width: 0; gap: 3px; align-items: center; }
+.examBrowserTabList { display: flex; gap: 3px; align-items: center; overflow-x: auto; min-width: 0; }
+.examBrowserTab { display: inline-flex; align-items: center; max-width: 160px; flex: 0 0 auto; border-radius: 6px; background: #e2e8f0; }
+.examBrowserTab:has([aria-selected="true"]) { background: #cbd5e1; }
+.examBrowserTab button { padding: 5px; }
+.examBrowserTab [role="tab"] { max-width: 130px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
 
 .side {
   background: #ffffff;

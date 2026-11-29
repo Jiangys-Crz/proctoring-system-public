@@ -9,6 +9,63 @@ services:
       - web-uploads:/uploads
     command: ["sh", "-c", "chown -R 1000:1000 /uploads && chmod 700 /uploads"]
 
+  judge-data-init:
+    image: busybox:1.37.0
+    user: "0:0"
+    restart: "no"
+    volumes:
+      - judge-data:/judge-data
+    command: ["sh", "-c", "chown 1000:1000 /judge-data && chmod 700 /judge-data"]
+
+  native-judge:
+    build:
+      context: .
+      dockerfile: deployment/native-judge/Dockerfile
+    init: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp]
+    mem_limit: 400m
+    pids_limit: 128
+    depends_on:
+      judge-data-init:
+        condition: service_completed_successfully
+      judge-sandbox:
+        condition: service_started
+    volumes:
+      - judge-data:/judge-data
+    networks: [judge-api, judge-execution]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4037/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      start_period: 10s
+      retries: 6
+
+  judge-sandbox:
+    build:
+      context: .
+      dockerfile: deployment/native-judge/Dockerfile.sandbox
+      args:
+        DEBIAN_MIRROR: ${DEBIAN_MIRROR:-https://deb.debian.org/debian}
+        DEBIAN_SECURITY_MIRROR: ${DEBIAN_SECURITY_MIRROR:-https://deb.debian.org/debian-security}
+    init: true
+    restart: unless-stopped
+    # The sandbox service creates per-run Linux namespaces and cgroups. Its
+    # network, mounted data and effective runtime filesystem are isolated.
+    privileged: true
+    cgroup: host
+    shm_size: 128mb
+    mem_limit: 1100m
+    depends_on:
+      judge-data-init:
+        condition: service_completed_successfully
+    volumes:
+      - judge-data:/judge-data:ro
+    networks: [judge-execution]
+
   mysql:
     image: mysql:8.4
     container_name: cwnupaa-proctor-mysql
@@ -52,6 +109,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
+    networks: [default, judge-api]
     depends_on:
       mysql:
         condition: service_healthy
@@ -59,6 +117,8 @@ services:
         condition: service_started
       uploads-init:
         condition: service_completed_successfully
+      native-judge:
+        condition: service_started
     environment:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
       APP_BASE_URL: ${APP_BASE_URL:?set APP_BASE_URL}
@@ -70,18 +130,15 @@ services:
       CWNUPAA_EXTERNAL_API_BASE: ${CWNUPAA_EXTERNAL_API_BASE:-https://www.example.org/api}
       CWNUPAA_EXTERNAL_APP_KEY: ${CWNUPAA_EXTERNAL_APP_KEY:-}
       PROCTOR_UPLOAD_DIR: ${PROCTOR_UPLOAD_DIR:-./uploads}
+      NATIVE_JUDGE_INTERNAL_URL: http://native-judge:4037
+      PROCTOR_DB_PUSH_ON_START: ${PROCTOR_DB_PUSH_ON_START:-1}
       UPLOAD_MAX_CONCURRENT: ${UPLOAD_MAX_CONCURRENT:-4}
       UPLOAD_MATERIAL_MAX_CONCURRENT: ${UPLOAD_MATERIAL_MAX_CONCURRENT:-2}
       MEDIA_VALIDATION_CONCURRENCY: ${MEDIA_VALIDATION_CONCURRENCY:-2}
       DESKTOP_RELEASE_CHANNEL: ${DESKTOP_RELEASE_CHANNEL:-public}
       DESKTOP_RELEASE_DIR: ${DESKTOP_RELEASE_DIR:-}
-      HYDRO_PROCTOR_SHARED_SECRET: ${HYDRO_PROCTOR_SHARED_SECRET:-}
       HYDRO_PROCTOR_API_KEY: ${HYDRO_PROCTOR_API_KEY:-}
-      HYDRO_PROCTOR_INTERNAL_BASE_URL: ${HYDRO_PROCTOR_INTERNAL_BASE_URL:-http://host.docker.internal}
       HYDRO_PROCTOR_PUBLIC_URL: ${HYDRO_PROCTOR_PUBLIC_URL:-http://localhost}
-      HYDRO_PROCTOR_JUDGE_ACCOUNT: ${HYDRO_PROCTOR_JUDGE_ACCOUNT:-proctor-judge}
-      HYDRO_PROCTOR_JUDGE_PASSWORD: ${HYDRO_PROCTOR_JUDGE_PASSWORD:-}
-      HYDRO_PROCTOR_PROBLEM_DOMAIN: ${HYDRO_PROCTOR_PROBLEM_DOMAIN:-Problems}
       REACTION_CCS_ORIGIN: ${REACTION_CCS_ORIGIN:-}
       REACTION_CCS_USERNAME: ${REACTION_CCS_USERNAME:-}
       REACTION_CCS_PASSWORD: ${REACTION_CCS_PASSWORD:-}
@@ -96,10 +153,15 @@ services:
       - "127.0.0.1:${PROCTOR_WEB_HOST_PORT:-4031}:4031"
     volumes:
       - web-uploads:/app/apps/web/uploads
-    command: >
-      sh -c "pnpm --filter @cwnupaa/proctor-web db:push &&
-             pnpm --filter @cwnupaa/proctor-web db:seed &&
-             pnpm --filter @cwnupaa/proctor-web start"
+    command:
+      - sh
+      - -ec
+      - |
+        if [ "$$PROCTOR_DB_PUSH_ON_START" = "1" ]; then
+          pnpm --filter @cwnupaa/proctor-web db:push
+        fi
+        pnpm --filter @cwnupaa/proctor-web db:seed
+        exec pnpm --filter @cwnupaa/proctor-web start
 
   client-web:
     build:
@@ -141,3 +203,10 @@ services:
 volumes:
   mysql-data:
   web-uploads:
+  judge-data:
+
+networks:
+  judge-api:
+    internal: true
+  judge-execution:
+    internal: true

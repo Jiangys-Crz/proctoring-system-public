@@ -3,7 +3,6 @@ import type { Exam, PairingSession, Prisma } from '@prisma/client';
 import { prisma } from './db';
 import { createClientSessionToken } from './client-auth';
 import { LoginFlowError, requireRoomLoginMethod, type LoginMethod } from './room-login-policy';
-import { issueApprovedSessionOjTicket } from './login-approval';
 import { isPublicTestExam } from './public-test';
 import { candidateLoginError } from './contest-rules';
 import { validatedLoginMaterials } from './upload-security';
@@ -196,13 +195,6 @@ export async function createCandidateLoginRequest({ exam, pairing, candidateId, 
 
   await stopTerminalSessionMedia(loginRequest.supersededSessionIds);
   await restrictHydroBrowserAccount(loginRequest.exam, loginRequest.candidate);
-  if (autoApprove) {
-    void issueApprovedSessionOjTicket({
-      exam: loginRequest.exam,
-      candidate: loginRequest.candidate,
-      sessionId: loginRequest.loginRequest.sessionId
-    }).catch((error) => console.error('Failed to issue OJ login ticket after candidate login', error));
-  }
 
   return {
     ...loginRequest.loginRequest,

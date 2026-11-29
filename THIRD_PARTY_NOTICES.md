@@ -16,6 +16,11 @@ The vendored comparison engine is distributed under GNU AGPL v3. Its source, bun
 - The browser deployment retains the [Playwright license](deployment/LICENSE.playwright).
 - Desktop packaging uses FFmpeg binaries downloaded or prepared separately. The preserved [Windows FFmpeg license](apps/desktop/build/ffmpeg/win32-x64/ffmpeg.exe.LICENSE) and [upstream distribution documentation](apps/desktop/build/ffmpeg/win32-x64/ffmpeg.exe.README) accompany that build's instructions. Check the license, notices and source-distribution requirements of the exact FFmpeg build before redistributing an installer.
 
+## Native judging
+
+- The native judge uses [Hydrojudge](https://github.com/hydro-dev/Hydro/tree/master/packages/hydrojudge) 3.5.0-beta.14 under AGPL-3.0-or-later. The worker image changes its objective partial-credit rounding in [the build instructions](deployment/native-judge/Dockerfile).
+- The isolated execution image downloads [Go Judge v1.14.0](https://github.com/criyle/go-judge/releases/tag/v1.14.0) under the [MIT license](https://github.com/criyle/go-judge/blob/v1.14.0/LICENSE).
+
 ## Package dependencies and identity
 
 JavaScript, native and mobile dependencies retain their own licenses. Package manifests, the pnpm lockfile, Swift package resolution and Android build definitions identify those dependencies. Preserve applicable notices when redistributing compiled applications.

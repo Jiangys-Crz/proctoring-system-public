@@ -74,7 +74,7 @@ ICPC Live 不负责替本项目启动 Recorder；关闭 CDS 不会停掉直接�
 | 凭据 | 在哪里配置 | 谁使用 |
 | --- | --- | --- |
 | Hydro CCS 直播用户名、密码 | **Hydro → 控制面板 → 系统设置 → CCS 比赛数据接口** | 直连的 ICPC Live，或连接 Hydro 的 CDS |
-| Hydro CCS 未封榜读取密钥 | 同上，`hydroCcsApi.adminApiKey`；Web/Recorder 配置 `REACTION_HYDRO_CCS_API_KEY` | Hydro 原生 Reaction Recorder |
+| Hydro CCS 未封榜读取密钥 | 同上，`hydroCcsApi.adminApiKey`；优先使用本场 HydroOJ 浏览器考试的 EventFeed 密钥 | Hydro 原生 Reaction Recorder |
 | 监考评测 API-Key | **监考后台 → 系统设置 → 评测服务设置**，与 Hydro“考试监考平台”的 API-Key 一致；其他 Hydro 站点在本场考试单独填写该站点插件 API-Key | 题库、评测、外榜；浏览器监考优先使用本场 Key |
 | 监考直播 API Key | **监考后台 → 系统设置 → 直播 API Key 管理** | ICPC Live 的屏幕、摄像头 WHEP 播放地址 |
 
@@ -123,7 +123,7 @@ Hydro Reaction **不用** `REACTION_CCS_USERNAME` / `REACTION_CCS_PASSWORD`；�
 | CCS 直播用户名 | `ccs` | 自定义 HTTP Basic 用户名；无需创建同名 Hydro 用户 |
 | CCS 直播密码 | 自己生成的独立密码 | 配置后交给 ICPC Live 或 CDS；不要复用评测 API-Key |
 | CCS 允许读取的比赛 | `system/6af1ac04ca17daab5e44d1ec` | 两种鉴权均受限；域内比赛如 `acm/691000000000000000000001` |
-| CCS 未封榜读取密钥 | 独立随机密钥，32–1024 字符 | 给 Recorder 使用，也可填入对应 HydroOJ 浏览器考试的 EventFeed 密钥；推荐 32 字节随机值的十六进制字符串 |
+| CCS 未封榜读取密钥 | 独立随机密钥，32–1024 字符 | 填入对应 HydroOJ 浏览器考试的 EventFeed 密钥；推荐 32 字节随机值的十六进制字符串 |
 
 多场比赛用逗号分隔，例如：
 
@@ -360,16 +360,16 @@ pnpm --filter @cwnupaa/proctor-client-web start
 
 1. Hydro 创建 `acm`（页面通常显示 XCPC）比赛，设固定开始、结束时间，添加题目并确认判题正常。不要设置每人独立计时的 `duration`。
 2. 在 Hydro 创建/导入选手并加入比赛。监考用户名、密码与实际 Hydro 登录账号一致。
-3. 同一站点比赛：监考后台“系统设置 → 评测服务设置”填写 Hydro 服务地址及 API-Key；Hydro 插件填写同一 Key。使用其他 HydroOJ 站点时保持原评测服务和题库同步映射不变，改为在下一步的本场考试中填写目标站点插件 API-Key。
-4. 新建监考考试，选择 **HydroOJ（监考与浏览器）**，填平台地址、24 位比赛 ID，与 Hydro 保持相同赛程。域内比赛的平台地址填到 `/d/域ID`。其他站点须同时填写该站点监考插件 API-Key；赛制、比赛类型和判题由 HydroOJ 管理，本平台无需读取或填写。
+3. 在 HydroOJ 站点的「控制面板 → 系统设置 → 考试监考平台」配置 API-Key。
+4. 新建监考考试，选择 **HydroOJ（监考与浏览器）**，填平台地址、24 位比赛 ID，与 Hydro 保持相同赛程。域内比赛的平台地址填到 `/d/域ID`。同时填写该站点的监考插件 API-Key。赛制、比赛类型和判题由 HydroOJ 管理，本平台无需读取或填写。
 5. 导入考生，**考号等于 Hydro `uname`**。设置考室审核方式和需要的屏幕、摄像头、第二机位。
 6. 发布后，监考登录会单独限制对应的 HydroOJ 账号，该账号须在监考客户端中答题。同一场比赛中未通过监考登录的参赛账号，仍按 HydroOJ 原生权限使用普通浏览器。
 
-不要把“本平台考试，Hydro 只负责判题”的 `HYDRO/local` 模式当成原生 Hydro 比赛；本指南的 CCS 直播与名次变化针对原生 XCPC。
+本指南的 CCS 直播与名次变化适用于 HydroOJ 原生 XCPC 比赛。
 
 ### 8.3 安装生成器并启动 Recorder
 
-先在 Web 和 Recorder 的实际服务端环境配置 `REACTION_HYDRO_CCS_ORIGIN=https://hydro.example` 与 `REACTION_HYDRO_CCS_API_KEY`（与独立插件的未封榜读取密钥一致）。origin 不带路径，域路径来自考试设置；比赛必须在独立 CCS 允许清单内。详见 [配置说明](hydro-ccs.md#首次接入)。
+在本场 HydroOJ 浏览器考试的「HydroOJ 接入」中填写独立插件的未封榜读取密钥。Web 和 Recorder 使用本场配置的站点、域路径、比赛 ID 和密钥。其他 Hydro 原生比赛可通过环境变量配置。比赛必须在独立 CCS 允许清单内。详见 [配置说明](hydro-ccs.md#首次接入)。
 
 Windows 在仓库根目录运行：
 

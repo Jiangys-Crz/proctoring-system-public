@@ -1,12 +1,11 @@
 import { z } from 'zod';
 import { proctorSessionEndAt, requireContestSession } from '@/lib/client-contest';
-import { requestHydroContest } from '@/lib/hydro-contest';
 import { calculateLeaderboards } from '@/lib/leaderboards';
 import { admittedLeaderboardRequest } from '@/lib/heavy-read-admission';
 import { readContestLeaderboardData, calculateContestLeaderboard } from '@/lib/contest-leaderboard-data';
 import { isLocalContest } from '@/lib/local-contest';
 import { isPublicTestExam } from '@/lib/public-test';
-import { effectiveEnd, isScoreboardFrozen, isXcpcScoring } from '@/lib/contest-rules';
+import { effectiveEnd } from '@/lib/contest-rules';
 import { options, fail, ok, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 import { isRequestAdmissionError } from '@/lib/request-admission';
 
@@ -14,19 +13,6 @@ const LeaderboardQuerySchema = z.object({
   sessionId: z.string().min(1).max(191),
   timePoint: z.number().finite().min(0).max(8.64e15).optional()
 });
-
-type LeaderboardData = {
-  available: boolean;
-  rows: Array<{
-    rank: number;
-    username: string;
-    displayName: string;
-    score: number;
-    solved: number;
-    penalty: number;
-    problemScores: Array<number | null>;
-  }>;
-};
 
 async function leaderboard(request: Request) {
   try {
@@ -45,17 +31,7 @@ async function leaderboard(request: Request) {
       if (new Date() >= effectiveEnd(data.exam, authorized.session.candidate.startedAt || authorized.session.startedAt)) return ok({ available: false, rows: [] });
       return ok(calculateContestLeaderboard(data, input.timePoint));
     }
-    // Legacy Hydro summaries have neither submission timestamps nor our freeze
-    // boundary. Do not relay an unverifiable live aggregate during an XCPC
-    // freeze; local contests retain their pre-freeze results and pending cells.
-    if (isXcpcScoring(authorized.session.exam.contestRule) && isScoreboardFrozen(authorized.session.exam)) {
-      return ok({ available: false, frozen: true, rows: [] });
-    }
-    const result = await requestHydroContest<LeaderboardData>(
-      { ...authorized.session.exam, candidate: authorized.session.candidate },
-      `/api/proctor/contest/${authorized.session.exam.platformContestId}/leaderboard`
-    );
-    return ok(result);
+    return ok({ available: false, rows: [] });
   } catch (error) {
     if (error instanceof RequestParseError) return fail(error.message, 400, error.details);
     if (isRequestAdmissionError(error)) {

@@ -3,6 +3,7 @@
 #include "bridge.hpp"
 
 #include <optional>
+#include <vector>
 
 namespace proctor {
 
@@ -13,8 +14,13 @@ struct ContestResource {
 
 struct ContestPolicy {
     std::string platform, origin, host, basePath, contestId, clientOrigin, backendOrigin;
+    std::vector<std::string> externalLinks, blockedUrls;
 
     bool External() const;
+    void SetBrowserRules(const Json& policy);
+    bool IsBlocked(std::string_view url) const;
+    bool OpensReference(std::string_view url) const;
+    bool AllowsReferenceResource(std::string_view source, std::string_view url, std::string_view type, std::string_view method) const;
     std::string Home() const;
     bool Allows(std::string_view url, std::string_view type) const;
     ContestResource InspectResource(std::string_view url, std::string_view type, std::string_view method = {}) const;

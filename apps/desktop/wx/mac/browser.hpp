@@ -30,6 +30,7 @@ public:
     void SetVisible(bool visible);
     void Reset(bool resetLayout = true);
     void Resize();
+    bool ExamTabsOpen() const;
 
 private:
     void Scope(const Json& args, Bridge::Reply reply);
@@ -47,6 +48,8 @@ private:
     void InstallContestLogin(bool hydro, const Json& login, Bridge::Reply reply);
     void RenewContestCredentials(Bridge::Reply first = {});
     void StopContestCredentials(bool eraseCookies = true);
+    void UpdateBrowserRules(const Json& value, Bridge::Reply reply);
+    bool CanOpenExamPage(std::string_view url) const;
 
     wxWindow& frame_;
     NSView* parent_;
@@ -72,10 +75,11 @@ private:
     std::set<std::string> hosts_;
     Json geometry_;
     Json appliedGeometry_;
-    std::string lastUrl_;
-    std::uint64_t request_ = 0, generation_ = 0;
+    std::string lastUrl_, requestedPage_, referenceDocument_;
+    std::uint64_t request_ = 0, generation_ = 0, rulesRevision_ = 0;
     bool visible_ = false, attached_ = false, clearing_ = false, ready_ = false, browserAuthorized_ = false;
     bool draftScript_ = false;
+    bool examPageOpen_ = false;
     std::shared_ptr<int> alive_ = std::make_shared<int>();
 };
 

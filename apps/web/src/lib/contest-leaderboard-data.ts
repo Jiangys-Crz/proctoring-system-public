@@ -3,7 +3,7 @@ import { IGNORED_SUBMISSION_STATUS } from './contest-rules';
 import { calculateLeaderboards } from './leaderboards';
 import { admittedLeaderboardDataRead } from './heavy-read-admission';
 import { RequestAdmissionError } from './request-admission';
-import { digest } from './exam-federation-protocol';
+import { digest } from './json-digest';
 
 async function loadLeaderboardData(examId: string) {
   return prisma.$transaction(async tx => {
