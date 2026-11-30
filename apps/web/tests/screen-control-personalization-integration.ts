@@ -33,7 +33,7 @@ try {
   const outsider = await prisma.user.create({ data: { username: `${marker}-outsider`, role: 'ADMIN' } }); users.push(outsider.id);
   const newExam = async (contestType: 'INDIVIDUAL' | 'TEAM', teamAccountMode: 'MEMBER_ACCOUNTS' | 'TEAM_ACCOUNT' = 'MEMBER_ACCOUNTS') => {
     const exam = await prisma.exam.create({ data: {
-      name: `${contestType === 'TEAM' ? '团队赛' : '个人赛'}图片测试`, examCode: String(randomInt(1_000_000_000, 10_000_000_000)), createdById: owner.id,
+      name: `${contestType === 'TEAM' ? '团队赛' : '个人赛'}图片测试`, examCode: String(randomInt(1_000_000_000, 10_000_000_000)), createdById: owner.id, administrators: { create: { userId: owner.id } },
       startAt: new Date('2099-01-01'), latestStartAt: new Date('2099-01-01'), endAt: new Date('2099-01-02'), durationMinutes: 120,
       platform: 'HYDRO', platformBaseUrl: 'https://judge.invalid', platformContestId: marker,
       contestType, teamAccountMode, contestRule: 'XCPC', rules: '', requireMiniProgram: false, requireFrontCamera: false,

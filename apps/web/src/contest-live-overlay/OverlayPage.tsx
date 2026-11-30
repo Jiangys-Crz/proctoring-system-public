@@ -76,7 +76,7 @@ export default function OverlayPage({ examId, accessKey, preview, noStatus, scor
   const forced = params.get('forceVisualConfig');
   const store = useMemo(() => createOverlayStore(), [examId, accessKey, preview, scoreboardOnly]);
   const [scale, setScale] = useState(canvasScale);
-  const [notice, setNotice] = useState('Connecting to ICPC Live…');
+  const [notice, setNotice] = useState('Connecting to XCPC Live…');
   const [appearance, setAppearance] = useState<OverlayConfig | null>(null);
 
   useEffect(() => {
@@ -97,6 +97,10 @@ export default function OverlayPage({ examId, accessKey, preview, noStatus, scor
     let timer: ReturnType<typeof setTimeout> | undefined;
     let previous: Snapshot | undefined;
     let previousVisual: ContestLiveResponse['settings']['visualConfig'] | undefined;
+    let etag: string | null = null;
+    let latest: ContestLiveResponse | undefined;
+    let previousQueue: ContestLiveResponse['contest']['submissions'] = [];
+    let previousEnded: boolean | undefined;
     const overlayQueue = createOverlayQueue();
     updateStatus(store, WebsocketStatus.CONNECTING);
 
@@ -109,25 +113,33 @@ export default function OverlayPage({ examId, accessKey, preview, noStatus, scor
           cache: 'no-store',
           signal: controller.signal,
           referrerPolicy: 'no-referrer',
+          ...(etag && { headers: { 'if-none-match': etag } }),
         });
         if (stopped) return;
         if ([401, 403, 404, 409].includes(response.status)) {
           void store.dispatch(setWidgets([]));
           previous = undefined;
           previousVisual = undefined;
+          etag = null;
+          latest = undefined;
           setAppearance(null);
           overlayQueue.reset();
         }
-        const result = await response.json() as { ok: true; data: ContestLiveResponse } | { ok: false };
-        if (stopped) return;
-        if (!response.ok || !result.ok) {
+        const fresh = response.status !== 304;
+        if (fresh) {
+          const result = await response.json() as { ok: true; data: ContestLiveResponse } | { ok: false };
+          if (stopped) return;
+          latest = response.ok && result.ok ? result.data : undefined;
+          etag = latest ? response.headers.get('etag') : null;
+        }
+        if (!latest) {
           updateStatus(store, WebsocketStatus.DISCONNECTED);
           setNotice(response.status === 401 || response.status === 403
-            ? 'This live overlay is not available with the current access.'
-            : 'The live overlay is unavailable.');
+            ? 'This XCPC Live overlay is not available with the current access.'
+            : 'The XCPC Live overlay is unavailable.');
           return;
         }
-        const now = Date.now(), { settings, contest } = result.data;
+        const now = Date.now(), { settings, contest } = latest;
         const visual = settings.visualConfig ?? {};
         if (!isEqual(visual, previousVisual)) {
           const next = resolveBroadcastVisualConfig(visual, scene, forced);
@@ -146,12 +158,18 @@ export default function OverlayPage({ examId, accessKey, preview, noStatus, scor
         }
         const queue = scoreboardOnly ? [] : overlayQueue.select(contest,
           settings.analytics.visible ? settings.analytics.submissionId : null, now);
-        const current = makeOverlaySnapshot(result.data, now, scoreboardOnly, queue);
-        current.widgets = preserveWidgetOrder(current.widgets, previous?.widgets);
-        applySnapshot(store, current, previous);
-        previous = current;
-        updateStatus(store, result.data.contest.sourceError ? WebsocketStatus.DISCONNECTED : WebsocketStatus.CONNECTED);
-        setNotice(result.data.contest.sourceError ? 'Contest data is temporarily unavailable.' : '');
+        const ended = now >= Date.parse(contest.exam.endAt);
+        if (fresh || !previous || ended !== previousEnded || queue.length !== previousQueue.length
+          || queue.some((run, index) => run !== previousQueue[index])) {
+          const current = makeOverlaySnapshot(latest, now, scoreboardOnly, queue);
+          current.widgets = preserveWidgetOrder(current.widgets, previous?.widgets);
+          applySnapshot(store, current, previous);
+          previous = current;
+          previousQueue = queue;
+          previousEnded = ended;
+        }
+        updateStatus(store, contest.sourceError ? WebsocketStatus.DISCONNECTED : WebsocketStatus.CONNECTED);
+        setNotice(contest.sourceError ? 'Contest data is temporarily unavailable.' : '');
       } catch {
         if (stopped) return;
         updateStatus(store, WebsocketStatus.DISCONNECTED);

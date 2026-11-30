@@ -100,6 +100,8 @@ export interface RtmpFramePayload {
 }
 
 export interface ProctorApi {
+  rendererReady(launch: string): Promise<void>;
+  rendererStartFailed(launch: string): Promise<void>;
   saveRendererRecovery(value: RendererRecoveryState | null): Promise<void>;
   getRendererRecovery(): Promise<RendererRecoveryState | null>;
   rendererRecoveryComplete(): Promise<void>;
@@ -135,6 +137,9 @@ export interface ProctorApi {
   setContestScope(baseUrl: string, contestId: string, clientWebUrl?: string, platform?: string, backendOrigin?: string): Promise<void>;
   setExamBrowserPolicy(policy: unknown): Promise<void>;
   setExamBrowserOpen(open: boolean): Promise<void>;
+  resetExamBrowserLogin(): Promise<void>;
+  examBrowserPdfAvailable?(guestId: number): Promise<boolean>;
+  saveExamBrowserPdf?(guestId: number): Promise<void>;
   installNovaJudgeLogin(login: { loginUrl: string; cookie: { name: string; value: string } }): Promise<string>;
   installHydroBrowserLogin(login: unknown): Promise<string>;
   getNovaJudgeSubmitStatus(): Promise<NovaJudgeSubmitStatus>;
@@ -151,7 +156,7 @@ export interface ProctorApi {
   stopRtmpPipes(): Promise<void>;
   stopRtmpStreams(): Promise<void>;
   onRefreshShortcut(callback: () => void): () => void;
-  onExamBrowserAction(callback: (event: { action: string; url?: string; guestId?: number }) => void): () => void;
+  onExamBrowserAction(callback: (event: { action: string; url?: string; guestId?: number; observedUrl?: string }) => void): () => void;
 }
 
 export interface RendererRecoveryState {

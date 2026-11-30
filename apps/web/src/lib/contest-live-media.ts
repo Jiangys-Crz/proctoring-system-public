@@ -6,6 +6,7 @@ import { canPublishChannel } from './media-publish-access';
 import { publicContestLiveAccess } from './contest-live-access';
 import { isContestLiveSupported } from './contest-live-contract';
 import { readContestLiveRoster } from './contest-live-data';
+import { compareLiveRosterMembers, liveTeamName } from './contest-live-scoring';
 import { verifyContestLiveMediaToken } from './contest-live-media-token';
 import { contestLiveTeamSlotCount, readContestLiveConfig, type ContestLiveSettings } from './contest-live-settings';
 
@@ -33,15 +34,29 @@ export function canUseContestLiveMedia({ settings, obsKeyHash }: ReturnType<type
 
 export const contestLiveSessionStatuses = ['APPROVED', 'IN_EXAM', 'LOCKED', 'OFFLINE'] as const;
 
+const memberIdentity = { id: true, examNumber: true, memberOrder: true, teamName: true } as const;
 export async function allowContestLiveMediaSession(examId: string, teamId: string, sessionId: string, channel: string,
-  db: Pick<Prisma.TransactionClient, 'clientSession' | 'exam' | 'examRoom'> = prisma) {
+  db: Pick<Prisma.TransactionClient, 'clientSession' | 'candidate' | 'examRoom'> = prisma) {
   const session = await db.clientSession.findFirst({
     where: { id: sessionId, examId, revokedAt: null, desktopDeviceId: { not: null }, status: { in: [...contestLiveSessionStatuses] } },
-    select: { examId: true, candidateId: true, startedAt: true, status: true, revokedAt: true },
+    select: {
+      examId: true, candidateId: true, startedAt: true, status: true, revokedAt: true,
+      exam: { select: { platform: true, contestType: true, contestRule: true } },
+      candidate: { select: { ...memberIdentity, examId: true } },
+    },
   });
-  if (!session) return false;
-  const source = await readContestLiveRoster(examId, db);
-  return source?.roster.byCandidate.get(session.candidateId) === teamId && await canPublishChannel(session, channel, db);
+  if (!session || session.candidate.examId !== examId || !isContestLiveSupported(session.exam.platform, session.exam.contestRule)) return false;
+  const name = liveTeamName(session.exam, session.candidate);
+  let leaderId = session.candidate.id;
+  if (name) {
+    // The indexed lookup returns only a matching group. Recheck the exact
+    // spelling and use the same ordering as the scoreboard's JS grouping.
+    const group = (await db.candidate.findMany({ where: { examId, teamName: name }, select: memberIdentity }))
+      .filter(member => member.teamName === name);
+    if (!group.some(member => member.id === session.candidateId)) return false;
+    leaderId = group.reduce((first, member) => compareLiveRosterMembers(member, first) < 0 ? member : first).id;
+  }
+  return leaderId === teamId && await canPublishChannel(session, channel, db);
 }
 
 export async function allowContestLiveMediaGrant(examId: string, access: string, teamId: string, channel: string,
@@ -83,9 +98,14 @@ export async function removeContestLiveConnections(stale: { id: string; sessionI
   for (let offset = 0; offset < stale.length; offset += 8) {
     const results = await Promise.allSettled(stale.slice(offset, offset + 8).map(async connection => {
       await deleteLiveWebRtcResource(connection.id, connection.sessionId, connection.channel);
-      await prisma.contestLiveConnection.deleteMany({ where: { id: connection.id } });
+      return connection.id;
     }));
-    failed ||= results.some(result => result.status === 'rejected');
+    const disconnected = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []);
+    failed ||= disconnected.length !== results.length;
+    if (disconnected.length) {
+      try { await prisma.contestLiveConnection.deleteMany({ where: { id: { in: disconnected } } }); }
+      catch { failed = true; }
+    }
   }
   if (failed) throw new AuthError(failureMessage, 502);
 }

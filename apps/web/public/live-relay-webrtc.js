@@ -50,9 +50,6 @@ export function createRelayWebRtcReader({ url, video, onStatus }) {
     pc.onicecandidate = e => { if (active() && e.candidate) { pending.push(e.candidate); void flush(); } };
     pc.ontrack = e => {
       if (!active()) return;
-      // These are optional browser hints, not a reason to reject older browsers.
-      try { if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0; } catch {}
-      try { if ('playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0; } catch {}
       if (!media.getTracks().some(t => t.id === e.track.id)) media.addTrack(e.track);
       void video.play().catch(() => status('Click Play to watch the stream'));
     };

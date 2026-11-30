@@ -1,9 +1,17 @@
 import { createHash } from 'node:crypto';
+import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { Prisma } from '@prisma/client';
 import { prisma } from './db';
 import { deleteStoredObject } from './storage';
 import { StorageSettingsSchema, type StorageSettings } from './settings';
+import { canonicalMediaObjectKey, hasLegacyQaImageReference, referencedMediaObjects } from './media-object-references';
+import { createRequestAdmission } from './request-admission';
+import { desktopArtifactHasReferences, releaseDesktopArtifactQuota } from './desktop-release-quota';
+import { examCleanupIdentifier, examStorageFiles } from './exam-file-sweep';
+import { stopSessionLiveMedia, stopVoiceCallLiveMedia } from './session-live-media';
+import { liveChannels } from './media-read-token';
+import { removeLiveRecordingPath } from './media-recording-control';
 
 export const objectHash = (key: string) => createHash('sha256').update(key).digest('hex');
 export function deletionStorage(settings: StorageSettings): Prisma.InputJsonValue {
@@ -15,28 +23,88 @@ export function fileDeletionId(kind: string, key: string, storage: Prisma.InputJ
   return objectHash(`${kind}:${settings.provider}:${destination}:${key}`);
 }
 export async function queueFileDeletion(tx: Prisma.TransactionClient, data: {
-  kind: 'MEDIA' | 'INSTALLER'; examId?: string; objectPath: string; storage: Prisma.InputJsonValue; requestedById: string;
+  kind: 'MEDIA' | 'INSTALLER' | 'ORPHAN_MEDIA'; examId?: string; objectPath: string; storage: Prisma.InputJsonValue;
+  requestedById: string; notBefore?: Date;
 }, reactivate = false) {
   const id = fileDeletionId(data.kind, data.objectPath, data.storage);
-  await tx.fileDeletionJob.upsert({ where: { id }, create: { ...data, id, objectHash: objectHash(data.objectPath) }, update: reactivate ? { completedAt: null, claimUntil: null, lastError: null, nextAttemptAt: new Date(), storage: data.storage } : {} });
+  const { notBefore, ...record } = data;
+  await tx.fileDeletionJob.upsert({ where: { id }, create: { ...record, id, objectHash: objectHash(data.objectPath), nextAttemptAt: notBefore },
+    update: reactivate ? { completedAt: null, claimUntil: null, lastError: null, nextAttemptAt: notBefore || new Date(), storage: data.storage } : {} });
 }
-export async function mediaHasReferences(tx: Prisma.TransactionClient, key: string) {
-  const assetExam = /^reactions\/([a-zA-Z0-9_-]+)\/assets\//.exec(key)?.[1];
-  if (assetExam) {
-    if (assetExam === 'logo-library' && await tx.reactionLogo.count({ where: { objectPath: key } })) return true;
-    const config = await tx.reactionConfig.findUnique({ where: { examId: assetExam }, select: { presentation: true } });
-    // Exact JSON string membership also protects shared team/school logos.
-    if (config?.presentation && JSON.stringify(config.presentation).includes(JSON.stringify(key))) return true;
+export async function mediaHasReferences(db: Prisma.TransactionClient, value: string, settings?: StorageSettings) {
+  const key = canonicalMediaObjectKey(value, settings) ?? value;
+  if ((await referencedMediaObjects(db, [key], settings)).has(key)) return true;
+  return key.startsWith('qa/') && await hasLegacyQaImageReference(db, key);
+}
+
+type ExamCleanupKind = 'EXAM_SWEEP' | 'EXAM_SESSION' | 'EXAM_VOICE';
+export function examCleanupJob(kind: ExamCleanupKind, examId: string, target: string,
+  storage: Prisma.InputJsonValue, requestedById: string, nextAttemptAt: Date) {
+  const id = kind === 'EXAM_SWEEP' ? fileDeletionId(kind, target, storage) : objectHash(`${kind}:${examId}:${target}`);
+  // Older workers see the same outbox during a rollout. An incompatible
+  // envelope makes them retry the job rather than treating its ID as a file.
+  const payload = { provider: 'EXAM_CLEANUP_V1', settings: storage };
+  return { kind, id, examId, objectPath: target, objectHash: objectHash(target),
+    storage: payload, requestedById, nextAttemptAt };
+}
+
+async function processExamCleanup(kind: ExamCleanupKind, examId: string, target: string, stored: Prisma.JsonValue, requestedById: string) {
+  if (!examCleanupIdentifier.test(examId) || !examCleanupIdentifier.test(target)) throw new Error('考试清理目标无效');
+  const payload = stored && typeof stored === 'object' && !Array.isArray(stored) ? stored.settings : undefined;
+  // A delayed retry must not touch a recreated record.
+  if (await prisma.exam.count({ where: { id: examId } })) return;
+  if (kind === 'EXAM_SESSION') {
+    if (await prisma.clientSession.count({ where: { id: target } })) return;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) || payload.rechecked !== true) {
+      await stopSessionLiveMedia([target]);
+    }
+    const spool = process.env.LIVE_RECORDING_DIR;
+    if (spool && path.isAbsolute(spool)) {
+      await Promise.all(liveChannels.map(async channel => {
+        await removeLiveRecordingPath(target, channel);
+        await rm(path.join(spool, 'live', `${target}_${channel}`), { recursive: true, force: true });
+      }));
+    }
+    return;
   }
-  return Boolean(await tx.mediaSegment.count({ where: { objectPath: key, deletedAt: null } })
-    || await tx.reaction.count({ where: { OR: [{cameraPath:key},{desktopPath:key},{metadataPath:key},{reactionPath:key}] } })
-    || await tx.reactionSegment.count({ where: { segment: {objectPath:key} } })
-    || await tx.alert.count({ where: { evidencePath: key, evidenceDeletedAt: null } })
-    || await tx.loginRequest.count({ where: { OR: [{ identityPhotoPath: key }, { roomVideoPath: key }] } })
-    || await tx.voiceMessage.count({ where: { objectPath: key } })
-    || await tx.liveFrame.count({ where: { objectPath: key } })
-    || await tx.screenControlImage.count({ where: { objectPath: key } }));
+  if (kind === 'EXAM_VOICE') {
+    if (!await prisma.voiceCall.count({ where: { id: target } })) await stopVoiceCallLiveMedia([target]);
+    return;
+  }
+  if (target !== examId) throw new Error('考试清理目标无效');
+  const settings = StorageSettingsSchema.parse(payload);
+  const storage = deletionStorage(settings);
+  const keys: string[] = [];
+  async function enqueue() {
+    const batch = keys.splice(0);
+    const referred = await referencedMediaObjects(prisma, batch, settings);
+    const rows = [];
+    for (const key of batch) {
+      if (referred.has(key) || key.startsWith('qa/') && await hasLegacyQaImageReference(prisma, key)) continue;
+      const kind = 'ORPHAN_MEDIA';
+      rows.push({ kind, id: fileDeletionId(kind, key, storage), examId, objectPath: key, objectHash: objectHash(key), storage, requestedById });
+    }
+    if (rows.length) {
+      const created = await prisma.fileDeletionJob.createMany({ data: rows, skipDuplicates: true });
+      if (created.count < rows.length) await prisma.fileDeletionJob.updateMany({
+        where: { id: { in: rows.map(row => row.id) }, completedAt: { not: null } },
+        data: { completedAt: null, claimUntil: null, nextAttemptAt: new Date(), lastError: null },
+      });
+    }
+  }
+  for await (const key of examStorageFiles(examId, settings)) {
+    keys.push(key);
+    if (keys.length === 100) await enqueue();
+  }
+  if (keys.length) await enqueue();
 }
+
+const state = globalThis as typeof globalThis & {
+  deletionTimer?: ReturnType<typeof setInterval>;
+  deletionBusy?: boolean;
+  fileDeletionAdmission?: ReturnType<typeof createRequestAdmission>;
+};
+const acquireDeletion = state.fileDeletionAdmission ??= createRequestAdmission(6, 64, 2_000);
 
 /** DB state and outbox commit together; physical deletion is idempotent and retried.
  * No filesystem operation occurs in a business transaction that might roll back.
@@ -46,27 +114,44 @@ export async function processFileDeletions(filter: Prisma.FileDeletionJobWhereIn
   const jobs = await prisma.fileDeletionJob.findMany({ where: {
     AND: [filter, { completedAt: null, nextAttemptAt: { lte: now }, OR: [{ claimUntil: null }, { claimUntil: { lt: now } }] }]
   }, orderBy: { createdAt: 'asc' }, take: limit });
-  for (const job of jobs) {
-    const claimUntil = new Date(Date.now() + 60_000);
-    const claimed = await prisma.fileDeletionJob.updateMany({ where: { id: job.id, completedAt: null,
-      OR: [{ claimUntil: null }, { claimUntil: { lt: now } }] }, data: { claimUntil, attempts: { increment: 1 } } });
-    if (!claimed.count) continue;
-    try {
-      if (job.kind === 'MEDIA' && await mediaHasReferences(prisma, job.objectPath)) throw new Error('文件仍被其他记录引用，等待后续清理');
-      await deleteStoredObject(job.objectPath, StorageSettingsSchema.parse(job.storage));
-      await prisma.fileDeletionJob.updateMany({ where: { id: job.id, claimUntil }, data: {
-        completedAt: new Date(), claimUntil: null, lastError: null
-      } });
-    } catch (error) {
-      await prisma.fileDeletionJob.updateMany({ where: { id: job.id, claimUntil }, data: {
-        claimUntil: null, lastError: (error instanceof Error ? error.message : '文件清理失败').slice(0, 2000),
-        nextAttemptAt: new Date(Date.now() + Math.min(3600_000, 30_000 * 2 ** Math.min(job.attempts, 7)))
-      } });
-    }
+  for (let offset = 0; offset < jobs.length; offset += 6) {
+    await Promise.all(jobs.slice(offset, offset + 6).map(async job => {
+      const release = await acquireDeletion().catch(() => null);
+      if (!release) return;
+      try {
+        const claimUntil = new Date(Date.now() + 60_000);
+        const claimed = await prisma.fileDeletionJob.updateMany({ where: { id: job.id, completedAt: null, nextAttemptAt: { lte: now },
+          OR: [{ claimUntil: null }, { claimUntil: { lt: now } }] }, data: { claimUntil, attempts: { increment: 1 } } });
+        if (!claimed.count) return;
+        try {
+          if (job.kind === 'EXAM_SWEEP' || job.kind === 'EXAM_SESSION' || job.kind === 'EXAM_VOICE') {
+            if (!job.examId) throw new Error('考试清理目标无效');
+            await processExamCleanup(job.kind, job.examId, job.objectPath, job.storage, job.requestedById);
+          } else {
+            const settings = StorageSettingsSchema.parse(job.storage);
+            const referenced = job.kind === 'INSTALLER' ? await desktopArtifactHasReferences(job.objectPath)
+              : await mediaHasReferences(prisma, job.objectPath, settings);
+            if (referenced && job.kind !== 'ORPHAN_MEDIA') throw new Error('文件仍被其他记录引用，等待后续清理');
+            if (!referenced) {
+              await deleteStoredObject(job.objectPath, settings);
+              if (job.kind === 'INSTALLER') await releaseDesktopArtifactQuota(job.objectPath);
+            }
+          }
+          await prisma.fileDeletionJob.updateMany({ where: { id: job.id, claimUntil }, data: {
+            completedAt: new Date(), claimUntil: null, lastError: null
+          } });
+        } catch (error) {
+          await prisma.fileDeletionJob.updateMany({ where: { id: job.id, claimUntil }, data: {
+            claimUntil: null, lastError: (error instanceof Error ? error.message : '文件清理失败').slice(0, 2000),
+            nextAttemptAt: new Date(Date.now() + Math.min(3600_000, 30_000 * 2 ** Math.min(job.attempts, 7)))
+          } });
+        }
+      } finally { release(); }
+    }));
   }
   return jobs.length;
 }
-const state = globalThis as typeof globalThis & { deletionTimer?: ReturnType<typeof setInterval>; deletionBusy?: boolean };
+
 export function startFileDeletionWorker() {
   if (state.deletionTimer) return;
   const run = async () => {

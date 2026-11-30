@@ -16,7 +16,7 @@ try {
   const owner = await prisma.user.create({ data: { username: marker, role: 'ADMIN' } }); userId = owner.id;
   const now = Date.now();
   const exam = await prisma.exam.create({ data: {
-    name: '异常提醒回归测试', createdById: userId, examCode: String(randomInt(1_000_000_000, 10_000_000_000)),
+    name: '异常提醒回归测试', createdById: userId, administrators: { create: { userId } }, examCode: String(randomInt(1_000_000_000, 10_000_000_000)),
     startAt: new Date(now - 600_000), latestStartAt: new Date(now), endAt: new Date(now + 3_600_000), durationMinutes: 60,
     platform: 'HYDRO', platformBaseUrl: 'https://judge.invalid', platformContestId: marker,
     contestType: 'INDIVIDUAL', contestRule: 'XCPC', rules: '', requireMiniProgram: false, requireFrontCamera: false,

@@ -55,7 +55,12 @@ async function handlePost(request: Request) {
     if (!room?.requireSecondCamera) throw new LoginFlowError('该考室无需第二机位材料', 409);
     const token = randomBytes(32).toString('base64url');
     const expiresAt = new Date(Math.min(pair.expiresAt.getTime(), Date.now() + 10 * 60_000));
-    await prisma.materialUploadGrant.create({ data: { tokenHash: hashUploadTicket(token), examId, candidateId, pairingId: pair.id, deviceId: input.miniProgramDeviceId, memberStudentId, memberName, expiresAt } });
+    await prisma.$transaction(async tx => {
+      const exams = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM Exam WHERE id = ${examId} FOR SHARE`;
+      if (!exams.length) throw new LoginFlowError('考试不存在', 404);
+      await tx.materialUploadGrant.create({ data: { tokenHash: hashUploadTicket(token), examId, candidateId,
+        pairingId: pair.id, deviceId: input.miniProgramDeviceId, memberStudentId, memberName, expiresAt } });
+    });
     return ok({ uploadTicket: token, expiresAt, candidateId }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     if (error instanceof RequestParseError) return fail('材料上传参数不完整', 400);

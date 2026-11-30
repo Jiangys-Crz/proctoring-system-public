@@ -3,6 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from './db';
 import { mediaApiToken } from './media-api-auth';
 import { liveChannels, mediaStreamPath, type LiveChannel } from './media-read-token';
+import { voiceStreamPath } from './voice-call-token';
 
 // The path APIs describe already attached readers and sources. WebRTC's
 // session list also includes peers still waiting for ICE or the first track.
@@ -48,18 +49,16 @@ async function mediaPage(response: Response) {
   return pageShape.parse(JSON.parse(Buffer.concat(parts, bytes).toString('utf8')));
 }
 
+type StopRequest = { paths: ReadonlySet<string>; resolve: () => void; reject: (error: unknown) => void };
+type StopBatch = { origin: string; token: string; paths: Set<string>; requests: StopRequest[]; timer: ReturnType<typeof setTimeout> };
+
 export function createSessionLiveMediaStopper(options: { fetch: typeof fetch; base: () => string; token: () => string }) {
-  return async function stop(paths: ReadonlySet<string>) {
-    if (!paths.size) return;
-    const base = new URL(options.base());
-    if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.pathname !== '/' || base.search || base.hash) {
-      throw new Error('媒体管理地址无效');
-    }
-    // Both inventory and teardown share one deadline. Desktop reattachment
-    // waits for this operation before issuing replacement credentials.
+  let pending: StopBatch | undefined;
+  async function closeBatch({ origin, token, paths }: StopBatch) {
+    // Only callers enrolled before the scan share it. A later revocation needs
+    // a fresh inventory that includes peers attached while this one was running.
     const signal = AbortSignal.timeout(5000);
-    const token = options.token();
-    const request = (path: string, method = 'GET') => options.fetch(base.origin + path, {
+    const request = (path: string, method = 'GET') => options.fetch(origin + path, {
       method, signal, redirect: 'error', cache: 'no-store', headers: { authorization: `Bearer ${token}` },
     });
     async function list(endpoint: string, accept: (item: unknown) => void, optional = false) {
@@ -75,40 +74,90 @@ export function createSessionLiveMediaStopper(options: { fetch: typeof fetch; ba
         if (page + 1 >= parsed.pageCount) return;
       }
     }
-    const targets = new Map<string, Connection>();
-    function add(type: string, id: string) {
+
+    const failures = new Map<string, unknown>();
+    const targets = new Map<string, Connection & { paths: Set<string> }>();
+    function add(path: string, type: string, id: string) {
       if (!Object.hasOwn(protocols, type)) return;
       if (!uuid.test(id)) throw new Error('媒体服务返回无效的监控连接编号');
-      const key = type as Protocol;
-      targets.set(`${key}:${id.toLowerCase()}`, { type: key, id });
+      const protocol = type as Protocol;
+      const key = `${protocol}:${id.toLowerCase()}`;
+      const current = targets.get(key);
+      if (current) current.paths.add(path);
+      else targets.set(key, { type: protocol, id, paths: new Set([path]) });
+    }
+    function selected(field: 'name' | 'path', accept: (item: unknown, path: string) => void) {
+      return (item: unknown) => {
+        if (!item || typeof item !== 'object' || !(field in item)) return;
+        const path = (item as Record<string, unknown>)[field];
+        if (typeof path !== 'string' || !paths.has(path)) return;
+        try { accept(item, path); }
+        catch (error) { failures.set(path, error); }
+      };
     }
     const results = await Promise.allSettled([
-      list('paths', item => {
-        if (!item || typeof item !== 'object' || !('name' in item) || typeof item.name !== 'string' || !paths.has(item.name)) return;
+      list('paths', selected('name', (item, name) => {
         const path = pathRow.parse(item);
-        if (path.source) add(path.source.type, path.source.id);
-        for (const reader of path.readers ?? []) add(reader.type, reader.id);
-      }),
-      ...Object.entries(protocols).map(([protocol, endpoint]) => list(endpoint, item => {
-        if (!item || typeof item !== 'object' || !('path' in item) || typeof item.path !== 'string' || !paths.has(item.path)) return;
-        add(protocol, sessionRow.parse(item).id);
-      }, true)),
+        if (path.source) add(name, path.source.type, path.source.id);
+        for (const reader of path.readers ?? []) add(name, reader.type, reader.id);
+      })),
+      ...Object.entries(protocols).map(([protocol, endpoint]) =>
+        list(endpoint, selected('path', (item, path) => add(path, protocol, sessionRow.parse(item).id)), true)),
     ]);
-    let failure = results.find(result => result.status === 'rejected')?.reason as unknown;
     const connections = [...targets.values()];
     for (let offset = 0; offset < connections.length; offset += 16) {
-      const closed = await Promise.allSettled(connections.slice(offset, offset + 16).map(async ({ type, id }) => {
-        const response = await request(`/v3/${protocols[type]}/kick/${id}`, 'POST');
-        await response.body?.cancel();
-        if (!response.ok && response.status !== 404) throw new Error('媒体服务拒绝断开监控连接');
+      await Promise.all(connections.slice(offset, offset + 16).map(async ({ type, id, paths }) => {
+        try {
+          const response = await request(`/v3/${protocols[type]}/kick/${id}`, 'POST');
+          await response.body?.cancel();
+          if (!response.ok && response.status !== 404) throw new Error('媒体服务拒绝断开监控连接');
+        } catch (error) {
+          for (const path of paths) failures.set(path, error);
+        }
       }));
-      failure ??= closed.find(result => result.status === 'rejected')?.reason;
     }
-    if (failure) throw failure;
+    const incompleteInventory = results.find(result => result.status === 'rejected');
+    if (incompleteInventory) throw incompleteInventory.reason;
+    return failures;
+  }
+
+  function flush(batch: StopBatch) {
+    if (pending === batch) pending = undefined;
+    clearTimeout(batch.timer);
+    void closeBatch(batch).then(failures => {
+      for (const request of batch.requests) {
+        const failedPath = [...request.paths].find(path => failures.has(path));
+        if (failedPath) request.reject(failures.get(failedPath));
+        else request.resolve();
+      }
+    }, error => { for (const request of batch.requests) request.reject(error); });
+  }
+
+  return async function stop(paths: ReadonlySet<string>) {
+    if (!paths.size) return;
+    const base = new URL(options.base());
+    if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.pathname !== '/' || base.search || base.hash) {
+      throw new Error('媒体管理地址无效');
+    }
+    const token = options.token();
+    if (pending && (pending.origin !== base.origin || pending.token !== token ||
+      pending.requests.length >= 64 || pending.paths.size + paths.size > 600)) flush(pending);
+    return new Promise<void>((resolve, reject) => {
+      if (!pending) {
+        const batch: StopBatch = {
+          origin: base.origin, token, paths: new Set(), requests: [],
+          timer: setTimeout(() => flush(batch), 10),
+        };
+        pending = batch;
+      }
+      pending.requests.push({ paths: new Set(paths), resolve, reject });
+      for (const path of paths) pending.paths.add(path);
+    });
   };
 }
 
-const stopStreams = createSessionLiveMediaStopper({
+const runtime = globalThis as typeof globalThis & { stopSessionMediaStreams?: ReturnType<typeof createSessionLiveMediaStopper> };
+const stopStreams = runtime.stopSessionMediaStreams ??= createSessionLiveMediaStopper({
   fetch: (...args) => fetch(...args),
   base: () => process.env.MEDIA_API_INTERNAL_BASE || 'http://127.0.0.1:9997',
   token: mediaApiToken,
@@ -127,4 +176,11 @@ export async function stopSessionLiveMedia(sessionIds: readonly string[], channe
     db.liveWebRtcConnection.deleteMany({ where }),
     db.contestLiveConnection.deleteMany({ where }),
   ]);
+}
+
+/** Reuse the exact path scanner for both sides of a deleted exam's voice call. */
+export function stopVoiceCallLiveMedia(callIds: readonly string[]) {
+  const paths = new Set(callIds.flatMap(id => (['ADMIN', 'DESKTOP'] as const)
+    .map(side => voiceStreamPath(id, side, 'publish').slice(1))));
+  return stopStreams(paths);
 }

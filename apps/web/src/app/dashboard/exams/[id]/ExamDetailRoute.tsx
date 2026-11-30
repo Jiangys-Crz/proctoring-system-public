@@ -1,6 +1,6 @@
 import { ExamDetailClient } from '@/components/ExamDetailClient';
 import { getCurrentUser } from '@/lib/auth';
-import { canManageExam } from '@/lib/permissions';
+import { getExamAccess } from '@/lib/permissions';
 import { redirect } from 'next/navigation';
 
 type DetailRoute = 'status' | 'login' | 'login-restrictions' | 'qa' | 'print' | 'monitor' | 'screen' | 'settings';
@@ -17,7 +17,8 @@ export async function ExamDetailRoute({
 }) {
   const user = await getCurrentUser();
   if (!user) redirect('/login');
-  const canManage = await canManageExam(user, id);
-  if ((tab === 'settings' || tab === 'screen') && !canManage) redirect(`/dashboard/exams/${id}`);
-  return <ExamDetailClient examId={id} canManage={canManage} initialTab={tab} initialSettingsTab={settingsTab} />;
+  const { accessible, manageable } = await getExamAccess(user, id);
+  if (!accessible) redirect('/dashboard/exams');
+  if ((tab === 'settings' || tab === 'screen') && !manageable) redirect(`/dashboard/exams/${encodeURIComponent(id)}/status`);
+  return <ExamDetailClient examId={id} canManage={manageable} initialTab={tab} initialSettingsTab={settingsTab} />;
 }

@@ -36,7 +36,6 @@ test('Windows 7 reduces software encoding work without reducing screen resolutio
   assert.equal(parameters[0].degradationPreference, 'maintain-resolution');
   assert.equal(vm.runInContext('captureProfile.width', context), 1920);
   assert.equal(vm.runInContext('captureProfile.height', context), 1080);
-  assert.equal(vm.runInContext('captureProfile.recordingFrameRate', context), 10);
 });
 
 test('older sender rejecting degradation preference still receives bitrate and frame limits', async () => {

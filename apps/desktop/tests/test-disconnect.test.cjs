@@ -11,7 +11,7 @@ function harness(api) {
   const element = id => { if (!elements.has(id)) elements.set(id, {}); return elements.get(id); };
   const context = vm.createContext({ state, $: element,
     api: async (path, options) => { calls.push({ path, body: JSON.parse(options.body) }); return api(); },
-    stopMonitoringTimers() {}, stopRecorders: async () => {}, stopRtmpStreams: async () => {},
+    stopMonitoringTimers() {}, stopRtmpStreams: async () => {},
     resetWaitingLogin: async () => { state.session = null; state.sessionToken = ''; },
     showPair: async pair => { element('pairQr').src = `qr:${pair.pairCode}`; },
     startSubmittedMonitoring: async session => restored.push(session.id),

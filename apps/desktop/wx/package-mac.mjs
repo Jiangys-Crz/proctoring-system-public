@@ -75,8 +75,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (process.platform !== 'darwin' || !['all', 'arm64', 'x64'].includes(target)) {
     throw new Error('请在 macOS 上打包，架构参数为 all、arm64 或 x64');
   }
-  const channel = process.env.PROCTOR_BUILD_CHANNEL || 'unified';
-  if (!['unified', 'public', 'intranet'].includes(channel)) throw new Error('无效的客户端发布渠道');
+  const channel = 'public';
   for (const arch of target === 'all' ? ['arm64', 'x64'] : [target]) {
     run(process.execPath, ['scripts/prepare-mac-ffmpeg.mjs', arch]);
     run(process.execPath, ['wx/mac/prepare-mac-legacy-runtime.mjs', arch]);

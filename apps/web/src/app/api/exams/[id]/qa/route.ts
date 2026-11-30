@@ -4,9 +4,11 @@ import { publicQuestionAnnouncement } from '@/lib/public-question-announcement';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { AuthError, requireUser } from '@/lib/auth';
-import { canAccessCandidate, canAccessExam, candidateRoomScope, canManageExam } from '@/lib/permissions';
+import { canAccessCandidate, candidateRoomScope, canManageExam, getExamAccess } from '@/lib/permissions';
 import { fail, ok, options, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 import { settleReads } from '@/lib/request-admission';
+import { attachQaImages, hasQaImageDraftLinks } from '@/lib/qa-image-assets';
+import type { Prisma } from '@prisma/client';
 
 const ActionSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('reply'), questionId: z.string().min(1), content: z.string().trim().min(1).max(10000) }),
@@ -18,8 +20,8 @@ async function getQa(_request: Request, context: { params: Promise<{ id: string 
   try {
     const user = await requireUser();
     const { id } = await context.params;
-    if (!(await canAccessExam(user, id))) return fail('无权查看该考试答疑', 403);
-    const manageable = await canManageExam(user, id);
+    const { accessible, manageable } = await getExamAccess(user, id);
+    if (!accessible) return fail('无权查看该考试答疑', 403);
     const candidateScope = manageable ? { examId: id } : candidateRoomScope(id, user.id);
     const [questions, announcements, candidates] = await settleReads([
       prisma.examQuestion.findMany({
@@ -46,7 +48,7 @@ async function getQa(_request: Request, context: { params: Promise<{ id: string 
         orderBy: { examNumber: 'asc' }
       })
     ]);
-    return ok(qaContentDto({ questions: questions.map(question => ({ ...question, messages: qaMessagesForRead(question) })), announcements, candidates }));
+    return ok(qaContentDto({ questions: questions.map(question => ({ ...question, messages: qaMessagesForRead(question) })), announcements, candidates, canManage: manageable }));
   } catch (error) {
     if (error instanceof AuthError) return fail(error.message, error.status);
     return fail(toErrorMessage(error), 500);
@@ -57,32 +59,40 @@ async function postQa(request: Request, context: { params: Promise<{ id: string 
   try {
     const user = await requireUser(request);
     const { id } = await context.params;
-    if (!(await canAccessExam(user, id))) return fail('无权处理该考试答疑', 403);
+    const { accessible, manageable } = await getExamAccess(user, id);
+    if (!accessible) return fail('无权处理该考试答疑', 403);
     const input = await parseBody(request, ActionSchema, 65536);
     if (input.action === 'announce') {
-      if (!input.candidateId && !(await canManageExam(user, id))) return fail('只有考试管理员可以向全体考生发布公告，请选择负责考室的考生', 403);
+      if (!input.candidateId && !manageable) return fail('只有考试管理员可以向全体考生发布公告，请选择负责考室的考生', 403);
       if (input.candidateId) {
         const candidate = await prisma.candidate.findFirst({ where: { id: input.candidateId, examId: id } });
         if (!candidate) return fail('目标考生不存在', 404);
-        if (!(await canManageExam(user, id)) && !(await canAccessCandidate(user, candidate.id))) return fail('无权向该考生发布公告', 403);
+        if (!manageable && !(await canAccessCandidate(user, candidate.id))) return fail('无权向该考生发布公告', 403);
       }
-      const announcement = await prisma.examAnnouncement.create({
+      const create = (db: Pick<Prisma.TransactionClient, 'examAnnouncement'>) => db.examAnnouncement.create({
         data: { examId: id, candidateId: input.candidateId || null, deliveredAt: new Date(), content: input.content, createdById: user.id, creatorLabel: qaAuthorLabel(user) },
         include: {
           createdBy: { select: { id: true, realName: true, nickname: true, username: true } },
           candidate: { select: { id: true, examNumber: true, name: true, teamName: true } }
         }
       });
+      const announcement = hasQaImageDraftLinks(input.content) ? await prisma.$transaction(async tx => {
+        await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${id} FOR SHARE`;
+        await attachQaImages(tx, { examId: id, uploaderScope: `admin:${user.id}` }, input.content);
+        return create(tx);
+      }, { isolationLevel: 'ReadCommitted' }) : await create(prisma);
       return ok(qaContentDto(announcement), { status: 201 });
     }
+    if (input.action === 'publish' && !manageable) return fail('只有考试管理员可以公开答疑', 403);
     const question = await prisma.examQuestion.findFirst({ where: { id: input.questionId, examId: id }, select: { id: true, candidateId: true } });
     if (!question) return fail('提问不存在', 404);
-    if (!(await canManageExam(user, id)) && !(await canAccessCandidate(user, question.candidateId))) return fail('无权回复该考生', 403);
+    if (!manageable && !(await canAccessCandidate(user, question.candidateId))) return fail('无权回复该考生', 403);
     const updated = await qaQuestionTransaction(question.id, async tx => {
       const current = await tx.examQuestion.findUnique({ where: { id: question.id } });
       requireQuestionExam(current, id);
       await ensureQuestionMessages(tx, question.id);
       if (input.action === 'publish') {
+        if (!await canManageExam(user, id, tx)) throw new AuthError('只有考试管理员可以公开答疑', 403);
         if (current!.isPublished !== input.published || (input.published && !current!.publicationId)) {
           const publicationId = nextPublicationId(input.published);
           const fresh = await tx.examQuestion.update({ where: { id: question.id }, data: { isPublished: input.published, publicationId } });
@@ -94,6 +104,7 @@ async function postQa(request: Request, context: { params: Promise<{ id: string 
           }
         }
       } else {
+        await attachQaImages(tx, { examId: id, uploaderScope: `admin:${user.id}` }, input.content);
         await appendQuestionMessage(tx, question.id, { sender: 'ADMIN', content: input.content, createdById: user.id, creatorLabel: qaAuthorLabel(user) });
         await refreshQuestionSummary(tx, question.id);
       }

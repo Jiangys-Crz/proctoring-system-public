@@ -40,7 +40,7 @@ app.whenReady().then(async () => {
         const receiver = new RTCPeerConnection({ iceServers: [] });
         try {
           const transceiver = sender.addTransceiver(track, { direction: 'sendonly', streams: [stream], sendEncodings: [whipEncoding(channel)] });
-          window.proctorPreferH264(transceiver);
+          window.proctorPreferRecordableVideo(transceiver);
           await configureWhipSender(transceiver.sender, channel);
           const beforeOffer = transceiver.sender.getParameters();
           await sender.setLocalDescription(await sender.createOffer()); await gather(sender);

@@ -32,7 +32,7 @@ export function ContestEventFeedSettings() {
     try {
       setSaved(await api<ContestFeedSettingsStatus>(endpoint, { method: 'PUT', body: JSON.stringify(body) }));
       form.reset();
-      setMessage(remove ? '已移除 NovaJudge 后台凭据' : '已保存，直播和大屏会在下一次读取时使用该凭据');
+      setMessage(remove ? '已移除 NovaJudge 后台凭据' : '已保存，XCPC Live 和 XCPC 大屏会在下一次读取时使用该凭据');
     } catch (reason) {
       setError(true);
       setMessage(reason instanceof Error ? reason.message : '保存失败');

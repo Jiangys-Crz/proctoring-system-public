@@ -110,7 +110,7 @@ test('sharing a lookup never shares a channel decision or bypasses current room 
   } finally { prisma.$queryRaw = originalQuery; }
 });
 
-test('different viewers, roles and sessions never reuse another authorization query', async () => {
+test('lookup sharing uses the viewer and session while the current role comes from SQL', async () => {
   const originalQuery = prisma.$queryRaw;
   let lookups = 0;
   prisma.$queryRaw = (async () => { lookups++; return [accessRow()]; }) as unknown as typeof originalQuery;
@@ -118,10 +118,10 @@ test('different viewers, roles and sessions never reuse another authorization qu
     await Promise.all([
       authorizeMediaRead(viewer, 'session', 'DESKTOP_SCREEN'),
       authorizeMediaRead({ ...viewer, id: 'other' }, 'session', 'DESKTOP_SCREEN'),
-      authorizeMediaRead({ ...viewer, role: 'SUPER_ADMIN' }, 'session', 'DESKTOP_SCREEN'),
+      authorizeMediaRead({ id: viewer.id }, 'session', 'DESKTOP_SCREEN'),
       authorizeMediaRead(viewer, 'other-session', 'DESKTOP_SCREEN')
     ]);
-    assert.equal(lookups, 4);
+    assert.equal(lookups, 3);
   } finally { prisma.$queryRaw = originalQuery; }
 });
 
@@ -137,13 +137,17 @@ test('ended live streams deny reading while allowing an authorized viewer to clo
 test('invalid parameters fail before accessing the database and missing sessions remain 404', async () => {
   const originalQuery = prisma.$queryRaw;
   let lookups = 0;
-  prisma.$queryRaw = (async () => { lookups++; return []; }) as unknown as typeof originalQuery;
+  prisma.$queryRaw = (async () => {
+    lookups++;
+    return lookups === 1 ? [accessRow({ candidateId: null, examId: null })] : [];
+  }) as unknown as typeof originalQuery;
   try {
     await assert.rejects(authorizeMediaRead(viewer, '../session', 'DESKTOP_SCREEN'), { status: 400 });
     await assert.rejects(authorizeMediaRead(viewer, 'session', 'OTHER'), { status: 400 });
     assert.equal(lookups, 0);
     await assert.rejects(authorizeMediaRead(viewer, 'missing', 'DESKTOP_SCREEN'), { status: 404 });
     assert.equal(lookups, 1);
+    await assert.rejects(authorizeMediaRead(viewer, 'session', 'DESKTOP_SCREEN'), { status: 401 });
   } finally { prisma.$queryRaw = originalQuery; }
 });
 

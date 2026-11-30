@@ -25,7 +25,7 @@ async function check(test: string, action: () => Promise<unknown>) {
 try {
   await fs.mkdir(output, { recursive: true });
   const owner = await prisma.user.create({ data: { username: 'appearance-ui-' + randomBytes(6).toString('hex'), role: 'ADMIN' } }); userId = owner.id;
-  const exam = await prisma.exam.create({ data: { examCode: String(randomInt(1_000_000_000, 10_000_000_000)), name: 'Reaction 背景预览验收（隔离）', startAt: new Date(), latestStartAt: new Date(Date.now() + 3600000), endAt: new Date(Date.now() + 3600000), durationMinutes: 60, platform: 'NOVAJUDGE', platformBaseUrl: 'http://127.0.0.1:3001', platformContestId: 'appearance-ui-not-connected', contestType: 'TEAM', rules: 'Synthetic UI fixture', createdById: owner.id } }); examId = exam.id;
+  const exam = await prisma.exam.create({ data: { examCode: String(randomInt(1_000_000_000, 10_000_000_000)), name: 'Reaction 背景预览验收（隔离）', startAt: new Date(), latestStartAt: new Date(Date.now() + 3600000), endAt: new Date(Date.now() + 3600000), durationMinutes: 60, platform: 'NOVAJUDGE', platformBaseUrl: 'http://127.0.0.1:3001', platformContestId: 'appearance-ui-not-connected', contestType: 'TEAM', rules: 'Synthetic UI fixture', createdById: owner.id, administrators: { create: { userId: owner.id } } } }); examId = exam.id;
   await prisma.candidate.create({ data: { examId, examNumber: 'preview_team', name: '背景预览测试队伍', teamName: '背景预览测试队伍', school: '隔离界面测试组织', password: randomBytes(32).toString('hex'), seatNo: '1' } });
   const endpoint = base + '/api/exams/' + examId + '/reactions';
   const cookie = 'cwnupaa_proctor_session=' + createSessionToken(owner);

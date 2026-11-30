@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { contestLiveSettingsPatchSchema } from './contest-live-settings';
 
 export const contestLiveSceneSchema = contestLiveSettingsPatchSchema.omit({
-  publicEnabled: true, publicMediaEnabled: true, freeze: true, teamNameTemplate: true, visualConfig: true,
+  publicEnabled: true, publicMediaEnabled: true, freeze: true, teamNameTemplate: true, visualConfig: true, medals: true,
 });
 export const contestLiveSceneNameSchema = z.string().trim().min(1).max(60);
 export const contestLiveSceneIdSchema = z.string().uuid();

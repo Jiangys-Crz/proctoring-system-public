@@ -57,7 +57,8 @@ async function post(handler: (request: Request) => Promise<Response>, body: obje
 }
 async function newPair() {
   return prisma.pairingSession.create({ data: { pairCode: String(randomInt(100000, 1000000)), desktopDeviceId: marker,
-    purpose: 'INITIAL', pollTokenHash: createPairSecret('POLL').hash, screenOk: true, desktopCameraOk: true, expiresAt: new Date(Date.now() + 300_000) } });
+    desktopLoginIp: '127.0.0.1', purpose: 'INITIAL', pollTokenHash: createPairSecret('POLL').hash,
+    screenOk: true, desktopCameraOk: true, expiresAt: new Date(Date.now() + 300_000) } });
 }
 async function material(ticket: string | undefined, examId: string, channel: string, bytes: Buffer, type: string, status: number, candidateId?: string) {
   const form = new FormData();
@@ -128,16 +129,20 @@ try {
   await prisma.mediaSegment.update({ where: { id: videoA.segment.id }, data: { durationSeconds: videoA.segment.durationSeconds } });
   await post(qrLogin, { ...identityInputB, ...materialsA, miniProgramDeviceId: identityInputA.miniProgramDeviceId }, 403);
   await post(qrLogin, { ...identityInputA, ...materialsA, pairCode: pairB.pairCode }, 403);
-  await post(qrLogin, { ...identityInputA, ...materialsA, name: '甲队员', studentId: `${marker}-student-a2` }, 403);
+  await assert.rejects(validatedLoginMaterials(prisma as unknown as Prisma.TransactionClient, { ...identityInputA, ...materialsA },
+    exam.id, candidateA.id, pairA.id, new Date(), { memberStudentId: `${marker}-student-a2`, memberName: '甲队员' }), /队员/);
   await post(qrLogin, { ...identityInputA, ...materialsA, miniProgramDeviceId: `${marker}-other-phone` }, 403);
   await post(qrLogin, { ...identityInputA, ...materialsA, identityPhotoPath: `${exam.id}/forged.jpg`, roomVideoPath: `${exam.id}/forged.webm` }, 400);
   assert.equal(await prisma.clientSession.count({ where: { examId: exam.id } }), 0, 'AUTO review cannot accept invented material paths');
   // The ninth authenticated upload fails before reading or decoding its body.
   for (let index = 0; index < 3; index++) await material(issuedA.uploadTicket, exam.id, 'IDENTITY_PHOTO', photo, 'image/jpeg', 200);
   await material(issuedA.uploadTicket, exam.id, 'IDENTITY_PHOTO', photo, 'image/jpeg', 429);
-  const auto = await post(qrLogin, { ...identityInputA, ...materialsA }, 201); expectedOjTickets++;
+  // Three-field login derives identity from the account instead of request metadata.
+  const auto = await post(qrLogin, { ...identityInputA, ...materialsA, name: '甲队员', studentId: `${marker}-student-a2` }, 201); expectedOjTickets++;
   const autoSession = await prisma.clientSession.findUniqueOrThrow({ where: { id: auto.sessionId } });
   assert.equal(autoSession.status, 'APPROVED'); assert.ok(auto.miniProgramSessionToken);
+  assert.equal(autoSession.memberStudentId, identityA.studentId);
+  assert.equal(autoSession.memberName, identityA.name);
   assert.equal(await prisma.mediaSegment.count({ where: { sessionId: auto.sessionId, uploadGrantId: persistedGrant.id } }), 2);
   assert.ok((await prisma.materialUploadGrant.findUniqueOrThrow({ where: { id: persistedGrant.id } })).consumedAt);
   await assert.rejects(validatedLoginMaterials(prisma as unknown as Prisma.TransactionClient, { ...identityInputA, ...materialsA }, exam.id, candidateA.id, pairA.id, new Date(), { memberStudentId: identityA.studentId, memberName: identityA.name }), error => error instanceof Error && /凭据已失效/.test(error.message));

@@ -5,10 +5,10 @@ import { bootstrapAdministratorPassword, ensureBootstrapAdministrator } from '..
 import { digestPasswordForStorage } from '../src/lib/password-crypto';
 
 test('production bootstrap rejects missing, short, whitespace and documented passwords', () => {
-  for (const password of [undefined, '', 'short', ' '.repeat(20), 'LocalDemoOnly403!', 'change-this-password', 'CHANGE-THIS-PASSWORD', 'your-admin-password', 'your-secure-password', 'CHANGE_ME_GENERATE_RANDOM', 'replace-with-a-unique-password', 'x'.repeat(201)]) {
+  for (const password of [undefined, '', 'short', ' '.repeat(20), 'proctor-dev-only-password', 'change-this-password', 'CHANGE-THIS-PASSWORD', 'your-admin-password', 'your-secure-password', 'CHANGE_ME_GENERATE_RANDOM', 'replace-with-a-unique-password', 'x'.repeat(201)]) {
     assert.throws(() => bootstrapAdministratorPassword({ NODE_ENV: 'production', BOOTSTRAP_ADMIN_PASSWORD: password }), /BOOTSTRAP_ADMIN_PASSWORD/);
   }
-  assert.equal(bootstrapAdministratorPassword({ NODE_ENV: 'development' }), 'LocalDemoOnly403!');
+  assert.equal(bootstrapAdministratorPassword({ NODE_ENV: 'development' }), 'proctor-dev-only-password');
   assert.equal(bootstrapAdministratorPassword({ NODE_ENV: 'production', BOOTSTRAP_ADMIN_PASSWORD: 'fixture-random-secret-47' }), 'fixture-random-secret-47');
 });
 
@@ -29,7 +29,7 @@ test('production first boot fails closed while existing and deleted administrato
     process.env.BOOTSTRAP_ADMIN_PASSWORD = 'fixture-random-secret-47';
     assert.equal(await ensureBootstrapAdministrator(client), true);
     assert.equal(await bcrypt.compare(digestPasswordForStorage('fixture-random-secret-47'), existing.passwordHash), true);
-    assert.equal(await bcrypt.compare(digestPasswordForStorage('LocalDemoOnly403!'), existing.passwordHash), false);
+    assert.equal(await bcrypt.compare(digestPasswordForStorage('proctor-dev-only-password'), existing.passwordHash), false);
     delete process.env.BOOTSTRAP_ADMIN_PASSWORD;
     const originalHash = existing.passwordHash;
     complete = false; existing.role = 'ADMIN'; existing.status = 'DISABLED';

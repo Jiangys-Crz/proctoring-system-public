@@ -12,6 +12,7 @@ import { IGNORED_SUBMISSION_STATUS, problemLabel } from './contest-rules';
 import { isContestLiveSupported, type ContestLiveFreeze, type ContestLiveScoreboardVersion } from './contest-live-contract';
 import { contestLivePresentation, liveRoster, type LiveRun, type LiveSnapshot, type LiveSource } from './contest-live-scoring';
 import { readContestLiveSettings } from './contest-live-settings';
+import { coalesceContestRead } from './contest-read-coalescing';
 
 const sourceOf = (platform: Exam['platform']): LiveSource =>
   platform === 'HYDRO_BROWSER' ? 'hydro' : platform === 'NOVAJUDGE' ? 'nova' : 'local';
@@ -29,19 +30,82 @@ function statusAndVerdict(raw: string, status?: number) {
   return { verdict, status: status ?? statuses.get(verdict) ?? 2 };
 }
 
-async function localSnapshot(exam: Exam, capturedAt: Date): Promise<LiveSnapshot> {
-  const [problems, runs] = await prisma.$transaction([
-    prisma.examProblem.findMany({ where: { examId: exam.id, sourceDeleted: false }, orderBy: { order: 'asc' },
-      select: { id: true, order: true, label: true, title: true, score: true, hydroScore: true, problemType: true } }),
-    prisma.contestSubmission.findMany({ where: { examId: exam.id, status: { not: IGNORED_SUBMISSION_STATUS },
-      createdAt: { gte: exam.startAt, lt: exam.endAt, lte: capturedAt } },
-      select: { id: true, candidateId: true, problemId: true, status: true, statusText: true, score: true, manualScore: true, createdAt: true,
-        lang: true, judgeAt: true } }),
-  ], { isolationLevel: 'RepeatableRead' });
-  return { capturedAt, problems: problems.map(problem => ({
-    id: problem.id, label: problem.label || problemLabel(problem.order), name: problem.title,
-    color: null, maxScore: problem.score, hydroScore: problem.hydroScore, objective: problem.problemType === 'objective',
-  })), runs: runs.map(({ statusText, lang, judgeAt, ...run }) => ({ ...run, language: lang, judgedAt: judgeAt, ...statusAndVerdict(statusText || '', run.status) })) };
+type LocalState = { snapshot: LiveSnapshot; byId: Map<string, LiveRun | null>; problemsKey: string; lastFullAt: number };
+const localRunFields = { id: true, candidateId: true, problemId: true, status: true, statusText: true, score: true, manualScore: true,
+  createdAt: true, lang: true, judgeAt: true } as const;
+type LocalRunRow = Prisma.ContestSubmissionGetPayload<{ select: typeof localRunFields }>;
+const LOCAL_FULL_REFRESH_MS = 30_000;
+const LOCAL_UPDATE_OVERLAP_MS = 5_000;
+
+function sameLocalRun(a: LiveRun | null | undefined, b: LiveRun) {
+  return a != null && a.candidateId === b.candidateId && a.problemId === b.problemId && a.status === b.status && a.score === b.score
+    && a.manualScore === b.manualScore && +a.createdAt === +b.createdAt && a.verdict === b.verdict && a.language === b.language
+    && a.judgedAt?.getTime() === b.judgedAt?.getTime();
+}
+
+async function localSnapshot(exam: Exam, capturedAt: Date, previous?: LocalState): Promise<LocalState> {
+  if (capturedAt < exam.startAt) {
+    if (previous && previous.snapshot.capturedAt < exam.startAt) {
+      return { ...previous, snapshot: { ...previous.snapshot, capturedAt } };
+    }
+    return { snapshot: { problems: [], runs: [], capturedAt }, byId: new Map(), problemsKey: '[]', lastFullAt: +capturedAt };
+  }
+  const withinExam = { examId: exam.id, createdAt: { gte: exam.startAt, lt: exam.endAt, lte: capturedAt } };
+  const { problems, rows, full } = await prisma.$transaction(async tx => {
+    const problems = await tx.examProblem.findMany({ where: { examId: exam.id, sourceDeleted: false }, orderBy: { order: 'asc' },
+      select: { id: true, order: true, label: true, title: true, score: true, hydroScore: true, problemType: true, balloonColor: true } });
+    if (previous && previous.snapshot.capturedAt >= exam.startAt && capturedAt >= previous.snapshot.capturedAt
+      && +capturedAt - previous.lastFullAt < LOCAL_FULL_REFRESH_MS) {
+      const watermark = previous.snapshot.capturedAt;
+      const [rows, count] = await Promise.all([
+        tx.$queryRaw<LocalRunRow[]>`
+          SELECT s.id, s.candidateId, s.problemId, s.status, s.statusText, s.score, s.manualScore, s.createdAt, s.lang, s.judgeAt
+          FROM (
+            SELECT id FROM ContestSubmission WHERE examId = ${exam.id} AND updatedAt >= ${new Date(+watermark - LOCAL_UPDATE_OVERLAP_MS)}
+            UNION DISTINCT
+            SELECT id FROM ContestSubmission WHERE examId = ${exam.id} AND createdAt > ${watermark}
+              AND createdAt >= ${exam.startAt} AND createdAt < ${exam.endAt} AND createdAt <= ${capturedAt}
+          ) AS changed JOIN ContestSubmission AS s ON s.id = changed.id
+          WHERE s.createdAt >= ${exam.startAt} AND s.createdAt < ${exam.endAt} AND s.createdAt <= ${capturedAt}`,
+        tx.contestSubmission.count({ where: withinExam }),
+      ]);
+      let expectedCount = previous.byId.size;
+      for (const { id } of rows) if (!previous.byId.has(id)) expectedCount++;
+      // The covering time index also detects hard deletes and inserts outside the watermark.
+      if (count === expectedCount) return { problems, rows, full: false };
+    }
+    return { problems, rows: await tx.contestSubmission.findMany({ where: withinExam, select: localRunFields }), full: true };
+  }, { isolationLevel: 'RepeatableRead', maxWait: 3000, timeout: 15_000 });
+  const problemsKey = JSON.stringify(problems);
+  const previousById = previous?.byId;
+  let updatedById = full ? new Map<string, LiveRun | null>() : null;
+  let changed = !previous;
+  for (const { statusText, lang, judgeAt, ...run } of rows) {
+    const old = previousById?.get(run.id);
+    if (run.status === IGNORED_SUBMISSION_STATUS) {
+      changed ||= !!old;
+      if (full || old !== null) (updatedById ??= new Map(previousById)).set(run.id, null);
+      continue;
+    }
+    const projected = { ...run, language: lang, judgedAt: judgeAt, ...statusAndVerdict(statusText || '', run.status) };
+    if (!sameLocalRun(old, projected)) {
+      changed = true;
+      (updatedById ??= new Map(previousById)).set(run.id, projected);
+    }
+    else if (full) updatedById!.set(run.id, old!);
+  }
+  const byId = updatedById ?? previousById!;
+  const sameProblems = previous?.problemsKey === problemsKey;
+  if (full && !changed && previousById) {
+    for (const [id, run] of previousById) if (run && !byId.has(id)) { changed = true; break; }
+  }
+  const snapshot: LiveSnapshot = { capturedAt, runs: !changed && sameProblems ? previous.snapshot.runs : [...byId.values()].filter(run => run !== null),
+    problems: sameProblems ? previous.snapshot.problems : problems.map(problem => ({
+      id: problem.id, label: problem.label || problemLabel(problem.order), name: problem.title,
+      color: exam.contestRule === 'XCPC' ? problem.balloonColor : null,
+      maxScore: problem.score, hydroScore: problem.hydroScore, objective: problem.problemType === 'objective',
+    })) };
+  return { snapshot, byId, problemsKey, lastFullAt: full ? +capturedAt : previous!.lastFullAt };
 }
 
 async function novaSnapshot(exam: Exam, accounts: Map<string, string>, capturedAt: Date, signal: AbortSignal): Promise<LiveSnapshot> {
@@ -102,9 +166,10 @@ async function hydroSnapshot(exam: Exam, connection: Awaited<ReturnType<typeof g
     if (!firstPage) { firstPage = page; boardDefinition = definition; }
     for (const run of page.records) {
       const candidateId = accounts.get(run.username);
-      if (!candidateId) continue;
+      const createdAt = new Date(run.createdAt);
+      if (!candidateId || createdAt > capturedAt) continue;
       const result = hydroResult(run, page.rule === 'acm');
-      if (result) runs.push({ id: `hydro:${run.id}`, candidateId, problemId: run.problemId, createdAt: new Date(run.createdAt), ...result });
+      if (result) runs.push({ id: `hydro:${run.id}`, candidateId, problemId: run.problemId, createdAt, ...result });
     }
     cursor = { ...cursor, after: nextAfter };
   } while (cursor.after !== null);
@@ -123,9 +188,8 @@ async function hydroSnapshot(exam: Exam, connection: Awaited<ReturnType<typeof g
 }
 
 type ReadResult = { eventFeed?: boolean; snapshot: LiveSnapshot | null; sourceError: string | null };
-type CacheEntry = ReadResult & { hydroState?: Awaited<ReturnType<typeof readContestEventFeed>>['hydroState']; key: string; expiresAt: number; lastReadAt: number; pending?: Promise<ReadResult> };
-const runtime = globalThis as typeof globalThis & { contestLiveFeedCache?: Map<string, CacheEntry> };
-const cache = runtime.contestLiveFeedCache ??= new Map();
+type CacheEntry = ReadResult & { hydroState?: Awaited<ReturnType<typeof readContestEventFeed>>['hydroState']; localState?: LocalState;
+  key: string; expiresAt: number; lastReadAt: number; pending?: Promise<ReadResult> };
 const broadcastCandidates = { orderBy: { id: 'asc' }, select: {
   id: true, examNumber: true, hydroAccount: true, name: true, teamName: true, groupName: true, school: true,
   college: true, ranked: true, gender: true, teamMembers: true, memberOrder: true, isTeamLeader: true,
@@ -133,17 +197,32 @@ const broadcastCandidates = { orderBy: { id: 'asc' }, select: {
 const broadcastRosterFields = { candidates: broadcastCandidates, contestLiveSettings: { select: { settings: true } } } as const;
 const revisionFields = { updatedAt: true, reactionLogoMatchBy: true, ...broadcastRosterFields } as const;
 type BroadcastRoster = Prisma.ExamGetPayload<{ select: typeof revisionFields }>;
+type RosterRead = Awaited<ReturnType<typeof readBroadcastRoster>>;
+type Presentation = ReturnType<typeof contestLivePresentation>;
+type Projection = { data: Presentation; expiresAt: number };
+const runtime = globalThis as typeof globalThis & { contestLiveReadState?: {
+  cache: Map<string, CacheEntry>;
+  rosterReads: Map<string, Promise<RosterRead>>;
+  revisionReads: Map<string, Promise<string | null>>;
+  projections: WeakMap<LiveRun[], Map<string, Projection>>;
+} };
+const { cache, rosterReads, revisionReads, projections } = runtime.contestLiveReadState ??= {
+  cache: new Map(), rosterReads: new Map(), revisionReads: new Map(), projections: new WeakMap(),
+};
 
 function sourceRevision(exam: BroadcastRoster, teamNameTemplate: string) {
   return createHash('sha256').update(JSON.stringify([exam.updatedAt, exam.candidates, exam.reactionLogoMatchBy, teamNameTemplate])).digest('hex');
 }
 
 export async function contestLiveSourceUnchanged(examId: string, revision: string) {
-  const current = await prisma.exam.findUnique({ where: { id: examId }, select: revisionFields });
-  return !!current && sourceRevision(current, readContestLiveSettings(current.contestLiveSettings?.settings).teamNameTemplate) === revision;
+  const current = await coalesceContestRead(revisionReads, examId, async () => {
+    const exam = await prisma.exam.findUnique({ where: { id: examId }, select: revisionFields });
+    return exam && sourceRevision(exam, readContestLiveSettings(exam.contestLiveSettings?.settings).teamNameTemplate);
+  });
+  return current === revision;
 }
 
-async function readSnapshot(exam: Exam, source: LiveSource, accounts: Map<string, string>, freeze?: ContestLiveFreeze): Promise<ReadResult> {
+async function readSnapshot(exam: Exam, source: LiveSource, accounts: Map<string, string>, revision: string, freeze?: ContestLiveFreeze): Promise<ReadResult> {
   let connection: Awaited<ReturnType<typeof configuredContestEventFeed>> = null;
   try { connection = source === 'local' ? null : await configuredContestEventFeed(exam, source); }
   catch (error) {
@@ -156,7 +235,7 @@ async function readSnapshot(exam: Exam, source: LiveSource, accounts: Map<string
   const cacheId = legacyRevealed ? `${exam.id}:legacy-revealed` : exam.id;
   const key = createHash('sha256').update(JSON.stringify([source, exam.startAt, exam.endAt, connection, hydro,
     exam.platformBaseUrl, exam.platformContestId, ...(connection ? [] : [exam.novaJudgeApiKey, exam.novaJudgeTimezone, exam.hydroBrowserApiKey, exam.hydroBrowserEventFeedApiKey]),
-    ...(source === 'local' ? [] : [...accounts].sort())])).digest('hex');
+    ...(source === 'local' ? [revision] : [...accounts].sort())])).digest('hex');
   const previous = cache.get(cacheId);
   if (previous?.key === key) {
     previous.lastReadAt = time;
@@ -179,23 +258,28 @@ async function readSnapshot(exam: Exam, source: LiveSource, accounts: Map<string
   const signal = AbortSignal.timeout(45_000);
   // Existing competitions can keep broadcasting while their administrator
   // provisions CCS. A configured feed error never switches to the old source.
-  const legacy = () => source === 'nova' ? novaSnapshot(exam, accounts, now, signal)
-    : hydro ? hydroSnapshot(exam, hydro, accounts, now, signal, legacyRevealed) : localSnapshot(exam, now);
-  const load = connection ? readContestEventFeed(connection, accounts, now, signal, allowedPrevious?.hydroState)
-    : legacy().then(snapshot => ({ snapshot, hydroState: undefined }));
+  const load: Promise<Pick<CacheEntry, 'snapshot' | 'hydroState' | 'localState'>> = connection
+    ? readContestEventFeed(connection, accounts, now, signal, allowedPrevious?.hydroState, allowedPrevious?.snapshot)
+    : source === 'nova' ? novaSnapshot(exam, accounts, now, signal).then(snapshot => ({ snapshot }))
+    : hydro ? hydroSnapshot(exam, hydro, accounts, now, signal, legacyRevealed).then(snapshot => ({ snapshot }))
+    : localSnapshot(exam, now, allowedPrevious?.localState).then(localState => ({ snapshot: localState.snapshot, localState }));
   entry.hydroState = allowedPrevious?.hydroState;
-  entry.pending = load.then(({ snapshot, hydroState }) => {
+  entry.localState = allowedPrevious?.localState;
+  entry.pending = load.then(({ snapshot, hydroState, localState }) => {
     entry.snapshot = snapshot;
     entry.hydroState = hydroState;
+    entry.localState = localState;
   }).catch(error => {
     entry.sourceError = error instanceof ContestEventFeedError || error instanceof HydroBoardError
       || (!connection && source === 'nova' && error instanceof Error && /^(NovaJudge|读取 NovaJudge|请填写 NovaJudge)/.test(error.message))
       ? error.message : '无法更新直播数据，系统将重试';
   }).then(() => {
     delete entry.pending;
-    entry.expiresAt = Date.now() + (entry.sourceError ? 10_000 : refreshMs);
+    const freshUntil = Date.now() + (entry.sourceError ? 10_000 : refreshMs);
+    entry.expiresAt = entry.localState && entry.localState.snapshot.capturedAt < exam.startAt
+      ? Math.min(freshUntil, +exam.startAt) : freshUntil;
     const result = { snapshot: entry.snapshot, sourceError: entry.sourceError, eventFeed: entry.eventFeed };
-    if (cache.get(cacheId) === entry && (entry.snapshot?.runs.length ?? 0) > 100_000) cache.delete(cacheId);
+    if (cache.get(cacheId) === entry && (entry.localState?.byId.size ?? entry.snapshot?.runs.length ?? 0) > 100_000) cache.delete(cacheId);
     return result;
   });
   if (cache.size >= 32 && !previous) {
@@ -215,16 +299,45 @@ export async function readContestLiveRoster(examId: string, db: Pick<Prisma.Tran
   return { exam, source, roster, teamNameTemplate };
 }
 
-export async function readContestLiveData(examId: string, timelineTeamIds: string[] | 'all' = [], scoreboardVersion: ContestLiveScoreboardVersion = 'normal',
-  manualFreeze?: ContestLiveFreeze, chartScenes?: readonly ContestDisplayChartScene[]) {
+async function readBroadcastRoster(examId: string) {
   const result = await readContestLiveRoster(examId);
   if (!result) return null;
-  const { exam, source, roster } = result;
-  const accounts = new Map(exam.candidates.map(candidate => [candidate.examNumber, candidate.id]));
-  const { snapshot, sourceError, eventFeed } = await readSnapshot(exam, source, accounts, manualFreeze);
+  return { ...result, accounts: new Map(result.exam.candidates.map(candidate => [candidate.examNumber, candidate.id])),
+    revision: sourceRevision(result.exam, result.teamNameTemplate) };
+}
+
+export function readSharedContestLiveRoster(examId: string) {
+  return coalesceContestRead(rosterReads, examId, () => readBroadcastRoster(examId));
+}
+
+export async function readContestLiveData(examId: string, timelineTeamIds: string[] | 'all' = [], scoreboardVersion: ContestLiveScoreboardVersion = 'normal',
+  manualFreeze?: ContestLiveFreeze, chartScenes?: readonly ContestDisplayChartScene[]) {
+  const result = await readSharedContestLiveRoster(examId);
+  if (!result) return null;
+  const { exam, source, roster, accounts, revision } = result;
+  const { snapshot, sourceError, eventFeed } = await readSnapshot(exam, source, accounts, revision, manualFreeze);
   const now = new Date();
   const revealed = eventFeed && source === 'hydro' && manualFreeze?.revealed && manualFreeze.at && Date.parse(manualFreeze.at) <= +now;
   const visibleSnapshot = snapshot && revealed ? { ...snapshot, remoteFrozenAt: null } : snapshot;
-  const data = contestLivePresentation(exam, source, roster, visibleSnapshot, sourceError, now, timelineTeamIds, scoreboardVersion, manualFreeze, chartScenes);
-  return { data, sourceRevision: sourceRevision(exam, result.teamNameTemplate) };
+  if (visibleSnapshot) {
+    const { runs, remoteFrozenAt } = visibleSnapshot;
+    const phase = [now < exam.startAt, now >= exam.endAt, ...[remoteFrozenAt, manualFreeze?.at, exam.scoreboardFrozenAt]
+      .map(at => !!at && +new Date(at) <= +now)];
+    const teams = timelineTeamIds === 'all' ? 'all' : [...new Set(timelineTeamIds)].slice(0, 6);
+    const chartSecond = chartScenes?.length ? Math.floor((+now - +exam.startAt) / 1000) : null;
+    const key = JSON.stringify([revision, remoteFrozenAt, sourceError, phase, teams, scoreboardVersion, manualFreeze, chartScenes, chartSecond]);
+    const variants = projections.get(runs) ?? new Map<string, Projection>();
+    const existing = variants.get(key);
+    if (existing && existing.expiresAt > +now) {
+      return { data: { ...existing.data, updatedAt: visibleSnapshot.capturedAt.toISOString() }, sourceRevision: revision };
+    }
+    const data = contestLivePresentation(exam, source, roster, visibleSnapshot, sourceError, now, teams, scoreboardVersion, manualFreeze, chartScenes);
+    const maxVariants = runs.length > 25_000 ? 2 : 6;
+    if (!existing && variants.size >= maxVariants) variants.delete(variants.keys().next().value!);
+    variants.set(key, { data, expiresAt: chartScenes?.length ? +now + 500 : Infinity });
+    projections.set(runs, variants);
+    return { data, sourceRevision: revision };
+  }
+  return { data: contestLivePresentation(exam, source, roster, null, sourceError, now, timelineTeamIds, scoreboardVersion, manualFreeze, chartScenes),
+    sourceRevision: revision };
 }

@@ -22,7 +22,7 @@ function fixture(method: 'CREDENTIALS' | 'SECOND_CAMERA_QR') {
     createdAt: new Date(now - 60_000), lastDesktopSeenAt: new Date(now - 60_000), startedAt: null, revokedAt: null };
   let created = 0, retired = 0;
   const tx = {
-    $queryRaw: async () => [],
+    $queryRaw: async (query: TemplateStringsArray) => query.join('').includes('AS enabled') ? [{ enabled: 0n }] : [],
     exam: { findUnique: async () => exam },
     candidate: { findUnique: async () => candidate, update: async () => candidate },
     examRoom: { findFirst: async () => room },

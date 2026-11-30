@@ -1,5 +1,13 @@
 export type JudgeLanguage = { id: string; name: string };
 
+export const NATIVE_SUBMISSION_LANGUAGES = [
+  { id: 'cc.cc23', name: 'C++23', family: 'cpp' },
+  { id: 'c.c23', name: 'C23', family: 'c' },
+  { id: 'py.pypy3', name: 'Python (PyPy3)', family: 'python' },
+  { id: 'java.java21', name: 'Java (JDK 21)', family: 'java' },
+] as const;
+const nativeLanguageFamilyAliases = new Map([['gcc', 'c'], ['cxx', 'cpp'], ['g++', 'cpp'], ['jdk21', 'java']]);
+
 export function languageFamily(id: string): string | null {
   const value = id.toLowerCase();
   if (!value || value === '_') return null;
@@ -10,6 +18,17 @@ export function languageFamily(id: string): string | null {
   return ({ rs: 'rust', rust: 'rust', js: 'javascript', node: 'javascript', javascript: 'javascript',
     ts: 'typescript', kt: 'kotlin', hs: 'haskell', rb: 'ruby', pas: 'pascal', cs: 'csharp', csharp: 'csharp',
     vb: 'visualbasic', sh: 'shell', bash: 'shell', pl: 'perl', f: 'fortran' } as Record<string, string>)[root] || root;
+}
+
+export function nativeExamLanguageFamily(id: string) {
+  const normalized = id.trim().toLowerCase();
+  const family = nativeLanguageFamilyAliases.get(normalized) ?? languageFamily(normalized);
+  return NATIVE_SUBMISSION_LANGUAGES.find(language => language.family === family)?.family ?? null;
+}
+
+export function nativeSubmissionLanguageId(id: string) {
+  const family = nativeExamLanguageFamily(id);
+  return NATIVE_SUBMISSION_LANGUAGES.find(language => language.family === family)?.id ?? null;
 }
 
 export function languageFamilyName(family: string) {

@@ -75,7 +75,7 @@ ICPC Live 不负责替本项目启动 Recorder；关闭 CDS 不会停掉直接�
 | --- | --- | --- |
 | Hydro CCS 直播用户名、密码 | **Hydro → 控制面板 → 系统设置 → CCS 比赛数据接口** | 直连的 ICPC Live，或连接 Hydro 的 CDS |
 | Hydro CCS 未封榜读取密钥 | 同上，`hydroCcsApi.adminApiKey`；优先使用本场 HydroOJ 浏览器考试的 EventFeed 密钥 | Hydro 原生 Reaction Recorder |
-| 监考评测 API-Key | **监考后台 → 系统设置 → 评测服务设置**，与 Hydro“考试监考平台”的 API-Key 一致；其他 Hydro 站点在本场考试单独填写该站点插件 API-Key | 题库、评测、外榜；浏览器监考优先使用本场 Key |
+| HydroOJ 监考插件 API-Key | 对应浏览器考试的「HydroOJ 接入」，与该站点「考试监考平台」的 API-Key 一致 | 浏览器监考授权及该场考试的外榜数据读取 |
 | 监考直播 API Key | **监考后台 → 系统设置 → 直播 API Key 管理** | ICPC Live 的屏幕、摄像头 WHEP 播放地址 |
 
 经过 CDS 时还有 CDS 自己的读取账号：ICPC Live 连接 CDS 用 CDS 账号；CDS 连接 Hydro 用 Hydro CCS 账号。它们不是 Hydro 选手账号，也不需要给直播账号 Hydro 管理员权限。
@@ -473,7 +473,7 @@ location ~ ^/(?:d/[^/]+/)?api/ccs(?:/|$) {
 | Reaction 一直等待或没有新录像 | 是否在启用后提交；考号是否等于实际 Hydro uname；Hydro 是否完成判题；客户端是否持续上传 |
 | 生成任务 QUEUED / 生成器未配置 | 检查实际 Recorder 环境和进程；只启动 Web 不够；Python venv、FFmpeg、字体路径必须存在 |
 | 视频缺少数字名次 | 历史快照、打星或依据不足不造名次；提前连接并开启 Reaction，用之后的新提交验收 |
-| 本平台 Hydro 视频没有名次变化 | `HYDRO/local` 当前仅录制评测结果；原生 XCPC CCS 才提供前后名次 |
+| 本平台考试视频没有名次变化 | 本平台结果由独立判题机写入，当前隐藏前后名次。HydroOJ 浏览器比赛的前后名次来自独立 CCS |
 | 已有视频提示 Submission ID 无效 | 更新监考 Web 的导出校验，支持完整 `sub_<UUID>`；刷新后重试，无需重新生成成片 |
 
 接口细节见 [Hydro CCS](hydro-ccs.md)，录像机制见 [Hydro Reaction](reaction-hydro.md)，生成器与媒体分别见 [reaction-generator.md](reaction-generator.md) 和[直播流说明](直播流使用说明.md)。

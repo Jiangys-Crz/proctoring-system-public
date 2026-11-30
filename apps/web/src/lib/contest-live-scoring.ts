@@ -28,14 +28,22 @@ export type LiveSnapshot = {
 };
 export type LiveSource = ContestLiveData['exam']['source'];
 
+type RosterOrder = Pick<RankingCandidate, 'memberOrder' | 'examNumber'>;
+export function compareLiveRosterMembers(a: RosterOrder, b: RosterOrder) {
+  return (a.memberOrder ?? 1) - (b.memberOrder ?? 1) || (a.examNumber < b.examNumber ? -1 : Number(a.examNumber > b.examNumber));
+}
+
+export function liveTeamName(exam: Pick<LiveExam, 'contestType' | 'contestRule'>, candidate: Pick<RankingCandidate, 'teamName'>) {
+  return exam.contestType === 'TEAM' && exam.contestRule !== 'GPLT' ? candidate.teamName || null : null;
+}
+
 // A roster exam number takes precedence over legacy aliases. Shared aliases
 // may identify a team but cannot safely identify two different participants.
 export function liveRoster(exam: LiveExam, roster: LiveRosterEntry[], source: LiveSource, teamNameTemplate = defaultContestTeamNameTemplate) {
-  const candidates = [...roster].sort((a, b) => (a.memberOrder ?? 1) - (b.memberOrder ?? 1)
-    || (a.examNumber < b.examNumber ? -1 : Number(a.examNumber > b.examNumber)));
+  const candidates = [...roster].sort(compareLiveRosterMembers);
   const byTeam = new Map<string, LiveRosterEntry[]>();
   for (const candidate of candidates) {
-    const teamName = exam.contestType === 'TEAM' && exam.contestRule !== 'GPLT' && candidate.teamName;
+    const teamName = liveTeamName(exam, candidate);
     const key = teamName ? JSON.stringify(['team', teamName]) : JSON.stringify(['account', candidate.examNumber]);
     const members = byTeam.get(key) ?? [];
     members.push(candidate);
@@ -174,24 +182,26 @@ export function contestLivePresentation(exam: LiveExam, source: LiveSource, rost
     for (const run of submissions) timelineByTeam.get(run.teamId)?.push(run);
     timeline = [...timelineByTeam.values()].flatMap(runs => runs.slice(-500));
   }
+  const teamRankStatus = new Map<string, boolean>();
+  const standings = ranked.rows.flatMap(row => {
+    const team = teamsByAccount.get(row.username);
+    if (!team) return [];
+    teamRankStatus.set(team.id, row.isStar);
+    return [{
+      teamId: team.id, rank: row.rank > 0 ? row.rank : null, solved: row.solved, score: row.score, medal: row.medal ?? null,
+      penaltySeconds: source === 'hydro' && xcpc ? Math.floor(row.penaltyMillis / 1000) : row.penalty, cells: row.cells.map((cell, index) => {
+        const { score, accepted, wrong, pending, seconds, firstBlood } = cell;
+        const problemId = problems[index].id;
+        return { problemId, score, accepted, wrong, pending, seconds, firstBlood,
+          ...(pending > 0 && scoreboardVersion === 'normal' && frozenCells.get(team.id)?.has(problemId) ? { frozen: true } : {}) };
+      }),
+    }];
+  });
   const data: ContestLiveData = {
     exam: contest,
     problems: problems.map(({ id, label, name, color, maxScore }) => ({ id, label, name, color, maxScore })),
-    teams: roster.teams,
-    standings: ranked.rows.flatMap(row => {
-      const team = teamsByAccount.get(row.username);
-      if (!team) return [];
-      team.isOutOfContest = row.isStar;
-      return [{
-        teamId: team.id, rank: row.rank > 0 ? row.rank : null, solved: row.solved, score: row.score, medal: row.medal ?? null,
-        penaltySeconds: source === 'hydro' && xcpc ? Math.floor(row.penaltyMillis / 1000) : row.penalty, cells: row.cells.map((cell, index) => {
-          const { score, accepted, wrong, pending, seconds, firstBlood } = cell;
-          const problemId = problems[index].id;
-          return { problemId, score, accepted, wrong, pending, seconds, firstBlood,
-            ...(pending > 0 && scoreboardVersion === 'normal' && frozenCells.get(team.id)?.has(problemId) ? { frozen: true } : {}) };
-        }),
-      }];
-    }),
+    teams: roster.teams.map(team => ({ ...team, isOutOfContest: teamRankStatus.get(team.id) ?? team.isOutOfContest })),
+    standings,
     submissions: submissions.slice(-250).reverse(),
     timeline,
     statistics: [...statistics.values()],
@@ -207,11 +217,19 @@ export function contestLivePresentation(exam: LiveExam, source: LiveSource, rost
       const team = teamsByAccount.get(row.username);
       return team ? [{ username: row.username, teamId: team.id, values: new Array<number>(points).fill(0) }] : [];
     });
+    const resultsByTime = rankingRuns.map(run => ({ run, visibleAt: run.judgedAt ? Math.max(+run.createdAt, +run.judgedAt) : +run.createdAt }))
+      .filter(item => Number.isFinite(item.visibleAt)).sort((a, b) => a.visibleAt - b.visibleAt);
+    const visible: typeof rankingRuns = [];
+    let next = 0;
+    let positions = new Map<string, number>();
     for (let point = 1; point < points; point++) {
       const cutoff = +exam.startAt + point * displayCharts.intervalSeconds * 1000;
-      const rows = calculateLeaderboards(rankingExam, rankingProblems, roster.candidates, rankingRuns.filter(run =>
-        +run.createdAt < cutoff && (!run.judgedAt || +run.judgedAt < cutoff)), new Date(cutoff)).rows;
-      const positions = new Map(rows.filter(row => row.rank > 0).map((row, index) => [row.username, row.solved ? roster.teams.length - index : 0]));
+      const before = next;
+      while (next < resultsByTime.length && resultsByTime[next].visibleAt < cutoff) visible.push(resultsByTime[next++].run);
+      if (next !== before) {
+        const rows = calculateLeaderboards(rankingExam, rankingProblems, roster.candidates, visible, new Date(cutoff)).rows;
+        positions = new Map(rows.filter(row => row.rank > 0).map((row, index) => [row.username, row.solved ? roster.teams.length - index : 0]));
+      }
       for (const track of ranks) track.values[point] = positions.get(track.username) ?? 0;
     }
     displayCharts.ranks = ranks.map(({ teamId, values }) => ({ teamId, values }));

@@ -28,16 +28,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ClientApi, ClientApiError, absoluteMediaUrl, defaultApiBase, trustedApiBase, restoreBoundSession, isExpiredClientSessionError } from '@/lib/api';
 import { extensionForMime, publishWhip, supportedRecordingMime, whipErrorMessage, type WhipPublisher } from '@/lib/whip';
 import { readWithDeadline, startSerialPolling } from '@/lib/contest-polling';
-import { deleteMediaUpload, listMediaUploads, queueMediaUpload, queuedMediaToken, type QueuedMediaUpload } from '@/lib/offline-media';
-import { startSegmentRecorder } from '@/lib/segment-recorder';
 import { acquireCaptureLock } from '@/lib/capture-lock';
 import { cameraErrorMessage, requestCameraStream } from '@/lib/camera';
 import CameraAccessPrompt from '@/components/CameraAccessPrompt';
-import '@cwnupaa/proctor-shared/recording-buffer';
-import type { RecordingBuffer, RecordingEvent } from '@cwnupaa/proctor-shared/recording-buffer';
-
-type BufferedMobileClip = QueuedMediaUpload & { startedAt: string; endedAt: string };
-
 type AppStep = 'identity' | 'materials' | 'monitor';
 type CaptureMode = 'photo' | 'video' | 'qr';
 type VideoRotation = 0 | 90 | 180 | 270;
@@ -80,7 +73,6 @@ interface HeartbeatResult {
   session: ClientSession;
   requirements?: RoomRequirements;
   miniProgramSessionToken?: string | null;
-  recordingEvents?: RecordingEvent[];
 }
 
 interface LoginRequestResult {
@@ -99,8 +91,6 @@ interface ReconnectResult {
 }
 
 interface RoomRequirements {
-  saveFullRecording?: boolean;
-  saveIncidentRecording?: boolean;
   isPublicTest?: boolean;
   requireSecondCamera: boolean;
   requireFrontCamera: boolean;
@@ -111,6 +101,14 @@ interface UploadedMedia {
   segment?: { id?: string; objectPath?: string };
   stored?: { url?: string; objectPath?: string };
 }
+
+type MaterialUpload = {
+  scope: string;
+  uploadTicket: string;
+  expiresAt: number;
+  photo?: { source: Blob; response: UploadedMedia };
+  video?: { source: Blob; response: UploadedMedia };
+};
 
 interface VoiceMessage {
   id: string;
@@ -185,18 +183,19 @@ async function createLandscapeStream(
   if (!context) return { stream: source, stop: () => { sourceVideo.srcObject = null; } };
 
   let stopped = false;
-  let animationFrame = 0;
+  let frameRequest = 0;
+  const captureFrames = typeof sourceVideo.requestVideoFrameCallback === 'function' &&
+    typeof sourceVideo.cancelVideoFrameCallback === 'function';
   let lastRenderAt = -Infinity;
   const frameInterval = 1000 / 20;
   const render = (now = performance.now()) => {
     if (stopped) return;
-    animationFrame = window.requestAnimationFrame(render);
-    // captureStream limits emitted frames, but does not limit canvas work.
-    // Keep rotation drawing at the same rate even on 60/120 Hz phone displays.
-    if (now - lastRenderAt < frameInterval) return;
+    frameRequest = captureFrames ? sourceVideo.requestVideoFrameCallback(render) : window.requestAnimationFrame(render);
+    // Draw on camera frames where supported and limit canvas work on older browsers.
+    if (now - lastRenderAt < frameInterval || !sourceVideo.videoWidth || !sourceVideo.videoHeight) return;
     lastRenderAt = Number.isFinite(lastRenderAt) ? now - (now - lastRenderAt) % frameInterval : now;
-    const sourceWidth = sourceVideo.videoWidth || 1280;
-    const sourceHeight = sourceVideo.videoHeight || 720;
+    const sourceWidth = sourceVideo.videoWidth;
+    const sourceHeight = sourceVideo.videoHeight;
     const quarterTurn = rotationRef.current === 90 || rotationRef.current === 270;
     const viewportWidth = quarterTurn ? canvas.height : canvas.width;
     const viewportHeight = quarterTurn ? canvas.width : canvas.height;
@@ -205,13 +204,10 @@ async function createLandscapeStream(
     const drawHeight = sourceHeight * scale;
 
     context.save();
-    context.fillStyle = '#000';
-    context.fillRect(0, 0, canvas.width, canvas.height);
     context.translate(canvas.width / 2, canvas.height / 2);
     context.rotate(rotationRef.current * Math.PI / 180);
     context.drawImage(sourceVideo, -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight);
     context.restore();
-
   };
   render();
 
@@ -220,7 +216,8 @@ async function createLandscapeStream(
     stream,
     stop: () => {
       stopped = true;
-      window.cancelAnimationFrame(animationFrame);
+      if (captureFrames) sourceVideo.cancelVideoFrameCallback(frameRequest);
+      else window.cancelAnimationFrame(frameRequest);
       sourceVideo.pause();
       sourceVideo.srcObject = null;
       stopStream(stream);
@@ -257,7 +254,9 @@ function readPairPayload(value: string): PairPayload {
 }
 
 function uploadPath(result: UploadedMedia) {
-  return result.segment?.objectPath || result.stored?.url || result.stored?.objectPath || '';
+  const path = result.segment?.objectPath || result.stored?.objectPath;
+  if (!path) throw new Error('材料上传响应缺少路径');
+  return path;
 }
 
 function useObjectUrl(blob: Blob | null) {
@@ -632,13 +631,14 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
   const [capturePermissionBlocked, setCapturePermissionBlocked] = useState(false);
   const [captureIssue, setCaptureIssue] = useState('');
   const [publisherCameraPrompt, setPublisherCameraPrompt] = useState('');
-  const [recordingIssue, setRecordingIssue] = useState('');
   const [connectionLost, setConnectionLost] = useState(false);
   const [pendingReconnectCode, setPendingReconnectCode] = useState('');
   const [pendingRecoverySecret, setPendingRecoverySecret] = useState('');
   const [scannedLoginProof, setScannedLoginProof] = useState<{ code: string; secret: string } | null>(null);
   const [testPair, setTestPair] = useState<{ code: string; secret: string } | null>(null);
   const joiningPairRef = useRef(false);
+  const submittingLoginRef = useRef(false);
+  const materialUploadRef = useRef<MaterialUpload | null>(null);
   const reconnectScanRef = useRef(false);
   const [voiceState, setVoiceState] = useState('等待监考老师语音');
   const [recordingVoice, setRecordingVoice] = useState(false);
@@ -651,13 +651,11 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
   const videoRotationRef = useRef<VideoRotation>(270);
   const publisherRef = useRef<WhipPublisher | null>(null);
   const publisherStartingRef = useRef(false);
+  const disconnectTimerRef = useRef<number | null>(null);
   const connectionGenerationRef = useRef(0);
   const releaseCaptureLockRef = useRef<(() => void) | null>(null);
   const captureOwnedElsewhereRef = useRef(false);
   const publishGenerationRef = useRef(0);
-  const stopClipRecorderRef = useRef<(() => Promise<void>) | null>(null);
-  const recordingRequirementsRef = useRef(roomRequirements);
-  recordingRequirementsRef.current = roomRequirements;
   const voiceRecorderRef = useRef<MediaRecorder | null>(null);
   const voiceStreamRef = useRef<MediaStream | null>(null);
   const voiceStartingRef = useRef(false);
@@ -665,12 +663,6 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
   const voiceTimerRef = useRef<number | null>(null);
   const reconnectAttemptsRef = useRef(0);
   const heartbeatFailuresRef = useRef(0);
-  const clipUploadBusyRef = useRef(false);
-  const clipUploadBackoffRef = useRef({ until: 0, failures: 0 });
-  const clipUploadRetryRef = useRef(new Map<string, { at: number; apiBase: string; sessionId: string; token: string }>());
-  const unsavedClipsRef = useRef(new Map<string, QueuedMediaUpload>());
-  const recentClipsRef = useRef(new Map<string, QueuedMediaUpload>());
-  const recordingBuffersRef = useRef(new Map<string, { full: boolean; incidents: boolean; buffer: RecordingBuffer<BufferedMobileClip> }>());
   const lastVoiceAtRef = useRef('');
   const playedVoicesRef = useRef(new Set<string>());
   const lastAlertReportsRef = useRef(new Map<string, number>());
@@ -863,9 +855,8 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
   const stopPublisher = useCallback(async () => {
     publishGenerationRef.current += 1;
     publisherStartingRef.current = false;
-    const stopClipRecorder = stopClipRecorderRef.current;
-    stopClipRecorderRef.current = null;
-    const recordingSaved = stopClipRecorder?.();
+    if (disconnectTimerRef.current !== null) window.clearTimeout(disconnectTimerRef.current);
+    disconnectTimerRef.current = null;
     const publisher = publisherRef.current;
     publisherRef.current = null;
     // Release only this generation's resources before any asynchronous work.
@@ -882,7 +873,6 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
     releaseCaptureLockRef.current = null;
     setStreamState('idle');
     if (publisher) await publisher.stop().catch(() => {});
-    await recordingSaved;
   }, []);
 
   const reconnectWithPair = useCallback(async (code: string, recoverySecret?: string, serverUrl?: string, testLogin = false) => {
@@ -1040,6 +1030,7 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
   }, [apiBase, clearSession, configuredApiBase, reconnectWithPair, recoverDesktopWithPair, sessionId, sessionToken, step]);
 
   async function submitLoginRequest() {
+    if (submittingLoginRef.current) return;
     const requireSecondCamera = roomRequirements?.requireSecondCamera ?? selectedExam?.requireMiniProgram;
     if (requireSecondCamera && !identityPhoto) return setMessage('请拍摄手持身份证明照片');
     if (requireSecondCamera && !roomVideo) return setMessage('请录制周围环境视频');
@@ -1051,6 +1042,7 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
     }
     if (!selectedExam) return setMessage('考试信息已失效，请返回重新选择');
     if (!pairCode) return setMessage('请输入客户端配对码');
+    submittingLoginRef.current = true;
     setBusy('submit');
     setMessage('正在上传审核材料…');
     try {
@@ -1058,35 +1050,39 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
       let roomVideoPath = '';
       let identityPhotoMediaId = '';
       let roomVideoMediaId = '';
-      const materialAuthorization = identityPhoto || roomVideo
-        ? await new ClientApi(apiBase).request<{ uploadTicket: string }>('/api/client/material-upload-ticket', {
-          method: 'POST',
-          body: JSON.stringify(credentialTicket
-            ? { credentialTicket, pairCode, miniProgramDeviceId: deviceId }
-            : { ...form, pairCode, miniProgramDeviceId: deviceId }),
-        })
-        : null;
-      const uploadTicket = materialAuthorization?.uploadTicket;
-      if (identityPhoto) {
-        const uploaded = await api.upload<UploadedMedia>('/api/client/upload', identityPhoto, `identity-${Date.now()}.jpg`, {
-          examId: selectedExam.id,
-          channel: 'IDENTITY_PHOTO',
-          uploadTicket: uploadTicket!,
-        }, { 'x-proctor-upload-ticket': uploadTicket! });
-        identityPhotoPath = uploadPath(uploaded);
-        identityPhotoMediaId = uploaded.segment?.id || '';
-      }
-      if (roomVideo) {
-        const mime = roomVideo.type || 'video/webm';
-        const uploaded = await api.upload<UploadedMedia>(
-          '/api/client/upload',
-          roomVideo,
-          `room-${Date.now()}.${extensionForMime(mime)}`,
-          { examId: selectedExam.id, channel: 'ROOM_VIDEO', uploadTicket: uploadTicket! },
-          { 'x-proctor-upload-ticket': uploadTicket! },
-        );
-        roomVideoPath = uploadPath(uploaded);
-        roomVideoMediaId = uploaded.segment?.id || '';
+      let uploadTicket: string | undefined;
+      if (requireSecondCamera && identityPhoto && roomVideo) {
+        const identity = credentialTicket
+          ? { credentialTicket, pairCode, miniProgramDeviceId: deviceId }
+          : { ...form, pairCode, miniProgramDeviceId: deviceId };
+        const scope = JSON.stringify([apiBase, selectedExam.id, identity]);
+        let materials = materialUploadRef.current;
+        if (materials?.scope !== scope || !(materials.expiresAt > Date.now())) {
+          materialUploadRef.current = null;
+          const grant = await new ClientApi(apiBase).request<{ uploadTicket: string; expiresAt: string }>('/api/client/material-upload-ticket', {
+            method: 'POST', body: JSON.stringify(identity),
+          });
+          materials = { scope, uploadTicket: grant.uploadTicket, expiresAt: Date.parse(grant.expiresAt) };
+          materialUploadRef.current = materials;
+        }
+        uploadTicket = materials.uploadTicket;
+        const headers = { 'x-proctor-upload-ticket': uploadTicket };
+        if (materials.photo?.source !== identityPhoto) {
+          const response = await api.upload<UploadedMedia>('/api/client/upload', identityPhoto, 'identity.jpg',
+            { examId: selectedExam.id, channel: 'IDENTITY_PHOTO', uploadTicket }, headers);
+          uploadPath(response);
+          materials.photo = { source: identityPhoto, response };
+        }
+        identityPhotoPath = uploadPath(materials.photo.response);
+        identityPhotoMediaId = materials.photo.response.segment?.id || '';
+        if (materials.video?.source !== roomVideo) {
+          const response = await api.upload<UploadedMedia>('/api/client/upload', roomVideo, `room.${extensionForMime(roomVideo.type || 'video/webm')}`,
+            { examId: selectedExam.id, channel: 'ROOM_VIDEO', uploadTicket }, headers);
+          uploadPath(response);
+          materials.video = { source: roomVideo, response };
+        }
+        roomVideoPath = uploadPath(materials.video.response);
+        roomVideoMediaId = materials.video.response.segment?.id || '';
       }
       const result = await api.request<LoginRequestResult>(credentialTicket ? '/api/client/credential-login' : '/api/login-requests', {
         method: 'POST',
@@ -1112,12 +1108,17 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
       setLoginRequestId(result.id);
       setSession({ id: result.sessionId, status: 'WAITING_REVIEW', lockdown: false });
       setRoomRequirements(result.requirements);
+      materialUploadRef.current = null;
+      setIdentityPhoto(null);
+      setRoomVideo(null);
       setStep('monitor');
       setMessage('登录请求已提交，等待监考老师审核');
       window.scrollTo({ top: 0 });
     } catch (cause) {
+      if (cause instanceof ClientApiError && [401, 403].includes(cause.status)) materialUploadRef.current = null;
       setMessage(cause instanceof Error ? cause.message : '提交登录请求失败');
     } finally {
+      submittingLoginRef.current = false;
       setBusy('');
     }
   }
@@ -1132,8 +1133,6 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
       lastAlertReportsRef.current.set(key, now);
       const event = pendingAlertReportsRef.current.get(key) || { eventId: crypto.randomUUID(), occurredAt: new Date(now).toISOString(), message: alertMessage };
       pendingAlertReportsRef.current.set(key, event);
-      const entry = recordingBuffersRef.current.get(`${apiBase}:${sessionId}`);
-      if (entry) void entry.buffer.mark({ id: event.eventId, occurredAt: event.occurredAt }).catch(() => {});
       const reported = await new ClientApi(apiBase, sessionToken)
         .request('/api/client/alerts', {
           method: 'POST',
@@ -1158,154 +1157,6 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
     }, 5_000);
     return () => window.clearInterval(timer);
   }, [reportAlert, sessionId, sessionToken, step]);
-
-  const flushClipUploads = useCallback(async () => {
-    if (clipUploadBusyRef.current || performance.now() < clipUploadBackoffRef.current.until) return;
-    clipUploadBusyRef.current = true;
-    try {
-      const deferred = new Set<string>();
-      for (const [id, retry] of clipUploadRetryRef.current) {
-        if (retry.apiBase === apiBase && retry.sessionId === sessionId && retry.token !== sessionToken) clipUploadRetryRef.current.delete(id);
-        else if (retry.at > performance.now()) deferred.add(id);
-      }
-      const queued = await listMediaUploads(deferred, 8, apiBase).catch(() => []);
-      const savedIds = new Set([...queued.map(item => item.id), ...recentClipsRef.current.keys()]);
-      const pending = new Map(queued.map(item => [item.id, item]));
-      for (const [id, item] of recentClipsRef.current) {
-        if (!deferred.has(id) && item.apiBase === apiBase) pending.set(id, item);
-      }
-      for (const [id, item] of unsavedClipsRef.current) {
-        if (!deferred.has(id) && (!item.apiBase || item.apiBase === apiBase)) pending.set(id, item);
-      }
-      let attempts = 0;
-      const priority = (item: QueuedMediaUpload) => item.apiBase === apiBase && item.fields.sessionId === sessionId
-        && (recentClipsRef.current.has(item.id) || unsavedClipsRef.current.has(item.id)) ? 0 : 1;
-      for (const item of [...pending.values()].sort((left, right) => priority(left) - priority(right) || left.createdAt - right.createdAt)) {
-        if (attempts++ >= 8) break;
-        let targetBase = item.apiBase || apiBase, token = item.token;
-        try {
-          targetBase = trustedApiBase(configuredApiBase, item.apiBase || apiBase);
-          token = queuedMediaToken({ ...item, apiBase: targetBase }, { apiBase, sessionId, token: sessionToken });
-          await new ClientApi(targetBase, token).upload('/api/client/upload', item.blob, item.filename, {
-            ...item.fields,
-            uploadId: item.fields.uploadId || item.id
-          });
-          if (savedIds.has(item.id)) await deleteMediaUpload(item.id);
-          unsavedClipsRef.current.delete(item.id);
-          recentClipsRef.current.delete(item.id);
-          clipUploadRetryRef.current.delete(item.id);
-          clipUploadBackoffRef.current = { until: 0, failures: 0 };
-        } catch (cause) {
-          const reason = cause instanceof Error ? cause.message : '';
-          if (cause instanceof ClientApiError && [401, 403, 404, 410].includes(cause.status)
-            || /补传窗口已关闭|令牌无效|考试已结束|客户端会话不存在/.test(reason)) {
-            // Authorization expiry must not destroy the only saved copy.
-            clipUploadRetryRef.current.set(item.id, { at: performance.now() + 60_000 + Math.random() * 10_000,
-              apiBase: targetBase, sessionId: item.fields.sessionId, token });
-            continue;
-          }
-          const failures = Math.min(clipUploadBackoffRef.current.failures + 1, 4);
-          clipUploadBackoffRef.current = { failures, until: performance.now() + Math.min(30_000, 2000 * 2 ** failures) * (0.75 + Math.random() * 0.5) };
-          break;
-        }
-      }
-    } finally {
-      clipUploadBusyRef.current = false;
-    }
-  }, [apiBase, configuredApiBase, sessionId, sessionToken]);
-
-  const startClipRecorder = useCallback(
-    (stream: MediaStream, generation: number) => {
-      if (!globalThis.proctorRecordingEnabled(recordingRequirementsRef.current)) return;
-      const mime = supportedRecordingMime('video');
-      if (!sessionId || !sessionToken) return;
-      if (!mime) {
-        setRecordingIssue('当前浏览器无法保存第二机位录像，请更换支持录像的浏览器并联系监考老师');
-        void reportAlert('MOBILE_CAMERA_LOST', '浏览器不支持第二机位录像保存');
-        return;
-      }
-      setRecordingIssue('');
-      stopClipRecorderRef.current?.();
-      const key = `${apiBase}:${sessionId}`;
-      for (const [previous, value] of recordingBuffersRef.current) if (previous !== key) { value.buffer.clear(); recordingBuffersRef.current.delete(previous); }
-      let entry = recordingBuffersRef.current.get(key);
-      if (!entry) {
-        const value = { full: recordingRequirementsRef.current?.saveFullRecording === true, incidents: recordingRequirementsRef.current?.saveIncidentRecording === true, buffer: null as unknown as RecordingBuffer<BufferedMobileClip> };
-        value.buffer = globalThis.createProctorRecordingBuffer<BufferedMobileClip>({
-          saveFull: () => value.full,
-          saveIncidents: () => value.incidents,
-          onSave: async (clip, evidenceOnly) => {
-            const item = { ...clip, fields: { ...clip.fields, evidenceOnly: String(evidenceOnly) } };
-            try {
-              await queueMediaUpload(item);
-              recentClipsRef.current.set(item.id, item);
-              while (recentClipsRef.current.size > 8) {
-                const oldest = recentClipsRef.current.keys().next().value;
-                if (oldest === undefined) break;
-                recentClipsRef.current.delete(oldest);
-              }
-            }
-            catch {
-              unsavedClipsRef.current.set(item.id, item);
-              setRecordingIssue('录像暂存失败，正在尝试直接补传；请保持页面开启、检查手机存储空间并联系监考老师');
-              void reportAlert('MOBILE_CAMERA_LOST', '第二机位录像本地暂存失败，正在尝试直接补传');
-            }
-            void flushClipUploads();
-          }
-        });
-        entry = value;
-        recordingBuffersRef.current.set(key, entry);
-      }
-      const onError = () => {
-        setRecordingIssue('第二机位录像保存异常，请重新连接摄像头或联系监考老师');
-        void reportAlert('MOBILE_CAMERA_LOST', '第二机位录像保存异常，需重新连接摄像头');
-      };
-      let recording: ReturnType<typeof globalThis.createProctorRecordingStream>;
-      try { recording = globalThis.createProctorRecordingStream(stream, { width: 1280, height: 720, frameRate: 20, onError }); }
-      catch { onError(); return; }
-      stopClipRecorderRef.current = startSegmentRecorder({
-        stream: recording.stream,
-        mimeType: mime,
-        isCurrent: () => generation === publishGenerationRef.current,
-        onClip: ({ blob, startedAt, endedAt }) => {
-          const uploadId = crypto.randomUUID();
-          const item: QueuedMediaUpload = {
-            id: uploadId,
-            createdAt: Date.now(),
-            blob,
-            filename: `mobile-${uploadId}.${extensionForMime(blob.type)}`,
-            fields: { sessionId, channel: 'MOBILE_CAMERA', uploadId, startedAt, endedAt },
-            token: sessionToken,
-            apiBase
-          };
-          return entry.buffer.add({ ...item, startedAt, endedAt }).catch(onError);
-        },
-        onError, onStopped: recording.stop
-      });
-    },
-    [apiBase, flushClipUploads, reportAlert, sessionId, sessionToken]
-  );
-
-  useEffect(() => {
-    const entry = recordingBuffersRef.current.get(`${apiBase}:${sessionId}`);
-    if (entry) {
-      entry.full = roomRequirements?.saveFullRecording === true;
-      const incidents = roomRequirements?.saveIncidentRecording === true;
-      if (entry.incidents !== incidents || !globalThis.proctorRecordingEnabled(roomRequirements)) entry.buffer.clear();
-      entry.incidents = incidents;
-    }
-    // Changing recording options leaves the camera and its live publisher running.
-    if (!globalThis.proctorRecordingEnabled(roomRequirements) || step !== 'monitor' || sessionFinished || captureMode) {
-      if (!globalThis.proctorRecordingEnabled(roomRequirements)) recordingBuffersRef.current.delete(`${apiBase}:${sessionId}`);
-      const stop = stopClipRecorderRef.current;
-      stopClipRecorderRef.current = null;
-      void stop?.();
-      setRecordingIssue('');
-      return;
-    }
-    const stream = monitorStreamRef.current;
-    if (stream?.active && !stopClipRecorderRef.current) startClipRecorder(stream, publishGenerationRef.current);
-  }, [apiBase, sessionId, roomRequirements?.saveFullRecording, roomRequirements?.saveIncidentRecording, publicTest, step, sessionFinished, captureMode, streamState, startClipRecorder]);
 
   const startPublisher = useCallback(async () => {
     if (joiningPairRef.current || testDisconnectingRef.current || !secondCameraRequired || !sessionId || !sessionToken || sessionFinished || captureMode || publisherStartingRef.current || publisherRef.current) return;
@@ -1366,7 +1217,6 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
         await previewRef.current.play().catch(() => {});
       }
       if (generation !== publishGenerationRef.current) return;
-      if (!publicTest) startClipRecorder(stream, generation);
       const client = new ClientApi(apiBase, sessionToken);
       const publisher = await publishWhip({
         endpoint: client.whipEndpoint(sessionId),
@@ -1374,11 +1224,22 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
         token: sessionToken,
         onStateChange: (state) => {
           if (generation !== publishGenerationRef.current) return;
+          if (state === 'disconnected') {
+            // Let ICE recover short interruptions without reopening the camera.
+            disconnectTimerRef.current ??= window.setTimeout(() => {
+              disconnectTimerRef.current = null;
+              if (generation === publishGenerationRef.current) setStreamState('failed');
+            }, 4000);
+            return;
+          }
+          if (disconnectTimerRef.current !== null) window.clearTimeout(disconnectTimerRef.current);
+          disconnectTimerRef.current = null;
           if (state === 'connected') {
             reconnectAttemptsRef.current = 0;
             setStreamState('connected');
+          } else if (state === 'failed') {
+            setStreamState('failed');
           }
-          if (state === 'failed' || state === 'disconnected') setStreamState('failed');
         }
       });
       if (generation !== publishGenerationRef.current) return void publisher.stop();
@@ -1405,7 +1266,7 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
     } finally {
       if (generation === publishGenerationRef.current) publisherStartingRef.current = false;
     }
-  }, [publicTest, apiBase, cameraFacing, captureMode, reportAlert, secondCameraRequired, sessionFinished, sessionId, sessionToken, startClipRecorder, stopPublisher]);
+  }, [apiBase, cameraFacing, captureMode, reportAlert, secondCameraRequired, sessionFinished, sessionId, sessionToken, stopPublisher]);
 
   useEffect(() => {
     if (step !== 'monitor' || !sessionId || !sessionToken || !secondCameraRequired || sessionFinished || captureMode) {
@@ -1453,17 +1314,6 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
       setConnectionLost(false);
       setSession(result.session);
       if (result.requirements) setRoomRequirements(result.requirements);
-      const entry = recordingBuffersRef.current.get(`${apiBase}:${sessionId}`);
-      if (entry) {
-        if (result.requirements) {
-          entry.full = result.requirements.saveFullRecording === true;
-          const incidents = result.requirements.saveIncidentRecording === true;
-          if (entry.incidents !== incidents || !globalThis.proctorRecordingEnabled(result.requirements)) entry.buffer.clear();
-          entry.incidents = incidents;
-        }
-        if (entry.incidents) for (const event of result.recordingEvents || []) if (event.channel === 'MOBILE_CAMERA') void entry.buffer.mark(event).catch(() => {});
-      }
-      void flushClipUploads();
       if (result.session.status === 'FINISHED') {
         await stopPublisher();
         if (signal.aborted || generation !== connectionGenerationRef.current || joiningPairRef.current || testDisconnectingRef.current) return;
@@ -1491,7 +1341,7 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
       setConnectionLost(true);
       setMessage(/令牌/.test(reason) ? '会话已失效，请重新登录' : '网络连接中断，正在自动重连…');
     }
-  }, [apiBase, clearSession, deviceId, flushClipUploads, secondCameraRequired, sessionId, sessionToken, stopPublisher, streamState, reportAlert]);
+  }, [apiBase, clearSession, deviceId, secondCameraRequired, sessionId, sessionToken, stopPublisher, streamState, reportAlert]);
 
   useEffect(() => {
     // Keep the authenticated phone connected when its camera is optional so
@@ -1734,12 +1584,12 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
             {(roomRequirements?.requireSecondCamera ?? selectedExam?.requireMiniProgram) ? <article className={`material-card ${identityPhoto ? 'done' : ''}`}>
               <header><span className="material-number">01</span><div><h2>手持身份证明照片</h2><p>使用前置摄像头拍摄本人和证件正面</p></div>{identityPhoto ? <Check className="done-icon" /> : null}</header>
               <div className="material-preview">{photoUrl ? <img src={photoUrl} alt="身份照片预览" /> : <CameraIcon size={42} />}</div>
-              <button className="secondary" type="button" onClick={() => setCaptureMode('photo')}><Camera size={18} />{identityPhoto ? '重新拍摄' : '打开摄像头拍摄'}</button>
+              <button className="secondary" type="button" onClick={() => setCaptureMode('photo')} disabled={busy !== ''}><Camera size={18} />{identityPhoto ? '重新拍摄' : '打开摄像头拍摄'}</button>
             </article> : null}
             {(roomRequirements?.requireSecondCamera ?? selectedExam?.requireMiniProgram) ? <article className={`material-card ${roomVideo ? 'done' : ''}`}>
               <header><span className="material-number">02</span><div><h2>周围环境视频</h2><p>使用后置摄像头录制 3–15 秒环境视频</p></div>{roomVideo ? <Check className="done-icon" /> : null}</header>
               <div className="material-preview">{roomVideoUrl ? <video src={roomVideoUrl} controls playsInline /> : <Video size={42} />}</div>
-              <button className="secondary" type="button" onClick={() => setCaptureMode('video')}><Video size={18} />{roomVideo ? '重新录制' : '录制环境视频'}</button>
+              <button className="secondary" type="button" onClick={() => setCaptureMode('video')} disabled={busy !== ''}><Video size={18} />{roomVideo ? '重新录制' : '录制环境视频'}</button>
             </article> : null}
             <article className={`material-card ${pairCode ? 'done' : ''}`}>
               <header><span className="material-number">03</span><div><h2>绑定电脑客户端</h2><p>{pairCode ? '客户端已绑定' : '请输入客户端显示的配对码'}</p></div>{pairCode ? <Check className="done-icon" /> : null}</header>
@@ -1794,7 +1644,7 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
             {!publicTest ? (!recordingVoice ? <button type="button" onClick={() => void startVoiceReply()} disabled={session?.status === 'FINISHED'}><Mic /><span>语音回复</span></button> : <button className="recording-control" type="button" onClick={() => voiceRecorderRef.current?.stop()}><CircleStop /><span>停止并发送</span></button>) : null}
             <button type="button" onClick={() => { void reportAlert('MOBILE_CAMERA_LOST', '考生手动上报浏览器第二机位摄像头异常'); setMessage('摄像头异常已上报管理员'); }} disabled={session?.status === 'FINISHED'}><AlertTriangle /><span>异常上报</span></button>
           </footer>
-          <div className="monitor-message" role={!sessionFinished && (recordingIssue || captureIssue) ? 'alert' : undefined}>{!sessionFinished && (recordingIssue || captureIssue) || message}</div>
+          <div className="monitor-message" role={!sessionFinished && captureIssue ? 'alert' : undefined}>{!sessionFinished && captureIssue || message}</div>
           {session?.status === 'WAITING_REVIEW' ? <button className="cancel-login" type="button" onClick={() => void cancelLogin()} disabled={busy === 'cancel'}>{busy === 'cancel' ? '正在取消…' : '取消登录请求'}</button> : null}
           </div>
         </section>

@@ -1,19 +1,24 @@
 import path from 'node:path';
 import { realpath, stat } from 'node:fs/promises';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { HeadObjectCommand } from '@aws-sdk/client-s3';
 import { prisma } from './db';
 import { reactionChannels } from './reaction-domain';
 import { getStorageSettings } from './settings';
 import { withS3Client } from './s3-client-pool';
 
-/** Call under the exam row lock when admitting a new upload or output. */
+/** Call under the exam row lock when admitting a new cache segment or output. */
 export async function reactionStoredBytes(tx: Prisma.TransactionClient, examId: string): Promise<bigint> {
-  const [raw, generated] = await Promise.all([
-    tx.mediaSegment.aggregate({ where: { examId, deletedAt: null, channel: { in: [...reactionChannels] } }, _sum: { byteSize: true } }),
-    tx.reaction.aggregate({ where: { examId }, _sum: { outputBytes: true, reservedBytes: true } }),
-  ]);
-  return BigInt(raw._sum.byteSize || 0) + (generated._sum.outputBytes || 0n) + (generated._sum.reservedBytes || 0n);
+  // The transaction has one DB connection. Read all quota components in the
+  // same statement and return their exact sum without a JS number conversion.
+  const [usage] = await tx.$queryRaw<Array<{ bytes: string }>>`
+    SELECT CAST(
+      (SELECT COALESCE(SUM(byteSize), 0) FROM \`MediaSegment\`
+       WHERE examId = ${examId} AND deletedAt IS NULL AND (LEFT(id, 7) <> 'stream_' OR reactionCache = TRUE) AND channel IN (${Prisma.join(reactionChannels)}))
+      + (SELECT COALESCE(SUM(outputBytes), 0) + COALESCE(SUM(reservedBytes), 0) FROM \`Reaction\`
+         WHERE examId = ${examId})
+      AS CHAR) AS bytes`;
+  return BigInt(usage.bytes);
 }
 
 /** Reserve before uploading materialized output; existing results still count. */
@@ -24,7 +29,9 @@ export async function reserveReactionOutput(reactionId: string, bytes: bigint): 
   await prisma.$transaction(async tx => {
     await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${owner.examId} FOR UPDATE`;
     const record = await tx.reaction.findUniqueOrThrow({ where: { id: reactionId } });
-    if (!['CAPTURING', 'COMPLETE', 'PARTIAL'].includes(record.status)) throw new Error('REACTION_JOB_CANCELLED');
+    if (!['CAPTURING', 'COMPLETE', 'PARTIAL'].includes(record.status) || (record.expiresAt && record.expiresAt <= new Date())) {
+      throw new Error('REACTION_JOB_CANCELLED');
+    }
     const config = await tx.reactionConfig.findUnique({ where: { examId: owner.examId } });
     if (!config) throw new Error('REACTION_JOB_CANCELLED');
     if (await reactionStoredBytes(tx, owner.examId) + bytes > config.maxStorageBytes) throw new Error('REACTION_STORAGE_LIMIT');

@@ -7,6 +7,9 @@ import { hashClientSessionToken, verifyClientTokenForSession, type ClientSide } 
 import { effectiveEnd } from '@/lib/contest-rules';
 import { SessionWriteQueueError, withSessionWrite } from '@/lib/session-write';
 import { storeBuffer } from '@/lib/storage';
+import { getStorageSettings } from '@/lib/settings';
+import { canonicalMediaObjectKey } from '@/lib/media-object-references';
+import { queueFailedMedia, queueUnpublishedMedia } from '@/lib/unpublished-media';
 import { options, fail, ok, toErrorMessage } from '@/lib/http';
 import type { Prisma } from '@prisma/client';
 
@@ -70,31 +73,48 @@ export async function POST(request: Request) {
     if (meta.sessionId !== authorized.id) return fail('上传会话不匹配', 403);
     await authorizeFrame(prisma, request, meta.sessionId, meta.channel);
 
-    const capturedAt = meta.capturedAt ? new Date(meta.capturedAt) : new Date();
-    const normalized = await normalizeScreenControlImage(Buffer.from(await file.arrayBuffer()));
+    const receivedAt = Date.now();
+    const capturedAt = new Date(meta.capturedAt ? Math.min(receivedAt, Date.parse(meta.capturedAt)) : receivedAt);
+    const normalized = await normalizeScreenControlImage(Buffer.from(await file.arrayBuffer()), request.signal);
     const buffer = normalized.buffer;
     await account(buffer.length);
     const { session, credentialHash } = await authorizeFrame(prisma, request, meta.sessionId, meta.channel);
     // Keep each session and credential generation separate. The live-frame
     // rows and readers are session-scoped even when members share a candidate.
     const generation = hashClientSessionToken(`live-frame:${session.id}:${credentialHash}`).slice(0, 32);
+    const settings = await getStorageSettings();
+    const prefix = `${session.examId}/${session.candidateId}/live/${session.id}/`;
     const stored = await storeBuffer(buffer, {
       filename: `live-${meta.channel}.webp`,
       contentType: normalized.contentType,
-      prefix: `${session.examId}/${session.candidateId}/live/${session.id}/${generation}`,
-      stableName: true
-    });
+      prefix: `${prefix}${generation}`,
+    }, settings);
 
-    const objectPath = stored.url || stored.objectPath;
-    const frame = await withSessionWrite(session.id, async (tx) => {
-      await authorizeFrame(tx, request, session.id, meta.channel);
-      return tx.liveFrame.upsert({
-        where: { sessionId_channel: { sessionId: session.id, channel: meta.channel } },
-        create: { examId: session.examId, candidateId: session.candidateId, sessionId: session.id,
-          channel: meta.channel, objectPath, capturedAt },
-        update: { objectPath, capturedAt }
-      });
-    }, { signal: request.signal });
+    let frame;
+    try {
+      frame = await withSessionWrite(session.id, async tx => {
+        await authorizeFrame(tx, request, session.id, meta.channel);
+        const where = { sessionId_channel: { sessionId: session.id, channel: meta.channel } };
+        const previous = await tx.liveFrame.findUnique({ where });
+        if (previous && previous.capturedAt > capturedAt) {
+          await queueUnpublishedMedia(tx, [stored.objectPath], settings, session.examId, 'live-frame');
+          return previous;
+        }
+        const current = await tx.liveFrame.upsert({ where,
+          create: { examId: session.examId, candidateId: session.candidateId, sessionId: session.id,
+            channel: meta.channel, objectPath: stored.objectPath, capturedAt },
+          update: { objectPath: stored.objectPath, capturedAt },
+        });
+        const oldKey = previous && canonicalMediaObjectKey(previous.objectPath, settings);
+        if (oldKey?.startsWith(prefix) && oldKey !== stored.objectPath) {
+          await queueUnpublishedMedia(tx, [oldKey], settings, session.examId, 'live-frame', true);
+        }
+        return current;
+      }, { signal: request.signal });
+    } catch (error) {
+      await queueFailedMedia([stored.objectPath], settings, session.examId, 'live-frame');
+      throw error;
+    }
 
     return ok({ frame, stored }, { status: 201 });
   } catch (error) {

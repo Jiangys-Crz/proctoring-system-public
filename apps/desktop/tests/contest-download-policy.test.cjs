@@ -19,4 +19,8 @@ test('saved filenames keep Chinese and sanitize filesystem paths and control cha
   assert.equal(contestDownloadFilename('../../file.zip'), 'file.zip');
   assert.equal(contestDownloadFilename('C:\\temp\\a?.zip'), 'a_.zip');
   assert.equal(contestDownloadFilename('..'), '题目附件');
+  assert.equal(contestDownloadFilename('CON.txt', true), '_CON.txt');
+  assert.equal(contestDownloadFilename('lpt¹.csv', true), '_lpt¹.csv');
+  assert.equal(contestDownloadFilename('COM1.txt', false), 'COM1.txt');
+  assert.equal(contestDownloadFilename('a'.repeat(199) + '.txt', true), 'a'.repeat(199));
 });

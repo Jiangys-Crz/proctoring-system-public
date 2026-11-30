@@ -1,6 +1,7 @@
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { link, mkdir, rename, unlink, writeFile, realpath, stat } from 'node:fs/promises';
+import { constants, createReadStream } from 'node:fs';
+import { copyFile, link, mkdir, rename, unlink, writeFile, realpath, stat } from 'node:fs/promises';
 import { PutObjectCommand, HeadObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { optionalEnv } from './env';
 import { getStorageSettings, type StorageSettings } from './settings';
@@ -10,6 +11,16 @@ export interface StoredObject {
   objectPath: string;
   url?: string;
   provider: 'LOCAL' | 'S3';
+}
+
+export const LOCAL_RECORDING_STAGING = '.proctor-recording-staging';
+
+export function isLocalRecordingStagingPath(filename: string) {
+  return filename.split(/[\\/]/).some(part => part.toLowerCase() === LOCAL_RECORDING_STAGING);
+}
+
+export function isLiveRecordingObjectPath(key: string) {
+  return /^[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/stream_[a-f0-9]{64}\.mp4$/.test(key);
 }
 
 function safeName(name: string) {
@@ -116,7 +127,19 @@ export async function storedObjectExists(key: string, expectedSize: number, dest
   } catch { return false; }
 }
 
-export async function storeBuffer(buffer: Buffer, options: { filename: string; contentType?: string; prefix?: string; stableName?: boolean; immutable?: boolean }, destination?: StorageSettings) {
+type ObjectOptions = { filename: string; contentType?: string; prefix?: string; stableName?: boolean; immutable?: boolean };
+type StagedObject = { filename: string; size: number; contentMd5?: string };
+
+export function storeBuffer(buffer: Buffer, options: ObjectOptions, destination?: StorageSettings) {
+  return storeObject(buffer, options, destination);
+}
+
+export function storeFile(file: StagedObject, options: ObjectOptions, destination?: StorageSettings) {
+  return storeObject(file, options, destination);
+}
+
+async function storeObject(data: Buffer | StagedObject, options: ObjectOptions, destination?: StorageSettings) {
+  const staged = Buffer.isBuffer(data) ? null : data;
   const settings = destination || await getStorageSettings();
   const prefix = options.prefix || 'uploads';
   const filename = options.stableName ? safeName(options.filename) : `${Date.now()}-${crypto.randomUUID()}-${safeName(options.filename)}`;
@@ -130,21 +153,32 @@ export async function storeBuffer(buffer: Buffer, options: { filename: string; c
       throw new Error('对象存储已启用，但 bucket/accessKeyId/secretAccessKey 未配置完整');
     }
 
-    await withS3Client(settings, client => client.send(
-      new PutObjectCommand({
+    let contentMd5 = staged?.contentMd5;
+    if (staged && !contentMd5) {
+      const hash = crypto.createHash('md5');
+      for await (const chunk of createReadStream(staged.filename)) hash.update(chunk);
+      contentMd5 = hash.digest('base64');
+    }
+    const stream = staged ? createReadStream(staged.filename) : null;
+    stream?.on('error', () => { /* The SDK handles errors while consuming the body. */ });
+    const signal = AbortSignal.timeout(120_000);
+    try {
+      await withS3Client(settings, client => client.send(new PutObjectCommand({
         Bucket: bucket,
         Key: key,
-        Body: buffer,
+        Body: stream || data as Buffer,
         ContentType: options.contentType,
-        ...(options.immutable ? { IfNoneMatch: '*' } : {})
-      }),
-      { abortSignal: AbortSignal.timeout(120_000) }
-    )).catch(error => {
+        // Fixed-length PUT with a precomputed transport checksum is also
+        // supported by S3-compatible services that reject aws-chunked bodies.
+        ...(staged ? { ContentLength: staged.size, ContentMD5: contentMd5 } : {}),
+        ...(options.immutable ? { IfNoneMatch: '*' } : {}),
+      }), { abortSignal: signal }), staged ? 'WHEN_REQUIRED' : undefined);
+    } catch (error) {
       // Match local atomic-link behavior: an immutable retry never rewrites
       // a complete object. Other failures must still reach the caller.
-      if (options.immutable && error?.$metadata?.httpStatusCode === 412) return;
-      throw error;
-    });
+      if (!options.immutable || !error || typeof error !== 'object' || !('$metadata' in error)
+        || (error.$metadata as { httpStatusCode?: number })?.httpStatusCode !== 412) throw error;
+    } finally { stream?.destroy(); }
     return {
       objectPath: key,
       url: settings.s3.publicBaseUrl ? `${settings.s3.publicBaseUrl.replace(/\/$/, '')}/${key}` : undefined,
@@ -154,12 +188,30 @@ export async function storeBuffer(buffer: Buffer, options: { filename: string; c
 
   const root = path.resolve(/* turbopackIgnore: true */ process.cwd(), settings.localUploadDir || './uploads');
   const fullPath = path.join(root, key);
+  const stored = { objectPath: key, url: `/api/uploads/file/${encodeObjectKey(key)}`, provider: 'LOCAL' as const };
   await mkdir(path.dirname(fullPath), { recursive: true, mode: 0o700 });
+  if (staged && options.immutable) {
+    try {
+      // The private source file is closed and validated. Publish the very
+      // same inode when staging and destination are on the same filesystem.
+      await link(staged.filename, fullPath);
+      return stored;
+    } catch (error) {
+      if (!error || typeof error !== 'object' || !('code' in error)) throw error;
+      if (error.code === 'EEXIST') return stored;
+      if (error.code !== 'EXDEV') throw error;
+      // Settings may have changed during intake or mounted a subdirectory.
+      // Retain the destination-side atomic copy/link fallback across volumes.
+    }
+  }
   // Publish complete files atomically, so a playback request cannot read a
   // half-written retry and a crash cannot replace valid evidence with a prefix.
   const temporaryPath = `${fullPath}.${crypto.randomUUID()}.tmp`;
   try {
-    await writeFile(temporaryPath, buffer, { mode: 0o600, flag: 'wx' });
+    if (staged) {
+      // A reflink is opportunistic; copyFile falls back for other filesystems.
+      await copyFile(staged.filename, temporaryPath, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+    } else await writeFile(temporaryPath, data as Buffer, { mode: 0o600, flag: 'wx' });
     if (options.immutable) {
       try { await link(temporaryPath, fullPath); }
       catch (error) { if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'EEXIST') throw error; }
@@ -169,9 +221,5 @@ export async function storeBuffer(buffer: Buffer, options: { filename: string; c
   } finally {
     await unlink(temporaryPath).catch(() => {});
   }
-  return {
-    objectPath: key,
-    url: `/api/uploads/file/${key.split('/').map(encodeURIComponent).join('/')}`,
-    provider: 'LOCAL' as const
-  };
+  return stored;
 }

@@ -45,13 +45,10 @@ function observedSession(requireSecondCamera: boolean) {
 test('a healthy classroom without second cameras takes no write locks during health scans', async () => {
   const findMany = prisma.clientSession.findMany;
   const queryRaw = prisma.$queryRaw;
-  prisma.$queryRaw = (async () => [{ id: 'session' }]) as typeof queryRaw;
   const transaction = prisma.$transaction;
   let scans = 0, locks = 0;
-  prisma.clientSession.findMany = (async () => {
-    scans++;
-    return Array.from({ length: 30 }, (_, index) => ({ ...observedSession(false), id: `session-${index}` }));
-  }) as unknown as typeof findMany;
+  prisma.$queryRaw = (async () => { scans++; return []; }) as typeof queryRaw;
+  prisma.clientSession.findMany = (async () => assert.fail('the ID scan already filters healthy sessions')) as unknown as typeof findMany;
   prisma.$transaction = (async () => { locks++; throw new Error('healthy session must not take a write lock'); }) as typeof transaction;
   try {
     assert.deepEqual(await Promise.all([markStaleSessionsOffline('exam'), markStaleSessionsOffline('exam')]), [0, 0]);
@@ -60,17 +57,19 @@ test('a healthy classroom without second cameras takes no write locks during hea
   } finally { prisma.clientSession.findMany = findMany; prisma.$transaction = transaction; prisma.$queryRaw = queryRaw; }
 });
 
-test('an already reported single-side outage takes no write lock while the required phone is online', async () => {
-  const findMany = prisma.clientSession.findMany;
+test('an outage reported after scanning is not written again while the required phone is online', async () => {
   const queryRaw = prisma.$queryRaw;
   prisma.$queryRaw = (async () => [{ id: 'session' }]) as typeof queryRaw;
   const transaction = prisma.$transaction;
-  const session = { ...observedSession(true), lastDesktopSeenAt: new Date(Date.now() - 600_000), lastMiniProgramSeenAt: new Date(), desktopOfflineAt: new Date() };
-  prisma.clientSession.findMany = (async () => [session]) as unknown as typeof findMany;
-  prisma.$transaction = (async () => { throw new Error('reported outage must not take a write lock'); }) as typeof transaction;
+  const session = { ...observedSession(true), status: 'OFFLINE', lastDesktopSeenAt: old,
+    lastMiniProgramSeenAt: new Date(), desktopOfflineAt: new Date() };
+  prisma.$transaction = (async (operation: (tx: unknown) => Promise<unknown>) => operation({
+    $queryRaw: async () => [{ id: session.id }],
+    clientSession: { findUnique: async () => session, updateMany: async () => assert.fail('outage was already reported') },
+  })) as typeof transaction;
   try {
     assert.equal(await markStaleSessionsOffline('exam'), 0);
-  } finally { prisma.clientSession.findMany = findMany; prisma.$transaction = transaction; prisma.$queryRaw = queryRaw; }
+  } finally { prisma.$transaction = transaction; prisma.$queryRaw = queryRaw; }
 });
 
 test('health transitions re-read clocks under the lock so a racing heartbeat prevents an obsolete offline alert', async () => {
@@ -80,13 +79,13 @@ test('health transitions re-read clocks under the lock so a racing heartbeat pre
   const transaction = prisma.$transaction;
   const observed = { ...observedSession(false), lastDesktopSeenAt: new Date(Date.now() - 60_000) };
   let locked = false;
-  prisma.clientSession.findMany = (async () => [observed]) as unknown as typeof findMany;
+  prisma.clientSession.findMany = (async () => assert.fail('transition candidates are re-read only after locking')) as unknown as typeof findMany;
   prisma.$transaction = (async (operation: (tx: unknown) => Promise<unknown>) => operation({
     $queryRaw: async () => { locked = true; return [{ id: observed.id }]; },
     clientSession: { findUnique: async () => {
       assert.equal(locked, true);
       return { ...observed, status: 'IN_EXAM', lastDesktopSeenAt: new Date() };
-    }, update: async () => { throw new Error('new heartbeat must prevent an offline write'); } }
+    }, updateMany: async () => { throw new Error('new heartbeat must prevent an offline write'); } }
   })) as typeof transaction;
   try { assert.equal(await markStaleSessionsOffline('exam'), 0); assert.equal(locked, true); }
   finally { prisma.clientSession.findMany = findMany; prisma.$transaction = transaction; prisma.$queryRaw = queryRaw; }

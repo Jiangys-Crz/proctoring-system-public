@@ -34,7 +34,7 @@ try {
   const proctor = await prisma.user.create({ data: { username: `${marker}-proctor`, role: 'ADMIN' } }); userIds.push(proctor.id);
   const now = new Date();
   const exam = await prisma.exam.create({ data: {
-    name: marker, createdById: owner.id, examCode: String(randomInt(1_000_000_000, 10_000_000_000)),
+    name: marker, createdById: owner.id, administrators: { create: { userId: owner.id } }, examCode: String(randomInt(1_000_000_000, 10_000_000_000)),
     startAt: new Date(+now - 60_000), latestStartAt: now, endAt: new Date(+now + 3_600_000), durationMinutes: 60,
     platform: 'HYDRO', platformBaseUrl: 'https://judge.invalid', platformContestId: marker,
     contestType: 'INDIVIDUAL', contestRule: 'XCPC', rules: '', requireMiniProgram: false, requireFrontCamera: false,

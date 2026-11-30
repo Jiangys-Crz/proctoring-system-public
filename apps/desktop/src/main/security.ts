@@ -152,12 +152,14 @@ function readDeviceId(file: string) {
   return undefined;
 }
 
+let currentDeviceId: string | undefined;
 export function getDeviceId() {
+  if (currentDeviceId) return currentDeviceId;
   const dir = app.getPath('userData');
   mkdirSync(dir, { recursive: true });
   const file = join(dir, 'device-id');
   const saved = readDeviceId(file);
-  if (saved) return saved;
+  if (saved) return (currentDeviceId = saved);
   let nativeId: string | undefined;
   if (app.isPackaged && (process.platform === 'darwin' || process.platform === 'win32')) {
     // Keep an existing Electron ID first, then recover the ID of a wx install
@@ -171,8 +173,18 @@ export function getDeviceId() {
   try {
     writeFileSync(temporary, id, { mode: 0o600, flag: 'wx' });
     renameSync(temporary, file);
-  } finally { rmSync(temporary, { force: true }); }
-  return id;
+  } catch (error) {
+    // Windows can hold the destination during startup. If another process
+    // already wrote a valid ID, keep it and preserve the existing device binding.
+    try {
+      const existing = readDeviceId(file);
+      if (existing) return (currentDeviceId = existing);
+    } catch { /* Keep the original persistence error for diagnostics. */ }
+    throw error;
+  } finally {
+    try { rmSync(temporary, { force: true }); } catch { /* The identity file is independent of temporary file cleanup. */ }
+  }
+  return (currentDeviceId = id);
 }
 
 export function getDesktopInfo() {

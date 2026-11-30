@@ -1,5 +1,5 @@
 'use client';
-import { formatScore, parseObjectiveContent, serializeObjectiveAnswers } from '@cwnupaa/proctor-shared';
+import { formatScore, NATIVE_SUBMISSION_LANGUAGES, parseObjectiveContent, serializeObjectiveAnswers } from '@cwnupaa/proctor-shared';
 
 import {
   AlertTriangle,
@@ -31,8 +31,9 @@ import {
 } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
-import { sanitizeStatementHtml, groupJudgeLanguages, statementDownloadTarget, problemTypeLabel } from '@cwnupaa/proctor-shared';
+import { rehypeStatementUnderline, sanitizeStatementHtml, statementDownloadTarget, statementImageAttachmentName, problemTypeLabel } from '@cwnupaa/proctor-shared';
 import { saveDownloadBlob } from '@/lib/file-download';
+import { acquireContestImage } from '@/lib/contest-image-downloads';
 import { startSerialPolling, submissionPollDelay, readWithDeadline } from '@/lib/contest-polling';
 import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
@@ -125,6 +126,7 @@ interface Submission {
   memory: number;
   lang: string;
   code: string;
+  answerFileName?: string;
   submittedBy?: { username: string; displayName?: string };
   testCases: Array<{ id?: number; subtaskId?: number; status?: number; score?: number; time?: number; memory?: number; message?: string }>;
   subtasks?: Record<string, { score?: number; status?: number }>;
@@ -181,6 +183,7 @@ interface ConfirmSubmission {
   lang: string;
   languageName: string;
   code: string;
+  answerFile?: File;
 }
 
 interface ExamQAData {
@@ -194,11 +197,7 @@ const notificationKey = (item: CandidateNotification) => `${item.kind}:${item.id
 function createMockContestData(rule: ContestRule = 'ioi', running = false): ContestData {
   const beginAt = new Date(Date.now() + (running ? -30 * 60_000 : 5 * 60_000));
   const endAt = new Date(beginAt.getTime() + 2 * 60 * 60 * 1000);
-  const langs = [
-    { id: 'cpp', name: 'C++ 17' },
-    { id: 'python', name: 'Python 3' },
-    { id: 'java', name: 'Java 17' }
-  ];
+  const langs = NATIVE_SUBMISSION_LANGUAGES.map(({ id, name }) => ({ id, name }));
   return {
     contest: {
       id: 'mock-contest',
@@ -405,29 +404,17 @@ function parseObjectiveAnswerCode(code: string): Record<string, ObjectiveAnswer>
   return answers;
 }
 
-const problemImageUrls = new Map<string, string>();
-const pendingProblemImages = new Map<string, Promise<string>>();
-
-function cachedProblemImage(api: ClientApi, sessionId: string, problemId: string, fileName: string) {
-  const key = `${api.base}\0${sessionId}\0${problemId}\0${fileName}`;
-  const cached = problemImageUrls.get(key);
-  if (cached) return Promise.resolve(cached);
-  const pending = pendingProblemImages.get(key);
-  if (pending) return pending;
-  const request = api.download('/api/client/contest/file', { method: 'POST', body: JSON.stringify({ sessionId, type: 'public', name: fileName, problemId }) })
-    .then(blob => {
-      const objectUrl = URL.createObjectURL(blob);
-      problemImageUrls.set(key, objectUrl);
-      return objectUrl;
-    })
-    .finally(() => pendingProblemImages.delete(key));
-  pendingProblemImages.set(key, request);
-  return request;
+function loadProblemImage(api: ClientApi, sessionId: string, problemId: string, fileName: string) {
+  const key = JSON.stringify([api.base, api.token, sessionId, problemId, fileName]);
+  return acquireContestImage(key, signal => api.download('/api/client/contest/file', {
+    method: 'POST', signal, body: JSON.stringify({ sessionId, type: 'public', name: fileName, problemId }),
+  }));
 }
 
 function ProblemStatementImage({ src, alt, api, sessionId, problemId }: { src?: string | Blob; alt?: string; api: ClientApi; sessionId: string; problemId: string }) {
   const raw = typeof src === 'string' ? src : '';
-  const direct = /^(https?:|data:|blob:)/i.test(raw);
+  const fileName = statementImageAttachmentName(raw);
+  const direct = !fileName && /^(https?:|data:|blob:)/i.test(raw);
   const [resolved, setResolved] = useState(direct ? raw : '');
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -435,17 +422,29 @@ function ProblemStatementImage({ src, alt, api, sessionId, problemId }: { src?: 
     if (direct) { setResolved(raw); setFailed(false); return; }
     if (!sessionId || !problemId) { setResolved(''); setFailed(true); return; }
     let active = true;
-    let fileName = raw.replace(/^file:\/\//i, '').split(/[?#]/)[0].split('/').pop() || '';
-    try { fileName = decodeURIComponent(fileName); } catch { setFailed(true); return; }
     if (!fileName) { setFailed(true); return; }
-    cachedProblemImage(api, sessionId, problemId, fileName)
-      .then(objectUrl => { if (!active) return; setResolved(objectUrl); setFailed(false); })
+    const image = loadProblemImage(api, sessionId, problemId, fileName);
+    image.url.then(objectUrl => { if (!active) return; setResolved(objectUrl); setFailed(false); })
       .catch(() => { if (active) setFailed(true); });
-    return () => { active = false; };
-  }, [api, direct, problemId, raw, sessionId]);
+    return () => { active = false; image.release(); };
+  }, [api, direct, fileName, problemId, raw, sessionId]);
   if (failed) return <span className="problem-image-error">图片加载失败：{alt || raw}</span>;
   if (!resolved) return <span className="problem-image-loading"><LoaderCircle className="spin" size={16} />正在加载图片</span>;
   return <img className="problem-statement-image" src={resolved} alt={alt || '题目图片'} loading="lazy" />;
+}
+
+const fileSaves = new Map<string, Promise<void>>();
+
+function saveContestFile(api: ClientApi, request: { sessionId: string; type: string; name: string; problemId?: string }) {
+  const body = JSON.stringify(request);
+  const key = JSON.stringify([api.base, api.token, body]);
+  const existing = fileSaves.get(key);
+  if (existing) return existing;
+  const saving = api.download('/api/client/contest/file', { method: 'POST', body })
+    .then(blob => saveDownloadBlob(blob, request.name))
+    .finally(() => fileSaves.delete(key));
+  fileSaves.set(key, saving);
+  return saving;
 }
 
 async function downloadStatementLink(api: ClientApi, sessionId: string, problemId: string, href: string) {
@@ -457,10 +456,7 @@ async function downloadStatementLink(api: ClientApi, sessionId: string, problemI
     window.open(target.url, '_blank', 'noopener,noreferrer');
     return;
   }
-  const blob = await api.download('/api/client/contest/file', {
-    method: 'POST', body: JSON.stringify({ sessionId, problemId, type: 'public', ...target }),
-  });
-  saveDownloadBlob(blob, target.name);
+  await saveContestFile(api, { sessionId, type: 'public', name: target.name, problemId });
 }
 
 function StatementLink({ href = '', children, api, sessionId, problemId }: { href?: string; children?: ReactNode; api: ClientApi; sessionId: string; problemId: string }) {
@@ -485,15 +481,9 @@ const HydroMarkdownSegment = memo(function HydroMarkdownSegment({ content, api, 
       return <section className="candidate-hydro-sample" key={`sample-${token[1]}-${index}`}><strong>样例 {token[1]}</strong><div>{sample.input !== undefined ? <article><span>输入</span><CodePreview code={sample.input} language="text" copyable /></article> : null}{sample.output !== undefined ? <article><span>输出</span><CodePreview code={sample.output} language="text" copyable /></article> : null}</div></section>;
     }
     if (!chunk) return null;
-    return <div className="statement-markdown candidate-hydro-markdown" key={`markdown-${index}`}><ReactMarkdown urlTransform={(url, key, node) => key === 'src' && node.tagName === 'img' || key === 'href' && statementDownloadTarget(url) ? url : defaultUrlTransform(url)} remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]} components={{ a: ({ href, children }) => <StatementLink href={href} api={api} sessionId={sessionId} problemId={problemId}>{children}</StatementLink>, img: ({ src, alt }) => <ProblemStatementImage src={src} alt={alt} api={api} sessionId={sessionId} problemId={problemId} />, code: ({ className, children }: any) => { const source = String(children).replace(/\n$/, ''); const language = className?.match(/language-([\w.+-]+)/)?.[1] || 'text'; return className || String(children).includes('\n') ? <CodePreview code={source} language={language} copyable showLineNumbers /> : <code className="hydro-inline-code">{children}</code>; }, pre: ({ children }) => <>{children}</> }}>{chunk}</ReactMarkdown></div>;
+    return <div className="statement-markdown candidate-hydro-markdown" key={`markdown-${index}`}><ReactMarkdown urlTransform={(url, key, node) => key === 'src' && node.tagName === 'img' || key === 'href' && statementDownloadTarget(url) ? url : defaultUrlTransform(url)} remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeStatementUnderline, rehypeKatex]} components={{ a: ({ href, children }) => <StatementLink href={href} api={api} sessionId={sessionId} problemId={problemId}>{children}</StatementLink>, img: ({ src, alt }) => <ProblemStatementImage src={src} alt={alt} api={api} sessionId={sessionId} problemId={problemId} />, code: ({ className, children }: any) => { const source = String(children).replace(/\n$/, ''); const language = className?.match(/language-([\w.+-]+)/)?.[1] || 'text'; return className || String(children).includes('\n') ? <CodePreview code={source} language={language} copyable showLineNumbers /> : <code className="hydro-inline-code">{children}</code>; }, pre: ({ children }) => <>{children}</> }}>{chunk}</ReactMarkdown></div>;
   })}</>;
 });
-
-function htmlAttachmentName(source: string) {
-  if (!source || /^(https?:|data:|blob:)/i.test(source)) return '';
-  const name = source.replace(/^file:\/\//i, '').split(/[?#]/)[0].split('/').pop() || '';
-  try { return decodeURIComponent(name); } catch { return ''; }
-}
 
 function HtmlStatementSegment({ content, api, sessionId, problemId }: { content: string; api: ClientApi; sessionId: string; problemId: string }) {
   const [downloadMessage, setDownloadMessage] = useState('');
@@ -502,20 +492,23 @@ function HtmlStatementSegment({ content, api, sessionId, problemId }: { content:
   const names = useMemo(() => {
     const attachments = new Set<string>();
     // The shared HTML parser extracts attributes; malformed markup never bypasses its allowlist.
-    sanitizeStatementHtml(content, { rewriteImageUrl: source => { const name = htmlAttachmentName(source); if (name) attachments.add(name); return ''; } });
+    sanitizeStatementHtml(content, { rewriteImageUrl: source => { const name = statementImageAttachmentName(source); if (name) attachments.add(name); return ''; } });
     return [...attachments];
   }, [content]);
   useEffect(() => {
     let active = true;
     if (!sessionId || !problemId || !names.length) return;
-    void Promise.all(names.map(async name => {
-      try { return [name, await cachedProblemImage(api, sessionId, problemId, name)] as const; }
-      catch { return [name, ''] as const; }
-    })).then(images => { if (active) setResolved({ key: assetKey, images: new Map(images) }); });
-    return () => { active = false; };
+    const imageDownloads = names.map(name => ({ name, download: loadProblemImage(api, sessionId, problemId, name) }));
+    for (const { name, download } of imageDownloads) {
+      void download.url.then(url => {
+        if (!active) return;
+        setResolved(current => ({ key: assetKey, images: new Map([...(current.key === assetKey ? current.images : []), [name, url]]) }));
+      }).catch(() => {});
+    }
+    return () => { active = false; imageDownloads.forEach(({ download }) => download.release()); };
   }, [api, assetKey, names, problemId, sessionId]);
   const html = sanitizeStatementHtml(content, { rewriteLinkUrl: href => statementDownloadTarget(href) ? `#statement-download=${encodeURIComponent(href)}` : href, rewriteImageUrl: source => {
-    const name = htmlAttachmentName(source);
+    const name = statementImageAttachmentName(source);
     return name ? resolved.key === assetKey ? resolved.images.get(name) || '' : '' : source;
   } });
   return <><div className="statement-html" dangerouslySetInnerHTML={{ __html: html }} onClick={event => {
@@ -650,7 +643,9 @@ function SubmissionDetail({ submission, contest, user, maximumScore, resultVisib
     <div className={`submission-result-inline ${tone}`}><strong>{resultVisible ? statusName(submission) : 'Submitted'}</strong>{scoreVisible && submission.score !== null && maximumScore !== null ? <em>得分 {formatScore(submission.score)} / {formatScore(maximumScore)}</em> : null}{resultVisible && typeof submission.passedTestCases === 'number' ? <span>通过测试点 {submission.passedTestCases}/{submission.totalTestCases}</span> : null}</div>
     <div className="submission-detail-meta"><div><span>提交用户</span><strong>{submitterName}</strong><small>{submitterUsername}</small></div><div><span>提交语言</span><strong>{languageName}</strong><small>{submission.lang}</small></div><div><span>提交时间</span><strong>{formatDate(submission.createdAt)}</strong></div></div>
     {resultVisible && submission.testCases.length > 0 ? <div className="submission-detail-tests"><div className="section-heading"><div><span className="contest-eyebrow">TEST CASES</span><h3>测试点判题结果</h3></div><span>{submission.testCases.length} 个测试点</span></div><div className={`testcase-grid detail${ksVerdictOnly ? ' verdict-only' : ''}`}>{submission.testCases.map((testCase, index) => <div className="testcase" key={`${submission.id}-detail-${index}`}><span>测试点 {index + 1}</span><strong className={testcaseStatus(testCase.status).className}>{testcaseStatus(testCase.status).text}</strong>{!ksVerdictOnly ? <><em>{typeof testCase.time === 'number' ? `${testCase.time} ms` : '—'}{typeof testCase.memory === 'number' ? ` · ${Math.ceil(testCase.memory / 1024)} MB` : ''}</em>{testCase.message ? <small>{testCase.message}</small> : null}</> : null}</div>)}</div></div> : null}
-    <div className="submission-source"><div className="section-heading"><div><span className="contest-eyebrow">SOURCE CODE</span><h3>{submission.lang === '_' ? '提交答案' : '提交代码'}</h3></div><span>{submission.code.length.toLocaleString()} 字符</span></div><CodePreview code={submission.detailsLoaded === false ? '正在加载提交详情…' : submission.code || '暂未返回代码内容'} language={submission.lang} toolbarLabel={submission.lang === '_' ? '提交答案' : 'Source Code'} languageLabel={languageName} showLineNumbers className="submission-detail-code" /></div>
+    <div className="submission-source"><div className="section-heading"><div><h3>{submission.lang === '_' ? '提交答案' : '提交代码'}</h3></div>{!submission.answerFileName ? <span>{submission.code.length.toLocaleString()} 字符</span> : null}</div>{submission.answerFileName
+      ? <p>{submission.answerFileName}</p>
+      : <CodePreview code={submission.detailsLoaded === false ? '正在加载提交详情…' : submission.code || '暂未返回代码内容'} language={submission.lang} toolbarLabel={submission.lang === '_' ? '提交答案' : 'Source Code'} languageLabel={languageName} showLineNumbers className="submission-detail-code" />}</div>
   </section></div>;
 }
 
@@ -700,6 +695,9 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
   const [page, setPage] = useState<ContestPage>('overview');
   const [activePid, setActivePid] = useState<number | null>(null);
   const [codeByPid, setCodeByPid] = useState<Record<string, string>>({});
+  const [answerFileByPid, setAnswerFileByPid] = useState<Record<string, File | undefined>>({});
+  const answerFileInput = useRef<HTMLInputElement>(null);
+  useEffect(() => setAnswerFileByPid({}), [sessionId]);
   const [langByPid, setLangByPid] = useState<Record<string, string>>({});
   const [objectiveAnswers, setObjectiveAnswers] = useState<Record<string, Record<string, ObjectiveAnswer>>>({});
   const [submissions, setSubmissions] = useState<Submission[]>([]);
@@ -777,11 +775,13 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
   const activeObjective = useMemo(() => activeProblem?.problemType === 'objective' ? parseObjectiveProblem(activeProblem.content) : { blocks: [], questions: [] }, [activeProblem]);
   const activeCode = activeProblem ? codeByPid[String(activeProblem.pid)] || '' : '';
   const activeObjectiveAnswers = activeProblem ? objectiveAnswers[String(activeProblem.pid)] || {} : {};
+  const availableLanguages = data?.contest.langs;
   const effectiveLanguages = useMemo(() => {
-    if (!activeProblem) return data?.contest.langs || [];
-    const allowed = new Set(activeProblem.languages);
-    return data?.contest.langs.filter(lang => allowed.has(lang.id)) || [];
-  }, [activeProblem, data?.contest.langs]);
+    if (!activeProblem || !availableLanguages) return [];
+    const problemLanguages = new Set(activeProblem.languages);
+    const contestLanguages = new Set(availableLanguages.map(language => language.id));
+    return NATIVE_SUBMISSION_LANGUAGES.filter(language => problemLanguages.has(language.id) && contestLanguages.has(language.id));
+  }, [activeProblem, availableLanguages]);
   const savedLang = activeProblem ? langByPid[String(activeProblem.pid)] : '';
   const activeLang = effectiveLanguages.some(language => language.id === savedLang) ? savedLang : effectiveLanguages[0]?.id || '';
 
@@ -1031,10 +1031,7 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
         localStorage.removeItem(`proctor.contest.objective.${sessionId}.${activeProblem.pid}`);
       }
     }
-    if (!langByPid[String(activeProblem.pid)]) {
-      setLangByPid((current) => ({ ...current, [String(activeProblem.pid)]: activeProblem.languages[0] || data?.contest.langs[0]?.id || 'cpp' }));
-    }
-  }, [activeProblem, data?.contest.langs, data?.user.username, langByPid, sessionId, submissions]);
+  }, [activeProblem, data?.user.username, sessionId, submissions]);
 
   const examStarted = Boolean(data && (data.session.status === 'IN_EXAM' || data.session.status === 'LOCKED' || data.session.status === 'FINISHED' || data.session.startedAt));
   const effectiveEndAt = data ? new Date(data.session.effectiveEndAt || data.contest.endAt).getTime() : 0;
@@ -1312,10 +1309,14 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
         window.setTimeout(() => setNotice(''), 5000);
         return;
       }
-      const result = await api.request<Submission & { submissionId: string }>('/api/client/contest/submit', {
-        method: 'POST',
-        body: JSON.stringify({ sessionId, pid: confirm.problem.pid, lang: confirm.lang, code: confirm.code })
-      });
+      const path = '/api/client/contest/submit';
+      const result = confirm.answerFile
+        ? await api.upload<Submission & { submissionId: string }>(path, confirm.answerFile, confirm.answerFile.name,
+          { sessionId, pid: String(confirm.problem.pid), lang: confirm.lang })
+        : await api.request<Submission & { submissionId: string }>(path, {
+          method: 'POST', body: JSON.stringify({ sessionId, pid: confirm.problem.pid, lang: confirm.lang, code: confirm.code }),
+        });
+      if (confirm.answerFile) setAnswerFileByPid(current => ({ ...current, [confirm.problem.pid]: undefined }));
       const submission = { ...result, id: result.submissionId, code: confirm.code };
       ++submissionsReadVersion.current;
       setSubmissions((current) => [submission, ...current.filter((item) => item.id !== submission.id)]);
@@ -1384,11 +1385,7 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
         saveDownloadBlob(blob, file.name);
         return;
       }
-      const blob = await api.download('/api/client/contest/file', {
-        method: 'POST',
-        body: JSON.stringify({ sessionId, type: file.type, name: file.name, problemId: file.problemId })
-      });
-      saveDownloadBlob(blob, file.name);
+      await saveContestFile(api, { sessionId, type: file.type, name: file.name, problemId: file.problemId });
     } catch (cause) {
       setNotice(cause instanceof Error ? cause.message : '文件下载失败');
     } finally {
@@ -1413,6 +1410,11 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
   const selectedResultVisible = Boolean(selectedSubmission) && data.contest.rule !== 'oi' && !selectedSubmission?.resultHidden;
   const selectedScoreVisible = selectedResultVisible && data.contest.rule !== 'acm' && selectedSubmission?.scoreVisible !== false;
   const activeObjectiveCode = activeProblem?.problemType === 'objective' ? objectiveAnswerCode(activeObjectiveAnswers) : '';
+  const isAnswerSubmission = activeProblem?.problemType === 'submit_answer';
+  const requiresAnswerArchive = isAnswerSubmission && activeProblem?.config?.subType === 'multi';
+  const activeAnswerFile = isAnswerSubmission && activeProblem ? answerFileByPid[activeProblem.pid] : undefined;
+  const canSubmitAnswer = activeAnswerFile ? activeAnswerFile.size > 0 && activeAnswerFile.size <= 8 * 1024 ** 2
+    : !requiresAnswerArchive && Boolean(activeCode.trim());
   const activeObjectiveAnsweredCount = activeObjective.questions.filter((question) => {
     const answer = activeObjectiveAnswers[question.id];
     return Array.isArray(answer) ? answer.length > 0 : Boolean(answer?.trim());
@@ -1564,7 +1566,7 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
               <button onClick={() => navigate({ page: 'problemSubmissions', pid: activeProblem.pid })}><History size={16} />提交记录</button>
               {activeProblem.problemType === 'objective'
                 ? <button className="primary" disabled={!canSubmit || !activeObjectiveCode.trim()} onClick={() => openSubmissionConfirm({ problem: activeProblem, lang: '_', languageName: '提交答案', code: activeObjectiveCode })}><Send size={16} />提交答案</button>
-                : <button className="primary" disabled={!canSubmit} onClick={() => navigate({ page: 'submit', pid: activeProblem.pid })}><Send size={16} />提交代码</button>}
+                : <button className="primary" disabled={!canSubmit} onClick={() => navigate({ page: 'submit', pid: activeProblem.pid })}><Send size={16} />{isAnswerSubmission ? '提交答案' : '提交代码'}</button>}
             </section>
           </aside>
         </div> : null}
@@ -1572,10 +1574,23 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
         {page === 'submit' && activeProblem ? <div className="candidate-submit-page">
           <aside className="nova-submit-sidebar"><section className="nova-problem-info"><h2>题目信息</h2><dl><div><dt>题号</dt><dd>{activeProblem.index}</dd></div><div><dt>时间限制</dt><dd>{activeProblem.timeLimit ? `${activeProblem.timeLimit} ms` : '—'}</dd></div><div><dt>空间限制</dt><dd>{activeProblem.memoryLimit ? `${activeProblem.memoryLimit} MB` : '—'}</dd></div></dl><div className="candidate-problem-actions"><button className="primary" onClick={() => navigate({ page: 'problem', pid: activeProblem.pid })}>查看题目</button><button onClick={() => navigate({ page: 'problemSubmissions', pid: activeProblem.pid })}><History size={16} />提交记录</button></div></section></aside>
           <section className="candidate-submit-card">
-            <div className="candidate-submit-title"><div><h2>递交代码</h2><p>{activeProblem.index} · {activeProblem.title}</p></div><Code2 size={22} /></div>
-            <label className="candidate-language-field">语言<select value={activeLang} onChange={event => setLangByPid(current => ({ ...current, [String(activeProblem.pid)]: event.target.value }))}>{groupJudgeLanguages(effectiveLanguages).map(group => <optgroup key={group.id} label={group.name}>{group.versions.map(language => <option key={language.id} value={language.id}>{language.name} ({language.id})</option>)}</optgroup>)}</select></label>
-            {!effectiveLanguages.length ? <p role="alert">{data.contest.languagesError || '暂未获取到本题可用语言，请重试；若仍不可用，请联系管理员检查评测服务及题目语言限制。'} <button className="contest-button secondary" type="button" onClick={() => void loadContest()}><RefreshCw size={16} />重新获取语言</button></p> : null}<label className="candidate-code-field">代码<HighlightCodeEditor value={activeCode} onChange={updateCode} language={activeLang} rows={25} placeholder="粘贴或编写你的代码" /></label>
-            <div className="candidate-submit-actions"><button className="contest-button submit-code-button" disabled={!activeCode.trim() || !canSubmit || !activeLang} onClick={() => openSubmissionConfirm({ problem: activeProblem, lang: activeLang, languageName: effectiveLanguages.find(language => language.id === activeLang)?.name || activeLang, code: activeCode })}><Send size={17} />{canSubmit ? '提交测评' : submissionDisabledReason}</button></div>
+            <div className="candidate-submit-title"><div><h2>{isAnswerSubmission ? '递交答案' : '递交代码'}</h2><p>{activeProblem.index} · {activeProblem.title}</p></div><Code2 size={22} /></div>
+            {isAnswerSubmission ? <label className="candidate-language-field">{requiresAnswerArchive ? 'ZIP 答案包' : '答案文件'}（最大 8 MiB）
+              <input key={activeProblem.pid} ref={answerFileInput} type="file" accept={requiresAnswerArchive ? '.zip,application/zip' : undefined}
+                onChange={event => { const file = event.currentTarget.files?.[0]; setAnswerFileByPid(current => ({ ...current, [activeProblem.pid]: file })); }} />
+            </label> : <label className="candidate-language-field">语言<select value={activeLang} disabled={!effectiveLanguages.length}
+              onChange={event => setLangByPid(current => ({ ...current, [String(activeProblem.pid)]: event.target.value }))}>
+              {effectiveLanguages.map(language => <option key={language.id} value={language.id}>{language.name}</option>)}
+            </select></label>}
+            {activeAnswerFile ? <div className="candidate-submit-actions"><span>{activeAnswerFile.name}</span>
+              <button type="button" className="contest-button secondary" onClick={() => {
+                if (answerFileInput.current) answerFileInput.current.value = '';
+                setAnswerFileByPid(current => ({ ...current, [activeProblem.pid]: undefined }));
+              }}>移除文件</button></div> : null}
+            {!isAnswerSubmission && !effectiveLanguages.length ? <p role="alert">{data.contest.languagesError || '暂未获取到本题可用语言，请联系管理员检查判题机和题目语言限制。'} <button className="contest-button secondary" type="button" onClick={() => void loadContest()}><RefreshCw size={16} />重新获取语言</button></p> : null}
+            {activeAnswerFile && !canSubmitAnswer ? <p role="alert">请选择大于 0 字节且不超过 8 MiB 的答案文件。</p> : null}
+            {!requiresAnswerArchive && !activeAnswerFile ? <label className="candidate-code-field">{isAnswerSubmission ? '文本答案' : '代码'}<HighlightCodeEditor value={activeCode} onChange={updateCode} language={isAnswerSubmission ? '_' : activeLang} rows={25} placeholder={isAnswerSubmission ? '填写文本答案' : '粘贴或编写你的代码'} /></label> : null}
+            <div className="candidate-submit-actions"><button className="contest-button submit-code-button" disabled={!canSubmit || (isAnswerSubmission ? !canSubmitAnswer : !activeCode.trim() || !activeLang)} onClick={() => openSubmissionConfirm({ problem: activeProblem, lang: isAnswerSubmission ? '_' : activeLang, languageName: isAnswerSubmission ? '提交答案' : effectiveLanguages.find(language => language.id === activeLang)?.name || activeLang, code: activeAnswerFile ? '' : activeCode, answerFile: activeAnswerFile })}><Send size={17} />{canSubmit ? '提交测评' : submissionDisabledReason}</button></div>
           </section>
         </div> : null}
 
@@ -1625,8 +1640,8 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
         </header>
         <div className="nova-dialog-body">
           <p>{confirm.problem.index} · {confirm.problem.title}</p>
-          <div className="confirm-language"><span>提交类型</span><strong>{confirm.languageName}</strong><span>内容长度</span><strong>{confirm.code.length.toLocaleString()} 字符</strong></div>
-          <CodePreview code={confirm.code} language={confirm.lang} showLineNumbers className="confirm-code-preview" />
+          <div className="confirm-language"><span>提交类型</span><strong>{confirm.languageName}</strong><span>{confirm.answerFile ? '文件大小' : '内容长度'}</span><strong>{confirm.answerFile ? formatFileSize(confirm.answerFile.size) : `${confirm.code.length.toLocaleString()} 字符`}</strong></div>
+          {confirm.answerFile ? <p>{confirm.answerFile.name}</p> : <CodePreview code={confirm.code} language={confirm.lang} showLineNumbers className="confirm-code-preview" />}
           {submissionError ? <p className="nova-dialog-error" role="alert">{submissionError}</p> : null}
         </div>
         <footer className="nova-dialog-footer">

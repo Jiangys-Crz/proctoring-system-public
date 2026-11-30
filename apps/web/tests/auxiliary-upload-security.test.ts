@@ -29,9 +29,7 @@ test('rate-limited or saturated live frames and QA images do not read or decode 
     for (const reason of ['rate', 'capacity']) {
       if (reason === 'capacity') {
         count = 1;
-        const configured = Number(process.env.UPLOAD_MAX_CONCURRENT || 4);
-        const maximum = Number.isSafeInteger(configured) ? Math.max(1, Math.min(16, configured)) : 4;
-        for (let index = 0; index < maximum; index++) releases.push(acquireUploadSlot());
+        for (let index = 0; index < 4; index++) releases.push(acquireUploadSlot());
         const duplicate = await import(new URL('../src/lib/upload-security.ts', import.meta.url).href + '?upload-route-bundle');
         assert.throws(() => duplicate.acquireUploadSlot(), (error: unknown) => error instanceof duplicate.UploadSecurityError,
           'a second bundle cannot allocate a separate set of upload slots');
@@ -66,7 +64,8 @@ test('rate-limited or saturated live frames and QA images do not read or decode 
 test('legacy live-frame uploads keep team members and rotated session credentials isolated', async () => {
   const root = await mkdtemp(join(tmpdir(), 'proctor-live-frames-'));
   const original = { authorize: prisma.clientSession.findFirst, session: prisma.clientSession.findUnique,
-    setting: prisma.systemSetting.findUnique, limiter: prisma.requestRateBucket.upsert, transaction: prisma.$transaction };
+    setting: prisma.systemSetting.findUnique, limiter: prisma.requestRateBucket.upsert, transaction: prisma.$transaction,
+    deletions: prisma.fileDeletionJob.createMany };
   const now = Date.now();
   const team = { examId: 'exam-id', candidateId: 'shared-team', revokedAt: null, status: 'IN_EXAM',
     startedAt: new Date(now - 5_000), candidate: { status: 'ONLINE_NORMAL', startedAt: new Date(now - 5_000) },
@@ -79,6 +78,10 @@ test('legacy live-frame uploads keep team members and rotated session credential
   const rows = new Map([first, second].map(session => [session.id, session]));
   let rotateBeforePublish = false;
   const published: string[] = [];
+  const latest = new Map<string, { sessionId: string; objectPath: string; capturedAt: Date }>();
+  const cleanup: string[] = [];
+  const recordCleanup = async ({ data }: { data: { objectPath: string }[] }) => { cleanup.push(...data.map(item => item.objectPath)); return { count: data.length }; };
+  prisma.fileDeletionJob.createMany = recordCleanup as never;
   prisma.systemSetting.findUnique = (async ({ where }: { where: { key: string } }) => where.key === 'storage'
     ? { value: { provider: 'LOCAL', localUploadDir: root } } : null) as never;
   prisma.clientSession.findFirst = (async ({ where }: { where: { OR: Array<{ desktopTokenHash?: string }> } }) => {
@@ -97,10 +100,15 @@ test('legacy live-frame uploads keep team members and rotated session credential
       }
       return rows.get(where.id);
     } },
-    liveFrame: { upsert: async ({ create }: { create: { objectPath: string } }) => {
-      published.push(create.objectPath);
-      return create;
-    } }
+    fileDeletionJob: { createMany: recordCleanup },
+    liveFrame: {
+      findUnique: async ({ where }: { where: { sessionId_channel: { sessionId: string } } }) => latest.get(where.sessionId_channel.sessionId) || null,
+      upsert: async ({ create }: { create: { sessionId: string; objectPath: string; capturedAt: Date } }) => {
+        published.push(create.objectPath);
+        latest.set(create.sessionId, create);
+        return create;
+      }
+    }
   })) as never;
   const upload = async (id: string, token: string, color: string) => {
     const image = await sharp({ create: { width: 24, height: 24, channels: 3, background: color } }).png().toBuffer();
@@ -130,28 +138,32 @@ test('legacy live-frame uploads keep team members and rotated session credential
     rotateBeforePublish = true;
     assert.equal((await upload(first.id, initial.token, 'green')).status, 401);
     assert.equal(published.length, 2);
+    assert.equal(cleanup.length, 1, 'a frame rejected after storage is queued for deletion');
+    assert(!cleanup.includes(oneKey), 'the failed replacement never queues the currently published file');
     const lastOldImage = await readFile(join(root, oneKey));
     const refreshed = await upload(first.id, replacement.token, 'yellow');
     assert.equal(refreshed.status, 201);
     const refreshedKey = (await refreshed.json()).data.stored.objectPath;
     assert.notEqual(refreshedKey, oneKey);
+    assert(cleanup.includes(oneKey), 'superseding a frame atomically queues the previous file');
+    assert(!cleanup.includes(twoKey), 'team members keep their current frames');
     assert.deepEqual(await readFile(join(root, oneKey)), lastOldImage,
       'the earlier signed byte path never exposes frames of the replacement credentials');
   } finally {
     prisma.clientSession.findFirst = original.authorize; prisma.clientSession.findUnique = original.session;
     prisma.systemSetting.findUnique = original.setting; prisma.requestRateBucket.upsert = original.limiter;
-    prisma.$transaction = original.transaction;
+    prisma.$transaction = original.transaction; prisma.fileDeletionJob.createMany = original.deletions;
     await rm(root, { recursive: true, force: true });
   }
 });
 
 test('WebRTC signaling rejects oversized bodies before reaching the media server', async () => {
-  const original = { session: prisma.clientSession.findUnique, fetch: globalThis.fetch };
+  const original = { query: prisma.$queryRaw, fetch: globalThis.fetch };
   const token = createClientSessionToken();
-  prisma.clientSession.findUnique = (async () => ({
-    id: 'sample-session', desktopTokenHash: token.tokenHash, revokedAt: null, status: 'IN_EXAM',
-    exam: { endAt: new Date(Date.now() + 60_000) }
-  })) as never;
+  prisma.$queryRaw = (async () => [{
+    id: 'sample-session', examId: 'exam', desktopTokenHash: token.tokenHash, revokedAt: null, status: 'IN_EXAM',
+    roomId: 'room', endAt: new Date(Date.now() + 60_000)
+  }]) as never;
   let forwarded = 0;
   globalThis.fetch = async (target, init) => {
     forwarded++;
@@ -189,7 +201,7 @@ test('WebRTC signaling rejects oversized bodies before reaching the media server
     assert.equal((await stopWebRtc(deleteRequest(location))).status, 204);
     assert.equal(forwarded, 2);
   } finally {
-    prisma.clientSession.findUnique = original.session;
+    prisma.$queryRaw = original.query;
     globalThis.fetch = original.fetch;
   }
 });

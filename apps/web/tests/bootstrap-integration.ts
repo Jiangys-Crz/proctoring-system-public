@@ -42,7 +42,7 @@ try {
   assert.equal(results.filter(Boolean).length, 1, 'concurrent workers create exactly one initial administrator');
   const created = await prisma.user.findUniqueOrThrow({ where: { username: initial.username } });
   assert.equal(created.role, 'SUPER_ADMIN');
-  assert.equal(await bcrypt.compare(digestPasswordForStorage('LocalDemoOnly403!'), created.passwordHash!), true);
+  assert.equal(await bcrypt.compare(digestPasswordForStorage('proctor-dev-only-password'), created.passwordHash!), true);
   assert.deepEqual((await prisma.systemSetting.findUniqueOrThrow({ where: { key: initial.key } })).value, { complete: true });
   await prisma.user.delete({ where: { id: created.id } });
   assert.equal(await ensureBootstrapAdministrator(initial.client), false);

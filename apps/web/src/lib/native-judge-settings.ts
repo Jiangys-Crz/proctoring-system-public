@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from './db';
+import { DEFAULT_NATIVE_JUDGE_NODE_CONCURRENCY, MAX_NATIVE_JUDGE_NODE_CONCURRENCY } from './native-judge-limits';
 import { createSettingCache } from './setting-cache';
 
 const SETTING_KEY = 'native-judge-nodes';
@@ -19,24 +20,30 @@ const BaseUrl = z.string().trim().max(512).transform((value, ctx) => {
     return z.NEVER;
   }
 });
+const Concurrency = z.number().int().min(1).max(MAX_NATIVE_JUDGE_NODE_CONCURRENCY);
 
 const NativeJudgeNodeSchema = z.object({
   id: NativeJudgeNodeId,
   name: z.string().trim().min(1).max(80),
   baseUrl: BaseUrl,
   enabled: z.boolean(),
+  concurrency: Concurrency.default(DEFAULT_NATIVE_JUDGE_NODE_CONCURRENCY),
   secret: Secret.optional(),
 });
-const Nodes = z.array(NativeJudgeNodeSchema).max(MAX_NATIVE_JUDGE_NODES).superRefine((nodes, ctx) => {
+
+function validateUniqueNodes(nodes: { id: string; baseUrl: string }[], ctx: z.RefinementCtx) {
   for (const key of ['id', 'baseUrl'] as const) {
     if (new Set(nodes.map(node => node[key])).size !== nodes.length) {
       ctx.addIssue({ code: 'custom', message: key === 'id' ? '判题节点编号重复' : '判题节点地址重复' });
     }
   }
-});
+}
 
-export const SaveNativeJudgeNodesSchema = z.object({ nodes: Nodes, revision: z.string().uuid().nullable().optional() });
-const Stored = z.object({ nodes: Nodes, revision: z.string().uuid() });
+const StoredNodes = z.array(NativeJudgeNodeSchema).max(MAX_NATIVE_JUDGE_NODES).superRefine(validateUniqueNodes);
+const InputNodes = z.array(NativeJudgeNodeSchema.extend({ concurrency: Concurrency.optional() }))
+  .max(MAX_NATIVE_JUDGE_NODES).superRefine(validateUniqueNodes);
+export const SaveNativeJudgeNodesSchema = z.object({ nodes: InputNodes, revision: z.string().uuid().nullable().optional() });
+const Stored = z.object({ nodes: StoredNodes, revision: z.string().uuid() });
 export type NativeJudgeNode = z.infer<typeof NativeJudgeNodeSchema>;
 type NativeJudgeSettings = { nodes: NativeJudgeNode[]; revision: string | null; usingDefault: boolean };
 
@@ -73,8 +80,9 @@ export async function saveNativeJudgeSettings(input: z.infer<typeof SaveNativeJu
         throw new NativeJudgeSettingsError('判题节点配置已被修改，请刷新后再保存', 409);
       }
       const previous = new Map(current.nodes.map(node => [node.id, node]));
-      const nodes = input.nodes.map(node => {
-        const prior = previous.get(node.id);
+      const nodes = input.nodes.map((draft): NativeJudgeNode => {
+        const prior = previous.get(draft.id);
+        const node = { ...draft, concurrency: draft.concurrency ?? prior?.concurrency ?? DEFAULT_NATIVE_JUDGE_NODE_CONCURRENCY };
         if (!node.baseUrl.startsWith('https://') && (node.id !== 'default' || node.baseUrl !== defaultBaseUrl())) {
           throw new NativeJudgeSettingsError(`节点 ${node.name} 必须使用 HTTPS`);
         }

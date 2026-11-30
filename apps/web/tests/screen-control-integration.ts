@@ -20,7 +20,7 @@ const users: string[] = [];
 const uploads: string[] = [];
 async function newExam(ownerId: string) {
   const exam = await prisma.exam.create({ data: {
-    examCode: String(randomInt(1000000000, 10000000000)), name: marker, createdById: ownerId,
+    examCode: String(randomInt(1000000000, 10000000000)), name: marker, createdById: ownerId, administrators: { create: { userId: ownerId } },
     startAt: new Date('2099-01-01'), latestStartAt: new Date('2099-01-01'), endAt: new Date('2099-01-02'),
     durationMinutes: 120, platform: 'HYDRO', platformBaseUrl: 'http://localhost', platformContestId: marker,
     contestType: 'INDIVIDUAL', rules: 'Screen control integration', requireMiniProgram: false,

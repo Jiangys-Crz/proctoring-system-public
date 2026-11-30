@@ -1,11 +1,12 @@
 import { createRequestAdmission, isRequestAdmissionError } from './request-admission';
 import { fail } from './http';
+import { transferConcurrency } from './transfer-concurrency';
 
 const shared = globalThis as typeof globalThis & { attachmentAdmission?: ReturnType<typeof createRequestAdmission> };
-const acquire = shared.attachmentAdmission ??= createRequestAdmission(4, 64, 5000);
+const acquire = shared.attachmentAdmission ??= createRequestAdmission(transferConcurrency('ATTACHMENT_DOWNLOAD_MAX_CONCURRENT', 12, 48), 128, 5000);
 
 /** Keep the slot for the whole streamed body, not just the upstream headers. */
-export function holdAttachment(response: Response, signal: AbortSignal, release: () => void, timeoutMs = 60_000) {
+export function holdAttachment(response: Response, signal: AbortSignal, release: () => void, timeoutMs = 60_000, timeoutMode: 'total' | 'idle' = 'total') {
   const reader = response.body!.getReader();
   let closed = false;
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -40,7 +41,10 @@ export function holdAttachment(response: Response, signal: AbortSignal, release:
         const next = await reader.read();
         if (closed) return;
         if (next.done) { value.close(); finish(); releaseReader(); }
-        else value.enqueue(next.value);
+        else {
+          if (timeoutMode === 'idle') timer.refresh();
+          value.enqueue(next.value);
+        }
       } catch (error) {
         if (!closed) { value.error(error); finish(); }
         releaseReader();
@@ -61,7 +65,7 @@ export async function admittedAttachment(request: Request, handle: () => Promise
     release = await acquire(request.signal);
     const response = await handle();
     if (!response.ok || !response.body) return response;
-    const streamed = holdAttachment(response, request.signal, release);
+    const streamed = holdAttachment(response, request.signal, release, 90_000, 'idle');
     release = undefined;
     return streamed;
   } catch (error) {

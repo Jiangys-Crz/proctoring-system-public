@@ -28,7 +28,8 @@ export async function relaunchWindowsAdministrator(runtime: Runtime, launch = ()
 export async function ensureWindowsAdministrator(runtime: Runtime, dialogs: Pick<Dialog, 'showMessageBox'>, {
   status = () => readClientWindowsElevation(windowsSecurityHelper(runtime, 'token-probe'), detail => writeStartupDiagnostic(runtime, 'administrator-probe-failed', detail)),
   relaunch = () => relaunchWindowsAdministrator(runtime),
-}: { status?: () => Promise<ElevationStatus>; relaunch?: () => Promise<ElevationLaunchResult | 'replaced'> } = {}) {
+  elevatedRelaunch = process.argv.includes('--proctor-elevated-relaunch'),
+}: { status?: () => Promise<ElevationStatus>; relaunch?: () => Promise<ElevationLaunchResult | 'replaced'>; elevatedRelaunch?: boolean } = {}) {
   const readStatus = async () => {
     const current = await status();
     writeStartupDiagnostic(runtime, 'administrator-status', current);
@@ -43,6 +44,15 @@ export async function ensureWindowsAdministrator(runtime: Runtime, dialogs: Pick
     elevation = await readStatus();
   }
   if (elevation === 'elevated') return true;
+  if (elevatedRelaunch) {
+    writeStartupDiagnostic(runtime, 'administrator-relaunch', 'replacement still holds a standard token');
+    await dialogs.showMessageBox({
+      type: 'error', title: '管理员授权未生效', message: 'Windows 重新启动了客户端，但当前进程仍使用普通权限。',
+      detail: '请关闭客户端后右键选择“以管理员身份运行”。若仍失败，请联系监考老师并提供启动日志。',
+      buttons: ['关闭客户端'], noLink: true,
+    });
+    return false;
+  }
   let result: ElevationLaunchResult | undefined;
   while (true) {
     const choice = await dialogs.showMessageBox({ type: 'warning', title: '需要管理员权限',

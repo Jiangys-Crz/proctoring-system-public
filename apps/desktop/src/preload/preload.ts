@@ -3,6 +3,8 @@ import QRCode from 'qrcode';
 import type { ProctorApi } from '../shared/types';
 
 const api: ProctorApi = {
+  rendererReady: launch => ipcRenderer.invoke('renderer-lifecycle:ready', launch),
+  rendererStartFailed: launch => ipcRenderer.invoke('renderer-lifecycle:failed', launch),
   saveRendererRecovery: value => ipcRenderer.invoke('renderer-recovery:save', value),
   getRendererRecovery: () => ipcRenderer.invoke('renderer-recovery:get'),
   rendererRecoveryComplete: () => ipcRenderer.invoke('renderer-recovery:complete'),
@@ -43,6 +45,9 @@ const api: ProctorApi = {
   setContestScope: (baseUrl: string, contestId: string, clientWebUrl?: string, platform?: string, backendOrigin?: string) => ipcRenderer.invoke('browser:setContestScope', baseUrl, contestId, clientWebUrl, platform, backendOrigin),
   setExamBrowserPolicy: policy => ipcRenderer.invoke('browser:setExamBrowserPolicy', policy),
   setExamBrowserOpen: open => ipcRenderer.invoke('browser:setExamBrowserOpen', open),
+  resetExamBrowserLogin: () => ipcRenderer.invoke('browser:resetExamBrowserLogin'),
+  examBrowserPdfAvailable: guestId => ipcRenderer.invoke('browser:pdfAvailable', guestId),
+  saveExamBrowserPdf: guestId => ipcRenderer.invoke('browser:savePdf', guestId),
   installNovaJudgeLogin: (login: unknown) => ipcRenderer.invoke('browser:installNovaJudgeLogin', login),
   installHydroBrowserLogin: (login: unknown) => ipcRenderer.invoke('browser:installHydroBrowserLogin', login),
   getNovaJudgeSubmitStatus: () => ipcRenderer.invoke('novajudge-submit:status'),

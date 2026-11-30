@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import { ContestDisplay } from '@/components/contest-display/ContestDisplay';
 
 export const metadata: Metadata = {
-  title: 'XCPC Presentation',
+  title: 'XCPC 大屏',
   referrer: 'no-referrer',
   robots: { index: false, follow: false },
 };

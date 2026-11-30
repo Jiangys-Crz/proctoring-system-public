@@ -1,0 +1,12 @@
+import { createRequestAdmission } from './request-admission';
+
+// Signaling holds a slot while MediaMTX calls back into the web application.
+// Callbacks and connection cleanup run outside these queues.
+const shared = globalThis as typeof globalThis & {
+  mediaPublishOfferAdmission?: ReturnType<typeof createRequestAdmission>;
+  mediaBroadcastOfferAdmission?: ReturnType<typeof createRequestAdmission>;
+  mediaReadOfferAdmission?: ReturnType<typeof createRequestAdmission>;
+};
+export const acquireMediaPublishOffer = shared.mediaPublishOfferAdmission ??= createRequestAdmission(24, 256, 3000);
+export const acquireMediaReadOffer = shared.mediaReadOfferAdmission ??= createRequestAdmission(16, 128, 3000);
+export const acquireMediaBroadcastOffer = shared.mediaBroadcastOfferAdmission ??= createRequestAdmission(8, 96, 3000);

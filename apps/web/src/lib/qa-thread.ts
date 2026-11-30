@@ -142,7 +142,7 @@ export async function reconcileQuestionPublication(tx: Prisma.TransactionClient,
 /** Serve stored image URLs from this installation. */
 export function localQaContent(content: string) {
   const base = (process.env.APP_BASE_URL || '').replace(/\/+$/, '');
-  return content.replace(/(?<![A-Za-z0-9:/])\/api\/qa-assets\/[a-f0-9-]{36}\?key=[A-Za-z0-9_-]{43}/gi, value => base + value);
+  return content.replace(/(?<![A-Za-z0-9:/])\/api\/qa-assets\/[a-f0-9-]{36}\?(?:key|asset)=[A-Za-z0-9_-]{43}/gi, value => base + value);
 }
 export function qaContentDto<T>(value: T): T {
   if (typeof value === 'bigint') return value.toString() as T;

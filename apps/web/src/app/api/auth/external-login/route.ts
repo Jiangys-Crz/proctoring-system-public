@@ -7,6 +7,7 @@ import { ExternalLoginError } from '@/lib/cwnupaa';
 import { UploadSecurityError } from '@/lib/upload-security';
 import { consumeAdministratorLoginAttempt } from '@/lib/login-attempts';
 import { options, fail, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
+import { admittedAdministratorLogin } from '@/lib/request-admission';
 
 const ExternalLoginSchema = z.object({
   account: z.string().trim().min(1).max(191),
@@ -14,6 +15,10 @@ const ExternalLoginSchema = z.object({
 });
 
 export async function POST(request: Request) {
+  return admittedAdministratorLogin(request, () => authenticate(request));
+}
+
+async function authenticate(request: Request) {
   try {
     requireTrustedMutation(request);
     const input = await parseBody(request, ExternalLoginSchema, 16 * 1024);

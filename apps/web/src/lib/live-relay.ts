@@ -36,7 +36,7 @@ export async function authorizeRelayTicket(id: string, ticket: string) {
   if (!key?.enabled || !stream || stream.id !== id) throw new AuthError('直播或密钥已停用，或编号大小写不一致', 403);
   if (claims.adminId) {
     const user = await prisma.user.findUnique({ where: { id: claims.adminId }, select: { status: true, role: true } });
-    if (user?.status !== 'ACTIVE' || user.role !== 'SUPER_ADMIN') throw new AuthError('管理授权已失效', 403);
+    if (user?.status !== 'ACTIVE' || !['ADMIN', 'SUPER_ADMIN'].includes(user.role)) throw new AuthError('管理授权已失效', 403);
   }
   return claims;
 }

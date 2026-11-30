@@ -51,6 +51,7 @@ function waitForConnection(peer: RTCPeerConnection, timeoutMs = 15_000) {
       }
     }
     peer.addEventListener('connectionstatechange', changed);
+    changed();
   });
 }
 
@@ -77,6 +78,7 @@ export async function publishWhip(options: {
       method: 'DELETE',
       keepalive: true,
       redirect: 'error',
+      signal: AbortSignal.timeout?.(5000),
       headers: {
         'x-proctor-client': 'browser',
         'x-proctor-session-token': options.token,
@@ -89,13 +91,14 @@ export async function publishWhip(options: {
     if (!videoTrack) throw new Error('未获取到可推送的视频轨道');
     try { videoTrack.contentHint = 'motion'; } catch { /* Older browsers may not expose content hints. */ }
     let negotiationError: unknown;
-    for (const mode of ['h264', 'default', 'vp8'] as const) {
+    const modes = ['recordable', ...(globalThis.proctorHasRecordableFallback() ? ['without-h264'] : []), 'default', 'vp8'];
+    for (const mode of modes) {
       const transceiver = peer.addTransceiver(videoTrack, {
         direction: 'sendonly',
         streams: [options.stream],
         sendEncodings: [{ maxBitrate: 450_000, maxFramerate: 20 }]
       });
-      if (mode === 'h264') globalThis.proctorPreferH264(transceiver);
+      if (mode === 'recordable' || mode === 'without-h264') globalThis.proctorPreferRecordableVideo(transceiver, mode === 'without-h264');
       if (mode === 'vp8' && !globalThis.proctorPreferVp8(transceiver)) throw negotiationError;
       const sender = transceiver.sender;
       if (sender && typeof sender.getParameters === 'function' && typeof sender.setParameters === 'function') {
@@ -126,6 +129,7 @@ export async function publishWhip(options: {
 
     const response = await fetch(options.endpoint, {
       method: 'POST',
+      signal: AbortSignal.timeout?.(10_000),
       redirect: 'error',
       headers: {
         'content-type': 'application/sdp',

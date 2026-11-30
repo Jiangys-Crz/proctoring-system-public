@@ -82,6 +82,24 @@ test('only judged in-window roster records are exported and ignored verdicts neu
   assert.deepEqual(result.records.map(r => [r.payload.status, r.payload.score]), [['Accepted', 100], ['Wrong Answer', 0],
     ['Compile Error', 0], ['Compile Error', 0], ['Compile Error', 0], ['Compile Error', 0]]);
 });
+test('Hydro export forwards and enforces an incremental lower bound and cleans source text', async t => {
+  const starts: string[] = [];
+  const page = data();
+  const recent = { ...row(2), createdAt: new Date(+exam.startAt + 60_000).toISOString(), language: 'c\u0000pp', code: 'a\u0000b' };
+  page.records = [row(1), recent];
+  t.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+    starts.push(JSON.parse(String(options.body)).since);
+    return Response.json({ ok: true, data: page });
+  });
+  const signal = new AbortController().signal;
+  const usernames = new Set(['team01']);
+  const earlier = new Date(+exam.startAt - 60_000);
+  await readHydroBoardPage(exam, connection, { after: null, since: earlier, until: exam.endAt }, usernames, signal);
+  const since = new Date(+exam.startAt + 30_000);
+  const filtered = await readHydroBoardPage(exam, connection, { after: null, since, until: exam.endAt }, usernames, signal);
+  assert.deepEqual(starts, [exam.startAt.toISOString(), since.toISOString()]);
+  assert.deepEqual(filtered.records.map(record => [record.remoteId, record.payload.language, record.payload.code]), [[`hydro:${recent.id}`, 'cpp', 'ab']]);
+});
 test('invalid sources cannot receive the API key; remote errors never echo secrets', async t => {
   let count = 0;
   t.mock.method(globalThis, 'fetch', async () => { count++; return Response.json({ secret: connection.apiKey }, { status: 403 }); });

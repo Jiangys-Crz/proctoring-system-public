@@ -1,5 +1,5 @@
 const problemTypeNames: Readonly<Record<string, string>> = {
-  default: '编程题',
+  default: '传统题',
   objective: '客观题',
   submit_answer: '提交答案题',
   output_only: '输出题',

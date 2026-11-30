@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { ClientHeartbeatSchema, examBrowserPolicy, isBrowserExam, type ClientHeartbeatInput } from '@cwnupaa/proctor-shared';
 import type { AlertType, CandidateStatus } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { isPublicTestExam } from '@/lib/public-test';
+import { readSessionRoomPolicy } from '@/lib/session-room-policy';
 import { clientSessionTokenFromRequest, publicClientSession, verifyClientTokenForSession } from '@/lib/client-auth';
 import { options, fail, ok, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 import { effectiveEnd } from '@/lib/contest-rules';
@@ -13,9 +13,10 @@ import { createAlertOnce } from '@/lib/alert-dedup';
 import { MonitorAlertState, USB_SCAN_FAILURE_MESSAGE } from '@/lib/monitor-alert-state';
 import { withSessionWrite, SessionWriteQueueError } from '@/lib/session-write';
 import { revokedClientSessionResponse } from '@/lib/client-session-response';
-import { recordingEventsForSession } from '@/lib/recording-policy';
 import { claimCandidateStatusRecheck, refreshCandidateAlertStatus } from '@/lib/alert-acknowledgement';
 import { stopTerminalSessionMedia } from '@/lib/session-media-lifecycle';
+import { latestOjLoginRetryId } from '@/lib/oj-login-admission';
+import { liveAlertEvidencePath } from '@/lib/recording-policy';
 
 function abnormalMessages(input: ClientHeartbeatInput, requirements: { requireMiniProgram: boolean }) {
   const messages: Array<{ type: AlertType; message: string }> = [];
@@ -54,7 +55,7 @@ export async function POST(request: Request) {
           id: true, updatedAt: true,
           platform: true, browserPolicy: true, platformBaseUrl: true, platformContestId: true,
           startAt: true, latestStartAt: true, endAt: true, durationMinutes: true, contestRule: true, flexible: true,
-          requireFrontCamera: true, requireMiniProgram: true, saveFullRecording: true, saveIncidentRecording: true, reactionEnabled: true
+          requireFrontCamera: true, requireMiniProgram: true
         } }
       } });
       if (!session) throw new HeartbeatError('未找到有效客户端会话', 404);
@@ -66,17 +67,13 @@ export async function POST(request: Request) {
       }
       const { candidate: _candidate, exam: _exam, ...sessionRow } = session;
       const now = new Date();
-      const publicTest = await isPublicTestExam(session.examId, tx);
-      const room = await tx.examRoom.findFirst({
-        where: { examId: session.examId, candidates: { some: { candidateId: session.candidateId } } },
-        select: { requireFrontCamera: true, requireSecondCamera: true }
-      });
-      const requireFrontCamera = room?.requireFrontCamera ?? session.exam.requireFrontCamera;
-      const requireSecondCamera = room?.requireSecondCamera ?? session.exam.requireMiniProgram;
+      const room = await readSessionRoomPolicy(tx, session.examId, session.candidateId);
+      const publicTest = room.publicTest;
+      const requireFrontCamera = room.requireFrontCamera ?? session.exam.requireFrontCamera;
+      const requireSecondCamera = room.requireSecondCamera ?? session.exam.requireMiniProgram;
       const requirements = { requireFrontCamera, requireSecondCamera, isPublicTest: publicTest,
-        reactionEnabled: !publicTest && session.exam.reactionEnabled,
-        saveFullRecording: !publicTest && session.exam.saveFullRecording,
-        saveIncidentRecording: !publicTest && session.exam.saveIncidentRecording };
+        // Older clients merge heartbeat fields with saved session requirements.
+        reactionEnabled: false, saveFullRecording: false, saveIncidentRecording: false };
       const effectiveEndAt = effectiveEnd(session.exam, session.candidate.startedAt || session.startedAt);
       const examTiming = {
         ...clientExamTiming(session.exam),
@@ -86,8 +83,8 @@ export async function POST(request: Request) {
         } : {}),
       };
       const heartbeatData = input.side === 'DESKTOP'
-        ? { lastDesktopSeenAt: now, desktopOfflineAt: null }
-        : { lastMiniProgramSeenAt: now, miniProgramOfflineAt: null };
+        ? { lastDesktopSeenAt: now, ...(session.desktopOfflineAt ? { desktopOfflineAt: null } : {}) }
+        : { lastMiniProgramSeenAt: now, ...(session.miniProgramOfflineAt ? { miniProgramOfflineAt: null } : {}) };
       if (session.status === 'FINISHED' || effectiveEndAt <= now) {
         const data = { ...heartbeatData, status: 'FINISHED' as const, endedAt: session.endedAt || now,
           lockdown: false, lockdownReason: null, updatedAt: now };
@@ -95,10 +92,10 @@ export async function POST(request: Request) {
         const item = { ...sessionRow, ...data };
         // An old, expired session must not finish a newer login by the same candidate.
         if (session.status !== 'FINISHED') await tx.candidate.update({ where: { id: session.candidateId }, data: { status: 'FINISHED' } });
-        return { publicTest, browserExam: isBrowserExam(session.exam.platform), mediaNeedsStop: session.liveMediaStoppedAt === null,
+        return { browserExam: isBrowserExam(session.exam.platform), mediaNeedsStop: session.liveMediaStoppedAt === null,
           session: { ...publicClientSession(item), effectiveEndAt: effectiveEndAt.toISOString() }, examTiming, requirements, alertsCreated: 0 };
       }
-      const messages: Array<{ type: AlertType; message: string; id?: string; historical?: boolean }> = publicTest ? [] : abnormalMessages(input, { requireMiniProgram: requireSecondCamera });
+      const messages = publicTest ? [] : abnormalMessages(input, { requireMiniProgram: requireSecondCamera });
       const observedUnlockNonce = input.system?.peripheralUnlockNonce;
       const currentPeripheralSample = !publicTest && input.side === 'DESKTOP'
         && (observedUnlockNonce === undefined || observedUnlockNonce === (session.unlockNonce ?? null));
@@ -126,20 +123,31 @@ export async function POST(request: Request) {
       const baselineFingerprint = upgradedPeripheralScan ? fingerprint : previousBaseline;
       const peripheralChanged = Boolean(fingerprint && baselineFingerprint && fingerprint !== baselineFingerprint);
       const newPeripheralChange = peripheralChanged && fingerprint !== session.lastPeripheralsFingerprint;
-      const acceptedPeripheralEventIds: string[] = [];
-      const usbMessages: Array<{ type: AlertType; message: string; id: string; historical: boolean }> = [];
+      const acceptedIds = new Set<string>();
+      const peripheralEvents = (input.side === 'DESKTOP' ? input.system?.peripheralEvents || [] : []).filter(event => {
+        if (acceptedIds.has(event.id)) return false;
+        acceptedIds.add(event.id);
+        return true;
+      });
+      const acceptedPeripheralEventIds = [...acceptedIds];
+      const usbMessages: Array<{ message: string; id: string; historical: boolean }> = [];
       let watcherFingerprint: string | undefined;
-      if (input.side === 'DESKTOP') for (const event of input.system?.peripheralEvents || []) {
-        if (acceptedPeripheralEventIds.includes(event.id)) continue;
-        acceptedPeripheralEventIds.push(event.id);
-        if (publicTest) continue;
-        const id = 'usb_event_' + createHash('sha256').update(`${session.id}:${event.id}`).digest('hex');
-        if (await tx.alert.findFirst({ where: { sessionId: session.id, id } })) continue;
-        const historical = event.unlockNonce !== undefined && event.unlockNonce !== (session.unlockNonce ?? null);
-        if (!historical && event.inventoryFingerprint) watcherFingerprint = event.inventoryFingerprint;
-        usbMessages.push({ id, type: 'PERIPHERAL_CHANGED', historical, message: `检测到 USB 外设${event.action === 'INSERT' ? '接入' : '移除'}：${event.deviceId}` });
+      if (!publicTest && peripheralEvents.length) {
+        const reported = peripheralEvents.map(event => ({ event,
+          id: 'usb_event_' + createHash('sha256').update(`${session.id}:${event.id}`).digest('hex'),
+        }));
+        // The session lock covers this read and the following inserts. Replay
+        // acknowledgements stay ordered without a query for every USB event.
+        const alreadyRecorded = new Set((await tx.alert.findMany({
+          where: { sessionId: session.id, id: { in: reported.map(item => item.id) } }, select: { id: true },
+        })).map(item => item.id));
+        for (const { id, event } of reported) {
+          if (alreadyRecorded.has(id)) continue;
+          const historical = event.unlockNonce !== undefined && event.unlockNonce !== (session.unlockNonce ?? null);
+          if (!historical && event.inventoryFingerprint) watcherFingerprint = event.inventoryFingerprint;
+          usbMessages.push({ id, historical, message: `检测到 USB 外设${event.action === 'INSERT' ? '接入' : '移除'}：${event.deviceId}` });
+        }
       }
-      messages.push(...usbMessages);
       const currentUsbEvent = usbMessages.find(event => !event.historical);
       // If the watcher confirms a persistent change first, retain that
       // inventory so a proctor can approve it before the next regular scan.
@@ -174,39 +182,51 @@ export async function POST(request: Request) {
         }
       }
       let alertsCreated = 0;
-      const evidenceByChannel = new Map<string, { objectPath: string } | null>();
+      const alertScope = { examId: session.examId, candidateId: session.candidateId, sessionId: session.id };
+      const evidenceByChannel = new Map<string, string | undefined>();
+      const evidenceForChannel = async (channel: 'DESKTOP_SCREEN' | 'DESKTOP_CAMERA' | 'MOBILE_CAMERA') => {
+        if (!evidenceByChannel.has(channel)) evidenceByChannel.set(channel, await liveAlertEvidencePath(tx, {
+          sessionId: session.id, channel, occurredAt: now, now,
+        }));
+        return evidenceByChannel.get(channel);
+      };
       for (const item of messages) {
         const channel = item.type === 'MOBILE_CAMERA_LOST' ? 'MOBILE_CAMERA' : item.type === 'CAMERA_CAPTURE_LOST' ? 'DESKTOP_CAMERA' : 'DESKTOP_SCREEN';
-        const evidence = async () => {
-          if (!evidenceByChannel.has(channel)) evidenceByChannel.set(channel, await tx.mediaSegment.findFirst({
-            where: { sessionId: session.id, deletedAt: null, channel, startedAt: { gte: new Date(now.getTime() - 30_000), lte: now } },
-            orderBy: { startedAt: 'desc' }, select: { objectPath: true }
-          }));
-          return evidenceByChannel.get(channel)?.objectPath;
-        };
+        const evidence = () => evidenceForChannel(channel);
         const data = {
-          examId: session.examId, candidateId: session.candidateId, sessionId: session.id,
+          ...alertScope,
           type: item.type, severity: item.type === 'PERIPHERAL_CHANGED' ? 5 : item.type === 'VIRTUAL_MACHINE' ? 3 : 4,
-          message: item.message, ...(item.id ? { id: item.id } : {}),
-          ...(item.historical ? { acknowledgedAt: now } : {})
+          message: item.message
         };
         // USB changes already have a stricter fingerprint transition guard. A
         // second real change after an accepted baseline needs its own evidence.
         const result = item.type === 'PERIPHERAL_CHANGED' && item.message !== USB_SCAN_FAILURE_MESSAGE
           ? await createAlertOnce(tx, data, now, { evidence, bypassCooldown: true })
           : await monitorState.report(tx, data, { now, evidence });
-        if (result.created && !item.historical) alertsCreated += 1;
+        if (result.created) alertsCreated += 1;
       }
+      if (usbMessages.length && !session.id.startsWith('test_')) {
+        // The session lock covers both ID deduplication and the bulk insert.
+        // Historical events retain their acknowledged state.
+        const evidencePath = await evidenceForChannel('DESKTOP_SCREEN');
+        await tx.alert.createMany({ data: usbMessages.map(item => ({
+          ...alertScope, id: item.id, type: 'PERIPHERAL_CHANGED', severity: 5, message: item.message,
+          evidencePath: evidencePath || null, acknowledgedAt: item.historical ? now : null,
+        })) });
+        alertsCreated += usbMessages.filter(item => !item.historical).length;
+      }
+      const nextStatus = shouldLockdown ? 'LOCKED' as const : recoveredStatus;
+      const nextBaselineFingerprint = retainedFingerprint && (baselineFingerprint || retainedFingerprint);
       const data = {
         ...heartbeatData,
         ...(monitorState.changed ? { monitoringAlertState: monitorState.toJson() } : {}),
-        status: shouldLockdown ? 'LOCKED' as const : recoveredStatus,
-        startedAt: firstStartedAt,
+        ...(nextStatus === session.status ? {} : { status: nextStatus }),
+        ...(firstStartedAt?.getTime() === session.startedAt?.getTime() ? {} : { startedAt: firstStartedAt }),
         updatedAt: now,
-        ...(retainedFingerprint ? {
-          peripheralsBaselineFingerprint: baselineFingerprint || retainedFingerprint,
-          lastPeripheralsFingerprint: retainedFingerprint
-        } : {}),
+        ...(nextBaselineFingerprint && nextBaselineFingerprint !== previousBaseline
+          ? { peripheralsBaselineFingerprint: nextBaselineFingerprint } : {}),
+        ...(retainedFingerprint && retainedFingerprint !== session.lastPeripheralsFingerprint
+          ? { lastPeripheralsFingerprint: retainedFingerprint } : {}),
         ...((!session.lockdown || !peripheralLockReason(session.lockdownReason)) && (currentUsbEvent || newPeripheralChange)
           ? { lockdown: true, lockdownReason: formatLockReason(currentUsbEvent?.message || peripheralMessage,
             session.lockdown ? cheatingLockReason(session.lockdownReason) : null) } : {})
@@ -252,26 +272,22 @@ export async function POST(request: Request) {
           const nextAbnormal = alertsCreated > 0 || otherOffline || shouldLockdown || latest.abnormal;
           // OFFLINE may describe another active session. Only the full
           // recovery reconciliation can prove every required side is back.
-          const nextStatus = latest.status === 'FINISHED' || latest.status === 'OFFLINE' ? latest.status : candidateStatusFor(nextAbnormal);
-          if (nextStatus !== latest.status || nextAbnormal !== latest.abnormal) {
-            await tx.candidate.update({ where: { id: session.candidateId }, data: { status: nextStatus, abnormal: nextAbnormal } });
+          const nextCandidateStatus = latest.status === 'FINISHED' || latest.status === 'OFFLINE' ? latest.status : candidateStatusFor(nextAbnormal);
+          if (nextCandidateStatus !== latest.status || nextAbnormal !== latest.abnormal) {
+            await tx.candidate.update({ where: { id: session.candidateId }, data: { status: nextCandidateStatus, abnormal: nextAbnormal } });
           }
         }
       }
-      return { publicTest, browserExam: isBrowserExam(session.exam.platform), session: { ...publicClientSession(refreshed), effectiveEndAt: effectiveEndAt.toISOString() }, examTiming, requirements, alertsCreated, acceptedPeripheralEventIds };
+      return { browserExam: isBrowserExam(session.exam.platform), session: { ...publicClientSession(refreshed), effectiveEndAt: effectiveEndAt.toISOString() }, examTiming, requirements, alertsCreated, acceptedPeripheralEventIds };
     }, { signal: request.signal });
     if ('revoked' in result) return revokedClientSessionResponse();
     if ('desktopReplaced' in result) return Response.json({ ok: false, code: 'CLIENT_DESKTOP_REPLACED', message: '当前电脑连接已被新电脑替换，请在新电脑继续考试' }, {
       status: 401, headers: { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' }
     });
-    const { publicTest, browserExam, mediaNeedsStop, ...response } = result;
+    const { browserExam, mediaNeedsStop, ...response } = result;
     if (mediaNeedsStop) await stopTerminalSessionMedia([selected.id]);
-    const recordingEvents = publicTest || response.requirements?.saveIncidentRecording !== true ? [] : await recordingEventsForSession(selected.id);
-    const retry = browserExam && input.side === 'DESKTOP' ? await prisma.oJLoginTicket.findFirst({
-      where: { sessionId: selected.id, status: 'ISSUED' },
-      orderBy: { createdAt: 'desc' }, select: { id: true },
-    }) : null;
-    return ok({ ...response, serverNow: new Date().toISOString(), recordingEvents, ojLoginRetryId: retry?.id || null, desktopSessionToken: null, miniProgramSessionToken: null });
+    const retryId = browserExam && input.side === 'DESKTOP' ? await latestOjLoginRetryId(selected.id) : null;
+    return ok({ ...response, serverNow: new Date().toISOString(), ojLoginRetryId: retryId, desktopSessionToken: null, miniProgramSessionToken: null });
   } catch (error) {
     if (error instanceof SessionWriteQueueError) return fail(error.message, error.status);
     if (error instanceof HeartbeatError) return fail(error.message, error.status);

@@ -93,22 +93,25 @@ async function feed(examId:string,controller:AbortController) {
 async function mediaJob(): Promise<boolean> {
     const examIds = [...readyExams];
     if (!examIds.length) return false;
+    const now = new Date();
+    const notExpired = { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] };
     const [ready]=await prisma.$queryRaw<{ id: string; submissionId: string; windowEnd: Date }[]>`
       SELECT r.id, r.submissionId, r.windowEnd
       FROM Reaction r JOIN ReactionConfig c ON c.examId = r.examId
       WHERE r.examId IN (${Prisma.join(examIds)})
-        AND r.status = 'TAIL' AND c.leaseToken = ${token} AND c.leaseUntil > ${new Date()}
-        AND TIMESTAMPADD(SECOND, c.uploadGraceSeconds, r.windowEnd) <= ${new Date()}
+        AND r.status = 'TAIL' AND c.leaseToken = ${token} AND c.leaseUntil > ${now}
+        AND (r.expiresAt IS NULL OR r.expiresAt > ${now})
+        AND TIMESTAMPADD(SECOND, GREATEST(c.uploadGraceSeconds, 25), r.windowEnd) <= ${now}
       ORDER BY r.createdAt LIMIT 1`;
     if(ready) {
-      if((await prisma.reaction.updateMany({where:{id:ready.id,status:'TAIL',windowEnd:ready.windowEnd,exam:{reactionConfig:{leaseToken:token,leaseUntil:{gt:new Date()}}}},data:{status:'CAPTURING'}})).count) {
+      if((await prisma.reaction.updateMany({where:{...notExpired,id:ready.id,status:'TAIL',windowEnd:ready.windowEnd,exam:{reactionConfig:{leaseToken:token,leaseUntil:{gt:now}}}},data:{status:'CAPTURING'}})).count) {
         try {await captureReaction(ready.id);console.log(`[reaction] saved ${ready.submissionId}`);}
         catch(error) {const code=jobError(error,'CAPTURE_FAILED_CHECK_MEDIA_INPUTS');await prisma.reaction.updateMany({where:{id:ready.id,status:'CAPTURING'},data:{status:'FAILED',error:code,finalizedAt:new Date()}});console.error(`[reaction] capture ${ready.submissionId}: ${code}`);}
       }
       return true;
     }
-    const queued=await prisma.reaction.findFirst({where:{examId:{in:examIds},generationStatus:'QUEUED',status:{in:['COMPLETE','PARTIAL']},exam:{reactionConfig:{leaseToken:token,leaseUntil:{gt:new Date()}}}},orderBy:{createdAt:'asc'}});
-    if(queued && (await prisma.reaction.updateMany({where:{id:queued.id,status:queued.status,generationStatus:'QUEUED',exam:{reactionConfig:{leaseToken:token,leaseUntil:{gt:new Date()}}}},data:{generationStatus:'RUNNING'}})).count) {
+    const queued=await prisma.reaction.findFirst({where:{...notExpired,examId:{in:examIds},generationStatus:'QUEUED',status:{in:['COMPLETE','PARTIAL']},exam:{reactionConfig:{leaseToken:token,leaseUntil:{gt:now}}}},orderBy:{createdAt:'asc'}});
+    if(queued && (await prisma.reaction.updateMany({where:{...notExpired,id:queued.id,status:queued.status,generationStatus:'QUEUED',exam:{reactionConfig:{leaseToken:token,leaseUntil:{gt:now}}}},data:{generationStatus:'RUNNING'}})).count) {
       try {await generateStoredReaction(queued.id);console.log(`[reaction] generated ${queued.submissionId}`);}
       catch(error) {const code=jobError(error,'GENERATOR_FAILED_CHECK_INSTALLATION_OR_INPUTS');await prisma.reaction.updateMany({where:{id:queued.id,status:queued.status,generationStatus:'RUNNING'},data:{generationStatus:'FAILED',generationError:code}});console.error(`[reaction] generation ${queued.submissionId}: ${code}`);}
       return true;

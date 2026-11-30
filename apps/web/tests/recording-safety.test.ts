@@ -36,13 +36,13 @@ function segment(startSeconds: number, endSeconds: number | null, changes: Parti
   };
 }
 
-test('evidence spans exactly 20 seconds before and after an event across uploaded segments', () => {
-  const records = [-25, -20, -15, -10, -5, 0, 5, 10, 15, 20].map((start) => segment(start, start + 5));
+test('evidence spans exactly 30 seconds before and after an event across recorded segments', () => {
+  const records = [-40, -30, -20, -10, 0, 10, 20, 30].map((start) => segment(start, start + 10));
   const result = evidenceWindow(alert, records, eventTime);
-  assert.equal(result.windowStart.toISOString(), '2026-09-30T10:00:40.000Z');
-  assert.equal(result.windowEnd.toISOString(), '2026-09-30T10:01:20.000Z');
-  assert.equal(result.segments.length, 8);
-  assert.equal(result.availableSeconds, 40);
+  assert.equal(result.windowStart.toISOString(), '2026-09-30T10:00:30.000Z');
+  assert.equal(result.windowEnd.toISOString(), '2026-09-30T10:01:30.000Z');
+  assert.equal(result.segments.length, 6);
+  assert.equal(result.availableSeconds, 60);
   assert.equal(result.complete, true);
   assert.equal(result.pending, false);
 });
@@ -54,7 +54,7 @@ test('overlapping copies are counted only once and other sessions or channels ar
   assert.equal(result.availableSeconds, 40);
 });
 
-test('an incomplete or legacy recording never claims a complete 40-second evidence window', () => {
+test('an incomplete or untimed recording never claims a complete 60-second evidence window', () => {
   const partial = evidenceWindow(alert, [segment(-20, 0)], eventTime);
   assert.equal(partial.complete, false);
   assert.equal(partial.pending, true);
@@ -65,8 +65,8 @@ test('an incomplete or legacy recording never claims a complete 40-second eviden
   assert.ok(legacy.segments.every((item) => item.estimated));
 });
 
-test('a genuine hole remains incomplete and supplementary uploads complete the same event without copied evidence', () => {
-  const records = [segment(-20, -5), segment(5, 20)];
+test('a genuine hole remains incomplete until the missing interval is catalogued', () => {
+  const records = [segment(-30, -5), segment(5, 30)];
   assert.equal(evidenceWindow(alert, records, eventTime).complete, false);
   assert.equal(evidenceWindow(alert, [...records, segment(-5, 5)], eventTime).complete, true);
 });

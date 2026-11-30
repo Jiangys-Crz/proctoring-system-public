@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { authorizeContestDisplay, displayPatchSchema, mergeContestDisplaySettings, readContestDisplaySettings } from '../src/lib/contest-display-config';
 import { defaultContestDisplaySettings } from '../src/lib/contest-display-contract';
+import { notifyContestDisplay, openContestDisplayStream } from '../src/lib/contest-display-events';
 import { digestContestLiveValue, makeContestLiveObsKey } from '../src/lib/contest-live-access';
+import { prisma } from '../src/lib/db';
 import { admittedContestDisplayConnection, admittedContestDisplayRead } from '../src/lib/heavy-read-admission';
 
 const startAt = new Date('2026-11-17T01:00:00Z');
@@ -28,7 +30,7 @@ test('display access requires its own freeze and active viewing key, while a man
 
 test('director controls cannot activate without a freeze, reveal early or retain playback after clearing the time', () => {
   const defaults = defaultContestDisplaySettings;
-  assert.throws(() => mergeContestDisplaySettings(defaults, { enabled: true }, timing, now), /设置大屏封榜时间/);
+  assert.throws(() => mergeContestDisplaySettings(defaults, { enabled: true }, timing, now), /设置 XCPC 大屏封榜时间/);
   assert.throws(() => mergeContestDisplaySettings(defaults, { freeze: { at: endAt.toISOString() } }, timing, now), /比赛开始和结束之间/);
   const settings = mergeContestDisplaySettings(defaults, { freeze: { at }, enabled: true }, timing, now);
   assert.throws(() => mergeContestDisplaySettings(settings, { freeze: { revealed: true } }, timing, startAt), /达到封榜时间/);
@@ -71,5 +73,40 @@ test('open presentation event streams leave slots for initial and fallback reads
     assert.deepEqual(await snapshot.json(), { snapshot: true });
   } finally {
     await Promise.all(streams.map(response => response.body?.cancel()));
+  }
+});
+
+test('unlink notifies a keyed viewer and closes its open presentation stream', { timeout: 3000 }, async ({ signal }) => {
+  const examId = 'display-unlink-stream';
+  const key = makeContestLiveObsKey();
+  let display: { settings: typeof defaultContestDisplaySettings; keyHash: string | null; revision: number; startedAt: Date } = {
+    settings: { ...defaultContestDisplaySettings, enabled: true, freeze: { at, revealed: false } },
+    keyHash: digestContestLiveValue(key), revision: 1, startedAt: now,
+  };
+  const original = prisma.exam.findUnique;
+  prisma.exam.findUnique = (async ({ select }: { select?: object }) => select && 'contestDisplay' in select
+    ? { ...timing, platform: 'HYDRO', contestRule: 'XCPC', contestDisplay: display }
+    : null) as never;
+  const request = new Request('http://localhost/events?key=' + key, { signal });
+  const reader = openContestDisplayStream(request, examId).getReader();
+  const decoder = new TextDecoder();
+  try {
+    let received = '';
+    while (!received.includes('event: settings')) {
+      const next = await reader.read();
+      assert.equal(next.done, false);
+      received += decoder.decode(next.value, { stream: true });
+    }
+    display = { ...display, settings: defaultContestDisplaySettings, keyHash: null, revision: 2 };
+    notifyContestDisplay(examId);
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      received += decoder.decode(next.value, { stream: true });
+    }
+    assert.match(received, /event: unavailable\ndata:.*XCPC 大屏链接已失效/);
+  } finally {
+    await reader.cancel();
+    prisma.exam.findUnique = original;
   }
 });

@@ -26,7 +26,7 @@ const headers = { 'cache-control': 'private, no-store', 'referrer-policy': 'no-r
   'access-control-allow-origin': '*', 'access-control-expose-headers': 'location,etag' };
 function playerPage() {
   const nonce = randomBytes(18).toString('base64');
-  const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>实时直播</title><style nonce="${nonce}">html,body{margin:0;width:100%;height:100%;background:#000;color:#fff}video{width:100%;height:100%;object-fit:contain}#status{position:fixed;bottom:16px;left:0;right:0;text-align:center;font:16px sans-serif}</style><video autoplay muted playsinline></video><div id="status">正在连接直播…</div><script type="module" nonce="${nonce}">import {createProctorWebRtcReader,isProctorWebRtcPlaying} from '/live-webrtc.js';const video=document.querySelector('video'),status=document.getElementById('status');const reader=createProctorWebRtcReader({url:location.pathname+location.search,onTrack:e=>{if(e.track.kind!=='video')return;video.srcObject=e.streams[0]||new MediaStream([e.track]);video.play().catch(()=>{});},onReset:()=>{video.srcObject=null;status.hidden=false;},onError:()=>{status.hidden=false;status.textContent='连接中断，正在重试…';}});video.onplaying=()=>{if(isProctorWebRtcPlaying(reader,video))status.hidden=true;};video.onwaiting=()=>{status.hidden=false;status.textContent='等待实时画面…';};const checkUrl=new URL(location.href);checkUrl.searchParams.set('check','1');const check=setInterval(()=>fetch(checkUrl).then(r=>{if(!r.ok){reader.close();clearInterval(check);status.hidden=false;status.textContent='直播授权已失效';}}).catch(()=>{}),5000);addEventListener('pagehide',()=>{clearInterval(check);reader.close();});</script></html>`;
+  const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>实时直播</title><style nonce="${nonce}">html,body{margin:0;width:100%;height:100%;background:#000;color:#fff}video{width:100%;height:100%;object-fit:contain}#status{position:fixed;bottom:16px;left:0;right:0;text-align:center;font:16px sans-serif}</style><video autoplay muted playsinline></video><div id="status">正在连接直播…</div><script type="module" nonce="${nonce}">import {playProctorWebRtcVideo} from '/live-webrtc.js';const video=document.querySelector('video'),status=document.getElementById('status');const text={connecting:'正在连接直播…',waiting:'等待实时画面…',playing:'',stalled:'等待实时画面…',retrying:'连接中断，正在重试…',unsupported:'当前浏览器无法播放 WebRTC'};const player=playProctorWebRtcVideo({url:location.pathname+location.search,video,audio:false,onStatus:value=>{status.textContent=text[value];status.hidden=value==='playing';}});const checkUrl=new URL(location.href);checkUrl.searchParams.set('check','1');const check=setInterval(()=>fetch(checkUrl).then(r=>{if(!r.ok){player.close();clearInterval(check);status.hidden=false;status.textContent='直播授权已失效';}}).catch(()=>{}),5000);addEventListener('pagehide',()=>{clearInterval(check);player.close();});</script></html>`;
   return new Response(html, { headers: { ...headers, 'content-type': 'text/html; charset=utf-8', 'content-security-policy': `default-src 'none'; script-src 'self' 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; media-src blob:; base-uri 'none'; form-action 'none'` } });
 }
 export async function serveLiveStream(request: Request, params: LiveStreamParams) {
@@ -45,12 +45,16 @@ export async function serveLiveStream(request: Request, params: LiveStreamParams
       const body = (await readContestLiveBody(request, 65536)).toString('utf8');
       if (!body.trim().startsWith('v=0')) throw new AuthError('直播协商数据无效', 400);
       const response = await fetch(`${base}${streamPath}/whep`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/sdp' }, body, cache: 'no-store', redirect: 'error', signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]) });
-      if (!response.ok) return new Response(null, { status: response.status, headers });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        return new Response(null, { status: response.status, headers });
+      }
       created = liveWebRtcResource(response.headers.get('location') || '', base, streamPath);
       createdTarget = { sessionId: session.id, channel: parsed.channel };
       const answer = browserIceAnswer(await response.text());
       await prisma.$transaction(async tx => {
         await tx.$queryRaw`SELECT id FROM LiveApiKey WHERE id = ${keyId} FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM ClientSession WHERE id = ${session.id} FOR SHARE`;
         const key = await tx.liveApiKey.findUnique({ where: { id: keyId }, select: { enabled: true } });
         const fresh = await tx.clientSession.findUnique({ where: { id: session.id }, select: { status: true, revokedAt: true } });
         if (!key?.enabled || !fresh || fresh.revokedAt || fresh.status === 'FINISHED') throw new AuthError('直播授权已失效', 401);

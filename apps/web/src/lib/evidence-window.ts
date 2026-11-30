@@ -1,13 +1,14 @@
-import '@cwnupaa/proctor-shared/recording-buffer';
-
-export const EVIDENCE_WINDOW_MS = 20_000;
+export const EVIDENCE_WINDOW_MS = 30_000;
 export const LEGACY_SEGMENT_MS = 10_000;
 
 export type EvidenceAlert = { id: string; sessionId: string | null; type: string; message?: string; createdAt: Date };
 export type EvidenceSegment = { id: string; sessionId: string | null; channel: string; objectPath: string; startedAt: Date; endedAt: Date | null };
 
 export function evidenceChannel(type: string, alert?: { id?: string; message?: string }) {
-  return globalThis.proctorEvidenceChannel(type, alert) as 'MOBILE_CAMERA' | 'DESKTOP_CAMERA' | 'DESKTOP_SCREEN';
+  if (type === 'MOBILE_CAMERA_LOST' || type === 'SECOND_CAMERA_OFFLINE') return 'MOBILE_CAMERA';
+  if (type === 'SCREEN_SWITCH' && (alert?.id?.startsWith('mobile_alert_') || alert?.message?.includes('第二机位'))) return 'MOBILE_CAMERA';
+  if (type === 'CAMERA_CAPTURE_LOST') return 'DESKTOP_CAMERA';
+  return 'DESKTOP_SCREEN';
 }
 
 /** Build once per response, so every alert only examines its own time window.
@@ -78,7 +79,7 @@ export function evidenceWindow(alert: EvidenceAlert, records: EvidenceSegment[],
   complete = complete && coveredUntil >= end - 250;
   return {
     windowStart: new Date(start), windowEnd: new Date(end),
-    complete, pending: !complete && now.getTime() < end + 30 * 60_000,
+    complete, pending: !complete && now.getTime() < end + 20_000,
     availableSeconds: Math.round(availableMs / 100) / 10,
     segments: segments.map(({ sessionId: _sessionId, ...segment }) => segment)
   };

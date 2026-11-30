@@ -60,17 +60,17 @@ test('only Windows 7 uses the compatible source, and a failed capture cannot sil
 });
 
 function rendererHarness(){
- let reads=0,draws=0,bitmapsClosed=0,stops=0,tracksStopped=0,finishRead;
- const pending=new Promise(resolve=>{finishRead=resolve;});const track=new EventTarget();track.stop=()=>{tracksStopped++;};
- const canvas={width:0,height:0,getContext:()=>({drawImage(){draws++;}}),captureStream:()=>({getVideoTracks:()=>[track]})};
+ let reads=0,draws=0,bitmapsClosed=0,stops=0,tracksStopped=0,requestedFrames=0,captureRate,finishRead;
+ const pending=new Promise(resolve=>{finishRead=resolve;});const track=new EventTarget();track.stop=()=>{tracksStopped++;};track.requestFrame=()=>{requestedFrames++;};
+ const canvas={width:0,height:0,getContext:()=>({drawImage(){draws++;}}),captureStream:rate=>{captureRate=rate;return {getVideoTracks:()=>[track]};}};
  const api={startWindows7ScreenCapture:async()=> 'lease',readWindows7ScreenFrame:async()=>++reads===1?{sequence:1,jpeg:jpeg(1)}:pending,stopWindows7ScreenCapture:async()=>{stops++;}};
  const ctx={Blob,Event,document:{createElement:()=>canvas},console,createImageBitmap:async()=>({width:1280,height:1024,close(){bitmapsClosed++;}})};
  vm.runInNewContext(fs.readFileSync(require.resolve('../src/renderer/windows7-screen-capture.js'),'utf8'),ctx);
- return {ctx,api,track,canvas,finishRead,get result(){return {reads,draws,bitmapsClosed,stops,tracksStopped};}};
+ return {ctx,api,track,canvas,finishRead,get result(){return {reads,draws,bitmapsClosed,stops,tracksStopped,requestedFrames,captureRate};}};
 }
 
 test('the native canvas keeps the whole 5:4 frame and releases capture and bitmaps when a track stops',async()=>{
- const h=rendererHarness(),stream=await h.ctx.proctorCaptureWindows7Screen(h.api);assert.equal(h.canvas.width,1280);assert.equal(h.canvas.height,1024);assert.equal(h.result.draws,1);assert.equal(h.result.bitmapsClosed,1);
+ const h=rendererHarness(),stream=await h.ctx.proctorCaptureWindows7Screen(h.api);assert.equal(h.canvas.width,1280);assert.equal(h.canvas.height,1024);assert.equal(h.result.draws,1);assert.equal(h.result.bitmapsClosed,1);assert.equal(h.result.captureRate,0);assert.equal(h.result.requestedFrames,1);
  stream.getVideoTracks()[0].stop();h.finishRead({sequence:2,jpeg:jpeg(2)});await new Promise(resolve=>setImmediate(resolve));assert.equal(h.result.draws,1);assert.equal(h.result.stops,1);assert.equal(h.result.tracksStopped,1);
 });
 

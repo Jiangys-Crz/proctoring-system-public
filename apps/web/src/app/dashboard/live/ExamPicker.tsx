@@ -5,6 +5,7 @@ import { isContestLiveSupported } from '@/lib/contest-live-contract';
 import { prisma } from '@/lib/db';
 import { compareExamStart } from '@/lib/exam-list-order';
 import { publicTestExamId } from '@/lib/public-test';
+import { examManagementScope } from '@/lib/permissions';
 
 export async function ExamPicker({ mode }: { mode: 'contests' | 'displays' }) {
   const user = await getCurrentUser();
@@ -14,7 +15,7 @@ export async function ExamPicker({ mode }: { mode: 'contests' | 'displays' }) {
   const exams = await prisma.exam.findMany({
     where: {
       id: { not: testId },
-      ...(user.role === 'SUPER_ADMIN' ? {} : { OR: [{ createdById: user.id }, { administrators: { some: { userId: user.id } } }] }),
+      ...examManagementScope(user),
     },
     select: { id: true, name: true, examCode: true, platform: true, contestRule: true, startAt: true, endAt: true, _count: { select: { candidates: true } } },
   });

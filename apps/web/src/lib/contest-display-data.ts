@@ -21,8 +21,9 @@ export async function readContestDisplayContent(examId: string, config: Config) 
   const fullTimeline = scenes.includes('scoreboardTimeline');
   const live = await readContestLiveData(examId, fullTimeline || historicalChart || firstSolution ? 'all' : timelineTeams,
     'normal', settings.freeze, [...new Set(scenes.filter(isContestDisplayChartScene))]);
-  if (!live) throw new AuthError('该考试暂无大屏数据', 404);
-  const { displayCharts: charts, ...data } = live.data;
+  if (!live) throw new AuthError('该考试暂无 XCPC 大屏数据', 404);
+  const { displayCharts, ...data } = live.data;
+  const charts = displayCharts && { ...displayCharts };
   const hashes = new Set(data.teams.flatMap(team => team.accounts.map(contestLivePhotoAccountHash)));
   const archived = (historicalChart || firstSolution) ? await availableContestDisplayHistory(examId, settings.historyExamIds ?? []) : [];
   const [photoRecords, previous] = await Promise.all([

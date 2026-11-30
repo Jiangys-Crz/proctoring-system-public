@@ -56,3 +56,31 @@ test('identity reports the validated source used by generated-video metadata', (
   assert.deepEqual(resolveReactionTeamIdentity({ ...input, candidate: { ...input.candidate, teamName: '指定队名' } }), { teamName: '指定队名', source: 'CANDIDATE_TEAM_NAME' });
   assert.deepEqual(resolveReactionTeamIdentity({ ...input, teamEvent: null }), { teamName: 'sample-team', source: 'TEAM_ID' });
 });
+
+test('INDIVIDUAL contests display the candidate personal name before CCS or account fallback', () => {
+  const individual = {
+    examId: 'exam-ind',
+    teamId: 'wu_besti_001',
+    contestType: 'INDIVIDUAL' as const,
+    candidate: { examId: 'exam-ind', examNumber: 'wu_besti_001', name: '  吴同心  ', teamName: '忽略队名' },
+    teamEvent: { examId: 'exam-ind', type: 'teams', remoteId: 'wu_besti_001', payload: { id: 'wu_besti_001', name: 'CCS 名称' } },
+  };
+  assert.deepEqual(resolveReactionTeamIdentity(individual), { teamName: '吴同心', source: 'CANDIDATE_NAME' });
+  assert.deepEqual(resolveReactionTeamIdentity({ ...individual, teamEvent: null }), { teamName: '吴同心', source: 'CANDIDATE_NAME' });
+  assert.deepEqual(resolveReactionTeamIdentity({ ...individual, candidate: { ...individual.candidate, name: '   ' } }), { teamName: 'CCS 名称', source: 'CCS_TEAM_NAME' });
+  assert.deepEqual(resolveReactionTeamIdentity({ ...individual, candidate: { ...individual.candidate, name: null }, teamEvent: null }), { teamName: 'wu_besti_001', source: 'TEAM_ID' });
+  assert.deepEqual(resolveReactionTeamIdentity({ ...individual, candidate: { ...individual.candidate, examNumber: 'other' }, teamEvent: null }), { teamName: 'wu_besti_001', source: 'TEAM_ID' });
+});
+
+test('explicit TEAM contests display teamName and never fall back to personal candidate name', () => {
+  const teamContest = {
+    examId: 'exam-team',
+    teamId: 'team_001',
+    contestType: 'TEAM' as const,
+    candidate: { examId: 'exam-team', examNumber: 'team_001', name: '队员姓名', teamName: '  星辰队  ' },
+    teamEvent: { examId: 'exam-team', type: 'teams', remoteId: 'team_001', payload: { id: 'team_001', name: 'CCS 队名' } },
+  };
+  assert.deepEqual(resolveReactionTeamIdentity(teamContest), { teamName: '星辰队', source: 'CANDIDATE_TEAM_NAME' });
+  assert.deepEqual(resolveReactionTeamIdentity({ ...teamContest, candidate: { ...teamContest.candidate, teamName: null } }), { teamName: 'CCS 队名', source: 'CCS_TEAM_NAME' });
+  assert.deepEqual(resolveReactionTeamIdentity({ ...teamContest, candidate: { ...teamContest.candidate, teamName: ' ' }, teamEvent: null }), { teamName: 'team_001', source: 'TEAM_ID' });
+});

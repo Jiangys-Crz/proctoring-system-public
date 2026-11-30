@@ -84,7 +84,7 @@ try {
   assert.ok(+state.nextAttemptAt! - Date.now() > 119000, 'per-exam interval controls the next batch');
   const before = calls.length;
   await tick(exam.id);
-  assert.equal(calls.length, before + 1, 'unchanged old submissions are resent and unchanged problems are skipped');
+  assert.equal(calls.length, before, 'an unchanged historical scan does not send another manifest or submission');
   assert.equal(calls.at(-1)!.body.submissions[0].rid, `proctor:${submission.id}`);
   await prisma.exam.update({ where: { id: exam.id }, data: { externalBoardApiKey: 'custom-push-key' } });
   expectedKey = 'custom-push-key'; await tick(exam.id);
@@ -134,11 +134,12 @@ try {
   await tick(exam.id); assert.equal(calls.length, switchCalls + 1);
 
   await prisma.exam.update({ where: { id: exam.id }, data: { externalBoardEnabled: true } });
+  await prisma.contestSubmission.update({ where: { id: submission.id }, data: { code: 'int main() { return 0; }' } });
   mode = 'forbidden'; await tick(exam.id);
   state = await prisma.externalBoardSync.findUniqueOrThrow({ where: { examId: exam.id } });
   assert.match(state.lastError!, /外榜权限/); assert.ok(!state.lastError!.includes('fixture-app-key'));
   mode = 'ok'; await tick(exam.id);
-  await prisma.contestSubmission.update({ where: { id: submission.id }, data: { score: 30 } });
+  await prisma.contestSubmission.update({ where: { id: submission.id }, data: { status: 2, statusText: 'Wrong Answer', manualScore: null, score: 30 } });
   mode = 'partial'; await tick(exam.id);
   assert.match((await prisma.externalBoardSync.findUniqueOrThrow({ where: { examId: exam.id } })).lastError!, /未完整接收/);
   mode = 'ok'; await tick(exam.id);
@@ -158,7 +159,7 @@ try {
   assert.ok(+midScan.nextAttemptAt! - Date.now() <= 1000, 'the next page is scheduled without waiting the full interval');
   await tick(exam.id);
   assert.equal(received.size, 56);
-  assert.equal(calls.slice(beforeMultiPage).flatMap(call => call.body.submissions ?? []).length, 56);
+  assert.equal(calls.slice(beforeMultiPage).flatMap(call => call.body.submissions ?? []).length, 55);
   assert.ok(calls.every(call => !call.body.submissions || call.body.submissions.length <= 50));
   assert.ok(!received.has(`proctor:${pending.id}`), 'pending results are not advertised as judged scores');
   await prisma.contestSubmission.update({ where: { id: pending.id }, data: { judgeAt: new Date(), status: 1, score: 200 } });
@@ -181,13 +182,15 @@ try {
     if (new URL(String(url)).hostname !== 'nova-fixture.example') return targetFetch(url, options);
     return Response.json(String(url).endsWith('/problems') ? [{ displayId: 'A', name: 'Nova problem', score: 100 }] : novaRecords);
   };
-  for (let round = 0; round < 2; round++) {
+  for (let round = 0; round < 3; round++) {
     const beforeNova: number = calls.length;
+    if (round === 2) Object.assign(novaRecords[0], { status: 'Wrong Answer', score: 0 });
     await tick(nova.id);
     await tick(nova.id);
     const pushed: Array<{ rid: string }> = calls.slice(beforeNova).flatMap(call => call.body.submissions ?? []);
-    assert.equal(pushed.length, novaRecords.length);
-    assert.deepEqual(new Set(pushed.map(row => row.rid)), new Set(novaRecords.map(row => `novajudge:${nova.id}:${row.rid}`)));
+    const expected = round === 0 ? novaRecords : round === 1 ? [] : novaRecords.slice(0, 1);
+    assert.equal(pushed.length, expected.length);
+    assert.deepEqual(new Set(pushed.map(row => row.rid)), new Set(expected.map(row => `novajudge:${nova.id}:${row.rid}`)));
   }
   globalThis.fetch = targetFetch;
   await prisma.exam.update({ where: { id: nova.id }, data: { externalBoardEnabled: false } });
@@ -196,6 +199,7 @@ try {
   let release!: () => void, entered!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   const started = new Promise<void>(resolve => { entered = resolve; });
+  await prisma.contestSubmission.update({ where: { id: submission.id }, data: { score: 40 } });
   holdSubmission = async () => { entered(); await held; };
   const first = tick(exam.id); await started;
   const heldCalls = calls.length; await pushExternalBoard(exam.id); assert.equal(calls.length, heldCalls);
@@ -240,7 +244,7 @@ try {
   assert.equal(readExternalBoardLogs(exam.id).length, 100);
   assert.equal(readExternalBoardLogs(exam.id)[0].message, 'retention fixture 104');
 
-  console.log('PASS: full submission replay, rejudge, retry, durable pagination, and transactional switch.');
+  console.log('PASS: historical scan deduplication, rejudge, retry, durable pagination, and transactional switch.');
 } finally {
   for (const id of examIds) cancelExternalBoardPush(id);
   globalThis.fetch = realFetch;

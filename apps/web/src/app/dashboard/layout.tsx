@@ -14,14 +14,12 @@ export default async function DashboardLayout({ children }: { children: React.Re
       '考试管理',
       '发布考试、选择题目和编辑考试信息'
     ] as const,
-    [user.role === 'SUPER_ADMIN' ? '/dashboard/live' : '/dashboard/live/contests', 'XCPC 工具', '管理推流、赛事直播和大屏'] as const,
-    ...(user.role === 'SUPER_ADMIN' ? [[
-      '/dashboard/problems',
-      '题库管理',
-      '实时查看和管理题目'
-    ] as const] : []),
-    ['/dashboard/users', '用户管理', '管理用户和权限'] as const,
-    ['/dashboard/system', '系统设置', '配置系统信息'] as const
+    ['/dashboard/live', 'XCPC 工具', '管理推流、XCPC Live 和 XCPC 大屏'] as const,
+    ...(user.role === 'SUPER_ADMIN' ? [
+      ['/dashboard/problems', '题库管理', '实时查看和管理题目'] as const,
+      ['/dashboard/users', '用户管理', '管理用户和权限'] as const,
+      ['/dashboard/system', '系统设置', '配置系统信息'] as const,
+    ] : []),
   ] as const;
   return (
     <div className="hydro-shell hydro-top-shell dashboard-theme">

@@ -5,6 +5,9 @@ import { Download, RefreshCw, Trash2 } from 'lucide-react';
 import { FileCleanupStatus } from './FileCleanupStatus';
 import { api } from './api';
 import { AlertEvidencePlayer, evidenceStatus, type AlertEvidence } from './AlertEvidencePlayer';
+import { RecordingTimelinePlayer } from './RecordingTimelinePlayer';
+import type { RecordingSegment } from '@/lib/recording-playback';
+import { RECORDING_RETENTION_DAYS } from '@/lib/recording-retention-policy';
 
 interface RecordingItem {
   id: string;
@@ -24,6 +27,7 @@ interface RecordingCandidate {
   examNumber: string;
   seatNo: string;
   recordingCount: number;
+  fullRecordingCount: number;
   recordings: RecordingItem[];
 }
 
@@ -31,6 +35,7 @@ interface RecordingRoom {
   id: string;
   name: string;
   recordingCount: number;
+  fullRecordingCount: number;
   candidates: RecordingCandidate[];
 }
 
@@ -41,6 +46,8 @@ interface RecordingExam {
   startAt: string;
   endAt: string;
   recordingCount: number;
+  fullRecordingCount: number;
+  fullRecordingNextExpiry: string | null;
   rooms: RecordingRoom[];
 }
 
@@ -52,13 +59,60 @@ interface RecordingPage {
 }
 
 const RECORDING_PAGE_SIZE = 20;
+const channelNames: Record<string, string> = { DESKTOP_SCREEN: '电脑屏幕', DESKTOP_CAMERA: '电脑前置摄像头', MOBILE_CAMERA: '第二机位' };
+
+type FullRecordingTrack = {
+  id: string;
+  memberName: string | null;
+  channel: string;
+  windowStart: string;
+  windowEnd: string;
+  segments: RecordingSegment[];
+};
+
+function fullRecordingUrl(examId: string, scope: { roomId?: string; candidateId?: string }) {
+  const query = new URLSearchParams({ examId });
+  if (scope.roomId) query.set('roomId', scope.roomId);
+  if (scope.candidateId) query.set('candidateId', scope.candidateId);
+  return `/api/recordings/full?${query}`;
+}
+
+function FullRecordingTracks({ examId, candidateId }: { examId: string; candidateId: string }) {
+  const [tracks, setTracks] = useState<FullRecordingTrack[] | null>(null);
+  const [selectedId, setSelectedId] = useState('');
+  const [error, setError] = useState('');
+  const requestRef = useRef<AbortController | null>(null);
+  useEffect(() => () => requestRef.current?.abort(), []);
+  async function load() {
+    if (requestRef.current) return;
+    const request = new AbortController();
+    requestRef.current = request;
+    try {
+      const data = await api<FullRecordingTrack[]>(fullRecordingUrl(examId, { candidateId }), { signal: request.signal });
+      if (!request.signal.aborted) { setTracks(data); setError(''); }
+    } catch (cause) {
+      if (!request.signal.aborted) setError(cause instanceof Error ? cause.message : '完整录像加载失败');
+    } finally { if (requestRef.current === request) requestRef.current = null; }
+  }
+  const selected = tracks?.find(track => track.id === selectedId);
+  return <article className="card grid">
+    <div><b>完整录像</b> <button type="button" className="button secondary compact-button" onClick={() => void load()}>{tracks ? '刷新片段' : '加载录像列表'}</button></div>
+    {error ? <div role="alert">{error}</div> : null}
+    {tracks ? <div className="management-actions">{tracks.map(track => <button key={track.id} className="button secondary compact-button" type="button"
+      aria-pressed={selectedId === track.id} onClick={() => setSelectedId(track.id)}>{channelNames[track.channel] || track.channel}{track.memberName ? ` · ${track.memberName}` : ''} · {new Date(track.windowStart).toLocaleString()}</button>)}</div> : null}
+    {tracks?.length === 0 ? <div className="muted">暂无可播放的完整录像</div> : null}
+    {selected ? <RecordingTimelinePlayer key={selected.id} segments={selected.segments} windowStart={selected.windowStart}
+      windowEnd={selected.windowEnd} label={channelNames[selected.channel] || selected.channel} /> : null}
+  </article>;
+}
 
 function displayCandidate(candidate: RecordingCandidate) {
   return candidate.teamName || candidate.name || candidate.examNumber;
 }
 
 function safeName(value: string) {
-  return value.replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || '未命名';
+  const name = value.replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '_').replace(/\s+/g, ' ').trim();
+  return !name || name === '.' || name === '..' ? '未命名' : name;
 }
 
 function fileExt(url: string) {
@@ -71,6 +125,8 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
   const [exams, setExams] = useState<RecordingExam[]>([]);
   const selectedExamId = examId;
   const listRequest = useRef<AbortController | null>(null);
+  const candidateRequest = useRef<AbortController | null>(null);
+  const archiveRequest = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedRoomId, setSelectedRoomId] = useState('');
   const [selectedCandidateId, setSelectedCandidateId] = useState('');
@@ -102,14 +158,12 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
 
   useEffect(() => {
     void load();
-    return () => listRequest.current?.abort();
+    return () => {
+      listRequest.current?.abort();
+      candidateRequest.current?.abort();
+      archiveRequest.current?.abort();
+    };
   }, [examId]);
-
-  useEffect(() => {
-    if (!exams.some(exam => exam.cleanupPending > 0)) return;
-    const timer = window.setInterval(() => void load(), 5000);
-    return () => clearInterval(timer);
-  }, [examId, exams.some(exam => exam.cleanupPending > 0)]);
 
   const selectedExam = useMemo(() => exams.find((exam) => exam.id === selectedExamId) || null, [exams, selectedExamId]);
   const selectedRoom = useMemo(() => selectedExam?.rooms.find((room) => room.id === selectedRoomId) || null, [selectedExam, selectedRoomId]);
@@ -132,20 +186,27 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
   }, [examId, selectedCandidateId, recordingPage, selectedCandidate?.recordings.some((item) => item.evidence?.pending)]);
 
   function enterRoom(id: string) {
+    candidateRequest.current?.abort();
     pushSelection(id);
     setSelectedExportKeys([]);
     setLoadedVideoIds([]);
     setSelectedRoomId(id);
   }
 
-  async function loadCandidateRecordings(candidateId: string, options: { loadAll?: boolean; page?: number } = {}) {
+  async function loadCandidateRecordings(candidateId: string, options: { loadAll?: boolean; page?: number; signal?: AbortSignal } = {}) {
     const loadAll = options.loadAll === true;
     const page = options.page || 1;
-    setLoadingCandidateId(candidateId);
+    const controller = loadAll ? null : new AbortController();
+    if (controller) {
+      candidateRequest.current?.abort();
+      candidateRequest.current = controller;
+      setLoadingCandidateId(candidateId);
+    }
+    const signal = controller?.signal || options.signal;
     try {
       const suffix = loadAll ? '&all=1' : `&page=${page}&pageSize=${RECORDING_PAGE_SIZE}`;
-      const result = await api<RecordingPage>(`/api/recordings?examId=${encodeURIComponent(examId)}&candidateId=${encodeURIComponent(candidateId)}${suffix}`);
-      if (!loadAll) {
+      const result = await api<RecordingPage>(`/api/recordings?examId=${encodeURIComponent(examId)}&candidateId=${encodeURIComponent(candidateId)}${suffix}`, { signal });
+      if (controller && !controller.signal.aborted) {
         setExams((items) => items.map((exam) => ({
           ...exam,
           rooms: exam.rooms.map((room) => ({
@@ -155,8 +216,14 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
         })));
       }
       return result.items;
+    } catch (error) {
+      if (controller?.signal.aborted) return [];
+      throw error;
     } finally {
-      setLoadingCandidateId((currentId) => currentId === candidateId ? '' : currentId);
+      if (controller && candidateRequest.current === controller) {
+        candidateRequest.current = null;
+        if (!controller.signal.aborted) setLoadingCandidateId('');
+      }
     }
   }
 
@@ -182,6 +249,7 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
       setSelectedRoomId(q.get('roomId') || ''); setSelectedCandidateId(candidateId);
       setSelectedExportKeys([]); setLoadedVideoIds([]); setRecordingPage(1);
       if (candidateId) void loadCandidateRecordings(candidateId, { page: 1 }).catch(err => setError(err instanceof Error ? err.message : '录像加载失败'));
+      else candidateRequest.current?.abort();
     };
     restore(); window.addEventListener('popstate',restore); return () => window.removeEventListener('popstate',restore);
   }, [examId]);
@@ -191,13 +259,16 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
   }
 
   type CandidateContext = { exam: RecordingExam; room: RecordingRoom; candidate: RecordingCandidate };
+  type ExportEntry = CandidateContext & { recording: RecordingItem };
 
-  async function entriesForContexts(contexts: CandidateContext[]) {
-    const rows = await Promise.all(contexts.map(async ({ exam, room, candidate }) => {
-      const recordings = await loadCandidateRecordings(candidate.id, { loadAll: true });
-      return recordings.map((recording) => ({ exam, room, candidate: { ...candidate, recordings }, recording }));
-    }));
-    return rows.flat();
+  async function* entriesForContexts(contexts: CandidateContext[], signal: AbortSignal) {
+    // One candidate catalog at a time. Its signed URLs are fetched just before
+    // consuming them, rather than expiring while earlier exam records download.
+    for (const context of contexts) {
+      signal.throwIfAborted();
+      const recordings = await loadCandidateRecordings(context.candidate.id, { loadAll: true, signal });
+      for (const recording of recordings) yield { ...context, recording };
+    }
   }
 
   function contextsForExam(exam: RecordingExam) {
@@ -208,65 +279,110 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
     return room.candidates.map((candidate) => ({ exam, room, candidate }));
   }
 
-  async function currentSelectedEntries() {
+  function currentSelectedEntries(signal: AbortSignal) {
     if (selectedCandidate && selectedRoom && selectedExam) {
       return selectedCandidate.recordings
         .filter((recording) => selectedExportKeys.includes(`recording:${recording.id}`))
         .map((recording) => ({ exam: selectedExam, room: selectedRoom, candidate: selectedCandidate, recording }));
     }
     if (selectedRoom && selectedExam) {
-      return entriesForContexts(contextsForRoom(selectedExam, selectedRoom).filter(({ candidate }) => selectedExportKeys.includes(`candidate:${candidate.id}`)));
+      return entriesForContexts(contextsForRoom(selectedExam, selectedRoom).filter(({ candidate }) => selectedExportKeys.includes(`candidate:${candidate.id}`)), signal);
     }
     if (selectedExam) {
-      return entriesForContexts(contextsForExam(selectedExam).filter(({ room }) => selectedExportKeys.includes(`room:${room.id}`)));
+      return entriesForContexts(contextsForExam(selectedExam).filter(({ room }) => selectedExportKeys.includes(`room:${room.id}`)), signal);
     }
     return [];
   }
 
-  async function exportEntries(entries?: Array<{ exam: RecordingExam; room: RecordingRoom; candidate: RecordingCandidate; recording: RecordingItem }>) {
-    const resolvedEntries = entries || await currentSelectedEntries();
-    const validEntries = resolvedEntries.filter((entry) => entry.recording.evidence?.segments.length || entry.recording.objectPath);
-    if (!validEntries.length) {
-      window.alert('当前选择中没有可导出的视频');
-      return;
-    }
+  async function exportEntries(entries?: ExportEntry[] | ((signal: AbortSignal) => AsyncIterable<ExportEntry>)) {
+    if (archiveRequest.current) return;
+    const controller = new AbortController();
+    archiveRequest.current = controller;
+    const { signal } = controller;
     setExporting(true);
+    setError('');
+    let output: TransformStream<Uint8Array, Uint8Array> | undefined;
+    let finished = false;
     try {
-      const JSZip = (await import('jszip')).default;
-      const zip = new JSZip();
-      await Promise.all(
-        validEntries.map(async ({ exam, room, candidate, recording }) => {
-          const folder = `${safeName(exam.name)}/${safeName(room.name)}/${safeName(candidate.examNumber)}-${safeName(displayCandidate(candidate))}/${safeName(recording.name)}-${safeName(recording.id)}`;
-          const segments = recording.evidence?.segments.length ? recording.evidence.segments : [
-            { id: recording.id, objectPath: recording.objectPath as string, startedAt: recording.createdAt, endedAt: null, channel: '历史录像' }
-          ];
-          const descriptions = [`异常时间：${recording.createdAt}`, `取证范围：${recording.evidence?.windowStart || '未知'} 至 ${recording.evidence?.windowEnd || '未知'}`, evidenceStatus(recording.evidence), '以下为连续取证所用原始片段，首尾片段可能包含窗口之外的少量画面。', ''];
-          for (const [index, segment] of segments.entries()) {
-            const response = await fetch(segment.objectPath);
-            if (!response.ok) throw new Error('视频下载失败');
-            const filename = `${String(index + 1).padStart(2, '0')}-${safeName(segment.channel)}-${safeName(segment.id)}${fileExt(segment.objectPath)}`;
-            zip.file(`${folder}/${filename}`, await response.blob());
-            descriptions.push(`${filename}：${segment.startedAt} 至 ${segment.endedAt || '未知'}`);
-          }
-          zip.file(`${folder}/录像说明.txt`, descriptions.join('\n'));
-        })
-      );
-      const blob = await zip.generateAsync({ type: 'blob' });
+      const { ZipWriter, TextReader } = await import('@zip.js/zip.js');
+      output = new TransformStream<Uint8Array, Uint8Array>();
+      const archive = new Response(output.readable, { headers: { 'Content-Type': 'application/zip' } }).blob();
+      void archive.catch(() => {}); // A failed source aborts this output below.
+      const zip = new ZipWriter(output.writable, { level: 0, useWebWorkers: false });
+      const folders = new Set<string>();
+      const source = typeof entries === 'function' ? entries(signal) : entries || currentSelectedEntries(signal);
+      for await (const { exam, room, candidate, recording } of source) {
+        if (!recording.evidence?.segments.length && !recording.objectPath) continue;
+        const folder = `${safeName(exam.name)}/${safeName(room.name)}/${safeName(candidate.examNumber)}-${safeName(displayCandidate(candidate))}/${safeName(recording.name)}-${safeName(recording.id)}`;
+        if (folders.has(folder)) continue;
+        folders.add(folder);
+        const segments = recording.evidence?.segments.length ? recording.evidence.segments : [
+          { id: recording.id, objectPath: recording.objectPath!, startedAt: recording.createdAt, endedAt: null, channel: '历史录像' }
+        ];
+        const descriptions = [`异常时间：${recording.createdAt}`, `取证范围：${recording.evidence?.windowStart || '未知'} 至 ${recording.evidence?.windowEnd || '未知'}`, evidenceStatus(recording.evidence), '以下为连续取证所用原始片段，首尾片段可能包含窗口之外的少量画面。', ''];
+        for (const [index, segment] of segments.entries()) {
+          const response = await fetch(segment.objectPath, { signal });
+          if (!response.ok || !response.body) { await response.body?.cancel(); throw new Error('视频下载失败'); }
+          const filename = `${String(index + 1).padStart(2, '0')}-${safeName(segment.channel)}-${safeName(segment.id)}${fileExt(segment.objectPath)}`;
+          const size = Number(response.headers.get('content-length') ?? NaN);
+          // Preserve ZIP compatibility for entries whose sizes are known. An
+          // unbounded source uses the library's normal ZIP64 fallback.
+          const input = { readable: response.body, ...(!response.headers.has('content-encoding') && Number.isSafeInteger(size) && size >= 0 ? { size } : {}) };
+          await zip.add(`${folder}/${filename}`, input, { signal });
+          descriptions.push(`${filename}：${segment.startedAt} 至 ${segment.endedAt || '未知'}`);
+        }
+        await zip.add(`${folder}/录像说明.txt`, new TextReader(descriptions.join('\n')), { signal });
+      }
+      if (!folders.size) { window.alert('当前选择中没有可导出的视频'); return; }
+      await zip.close();
+      const blob = await archive;
+      finished = true;
+      signal.throwIfAborted();
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
       link.download = `历史录像-${new Date().toISOString().slice(0, 10)}.zip`;
       link.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '导出失败');
+      if (!signal.aborted) setError(err instanceof Error ? err.message : '导出失败');
     } finally {
-      setExporting(false);
+      if (!finished) {
+        controller.abort();
+        await output?.writable.abort().catch(() => {});
+      }
+      if (archiveRequest.current === controller) {
+        archiveRequest.current = null;
+        setExporting(false);
+      }
     }
   }
 
   async function exportContexts(contexts: CandidateContext[]) {
-    await exportEntries(await entriesForContexts(contexts));
+    await exportEntries(signal => entriesForContexts(contexts, signal));
+  }
+
+  async function exportFullRecording(scope: { roomId?: string; candidateId?: string } = {}) {
+    if (archiveRequest.current) return;
+    const controller = new AbortController();
+    archiveRequest.current = controller;
+    setExporting(true); setError(''); setMessage('');
+    try {
+      const url = fullRecordingUrl(examId, scope);
+      const { segmentCount } = await api<{ segmentCount: number }>(`${url}&download=check`, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      const link = document.createElement('a');
+      link.href = `${url}&download=1`;
+      link.download = '';
+      link.hidden = true;
+      document.body.appendChild(link);
+      try { link.click(); } finally { link.remove(); }
+      setMessage(`已开始下载 ${segmentCount} 个完整录像片段，请在浏览器下载列表查看进度。`);
+    } catch (cause) {
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '完整录像导出失败');
+    } finally {
+      if (archiveRequest.current === controller) { archiveRequest.current = null; setExporting(false); }
+    }
   }
 
   async function removeRecordings(input: { examIds: string[] } | { alertIds: string[] }, description: string) {
@@ -288,14 +404,17 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
     if (!selectedCandidate || page < 1 || page > Math.ceil(selectedCandidate.recordingCount / RECORDING_PAGE_SIZE)) return;
     setRecordingPage(page);
     setLoadedVideoIds([]);
-    await loadCandidateRecordings(selectedCandidate.id, { page });
+    try { await loadCandidateRecordings(selectedCandidate.id, { page }); }
+    catch (err) { setError(err instanceof Error ? err.message : '录像加载失败'); }
   }
 
   return (
     <div className="grid">
       <div className="topbar topbar-actions">
         <div className="management-actions">
-          {selectedExam && !selectedRoom ? <button className="button secondary" disabled={!selectedExam.recordingCount || exporting || deleting} onClick={() => void exportContexts(contextsForExam(selectedExam))}><Download size={18} />导出本场</button> : null}
+          {selectedExam && !selectedRoom && selectedExam.fullRecordingCount > 0 ? <button className="button secondary" disabled={exporting || deleting} onClick={() => void exportFullRecording()}><Download size={18} />导出本场完整录像</button> : null}
+          {selectedExam && !selectedRoom && selectedExam.recordingCount > 0 ? <button className="button secondary" disabled={exporting || deleting} onClick={() => void exportContexts(contextsForExam(selectedExam))}><Download size={18} />导出本场异常录像</button> : null}
+          {selectedCandidate && selectedCandidate.fullRecordingCount > 0 ? <button className="button secondary" disabled={exporting || deleting} onClick={() => void exportFullRecording({ candidateId: selectedCandidate.id })}><Download size={18} />导出考生完整录像</button> : null}
           {selectedExam?.canDelete && selectedDeletionAlerts.length > 0 && <button className="button secondary" disabled={deleting || exporting} onClick={() => void removeRecordings({ alertIds: selectedDeletionAlerts.map(r => r.id) }, `所选 ${selectedDeletionAlerts.length} 条异常录像`)}>删除所选录像</button>}
           <button className="button" onClick={() => void exportEntries()} disabled={!selectedExportKeys.length || exporting || deleting}>
             <Download size={18} />
@@ -309,7 +428,8 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
           </button>
         </div>
       </div>
-      <p className="muted" style={{ margin: 0 }}>考试管理员可删除本场已结束考试的录像。整场删除包含完整录像与异常片段，身份照片和环境审核视频会保留。</p>
+      <p className="muted" style={{ margin: 0 }}>完整录像和异常录像保存 {RECORDING_RETENTION_DAYS} 天，到期自动清理。请在到期前导出需要留存的录像。</p>
+      {selectedExam?.fullRecordingNextExpiry ? <div className="muted">本场最早到期的完整录像片段 · {new Date(selectedExam.fullRecordingNextExpiry).toLocaleString()}</div> : null}
       {selectedExam ? <div className="muted">{selectedExam.recordingCount} 条异常记录 · {selectedExam.mediaCount} 个视频片段 · {(selectedExam.bytes / 1024 ** 3).toFixed(2)} GiB</div> : null}
       {message && <div className="card" role="status">{message}</div>}
       <FileCleanupStatus kind="MEDIA" examId={examId} revision={revision} />
@@ -333,14 +453,15 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
               <button className="recording-card-main" onClick={() => enterRoom(room.id)}>
                 <strong>{room.name}</strong>
                 <span>{room.candidates.length} 个考号</span>
-                <b>{room.recordingCount} 条录像</b>
+                <b>{room.recordingCount} 条异常记录 · {room.fullRecordingCount} 个完整录像片段</b>
               </button>
               <button className="button secondary compact-button" onClick={() => void exportContexts(contextsForRoom(selectedExam, room))} disabled={!room.recordingCount || exporting}>
-                导出考室
+                导出考室异常录像
               </button>
+              {room.fullRecordingCount > 0 ? <button className="button secondary compact-button" type="button" onClick={() => void exportFullRecording({ roomId: room.id })} disabled={exporting || deleting}>导出考室完整录像</button> : null}
             </article>
           ))}
-          {!selectedExam.rooms.length ? <div className="card muted">该考试暂无异常录像</div> : null}
+          {!selectedExam.rooms.length ? <div className="card muted">该考试暂无录像</div> : null}
         </section>
       ) : null}
 
@@ -359,15 +480,16 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
               <button className="recording-card-main" onClick={() => enterCandidate(candidate.id)}>
                 <strong>{displayCandidate(candidate)}</strong>
                 <span>考号：{candidate.examNumber} / 座位：{candidate.seatNo}</span>
-                <b>{candidate.recordingCount} 条录像</b>
+                <b>{candidate.recordingCount} 条异常记录 · {candidate.fullRecordingCount} 个完整录像片段</b>
               </button>
               <button
                 className="button secondary compact-button"
                 onClick={() => selectedExam && selectedRoom && void exportContexts([{ exam: selectedExam, room: selectedRoom, candidate }])}
                 disabled={!candidate.recordingCount || exporting}
               >
-                导出考生
+                导出考生异常录像
               </button>
+              {candidate.fullRecordingCount > 0 ? <button className="button secondary compact-button" type="button" onClick={() => void exportFullRecording({ candidateId: candidate.id })} disabled={exporting || deleting}>导出考生完整录像</button> : null}
             </article>
           ))}
           {!selectedRoom.candidates.length ? <div className="card muted">该考室暂无异常录像</div> : null}
@@ -376,6 +498,7 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
 
       {selectedCandidate ? (
         <section className="recording-grid">
+          {selectedCandidate.fullRecordingCount > 0 ? <FullRecordingTracks key={selectedCandidate.id} examId={examId} candidateId={selectedCandidate.id} /> : null}
           {loadingCandidateId === selectedCandidate.id ? <div className="card muted">正在加载该考生的录像…</div> : null}
           {selectedCandidate.recordings.map((recording) => (
             <article className="card grid" key={recording.id}>

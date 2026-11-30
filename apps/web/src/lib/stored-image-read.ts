@@ -2,7 +2,7 @@ import path from 'node:path';
 import { createReadStream } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
-import { getStorageSettings } from './settings';
+import { getStorageSettings, type StorageSettings } from './settings';
 import { withS3Client } from './s3-client-pool';
 
 export class StoredImageReadError extends Error {
@@ -10,7 +10,7 @@ export class StoredImageReadError extends Error {
 }
 
 /** Bound headers, metadata and the entire body; close streams even after a late lookup. */
-export async function readStoredImage(key: string, maxBytes: number) {
+export async function readStoredImage(key: string, maxBytes: number, destination?: StorageSettings) {
   if (!key || key.includes('\\') || key.includes('\0') || key.split('/').some(part => !part || part === '.' || part === '..')) throw new StoredImageReadError('图片存储路径无效', 400);
   const controller = new AbortController(), deadline = Date.now() + 5000;
   let source: (AsyncIterable<Uint8Array> & { destroy?: () => void }) | undefined;
@@ -30,7 +30,7 @@ export async function readStoredImage(key: string, maxBytes: number) {
     return Buffer.concat(chunks, size);
   };
   const read = async () => {
-    const settings = await getStorageSettings(); check();
+    const settings = destination || await getStorageSettings(); check();
     if (settings.provider === 'S3') return withS3Client(settings, async client => {
       const result = await client.send(new GetObjectCommand({ Bucket: settings.s3.bucket, Key: key }), { abortSignal: controller.signal });
       if (!result.Body) throw new StoredImageReadError('图片文件不存在', 404);

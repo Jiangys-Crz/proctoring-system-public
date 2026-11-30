@@ -1752,6 +1752,9 @@ textarea {
 .room-detail-facts dd { margin: 4px 0 0; font-weight: 700; }
 .exam-problem-score-table { min-width: 720px; }
 .exam-problem-score-table input { width: 110px; }
+.exam-problem-score-table.has-balloon-color { min-width: 900px; }
+.exam-balloon-color { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.exam-problem-score-table .exam-balloon-color input { width: 34px; min-height: 34px; padding: 3px; }
 
 .room-card.selected {
   border-color: var(--accent);

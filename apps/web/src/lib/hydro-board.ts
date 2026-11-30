@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { Exam } from '@prisma/client';
 import { hydroBrowserConnection, trustedHydroBrowserTarget } from './hydro-browser';
 import { hydroStatusText } from './hydro-status';
+import { sanitizeExternalBoardText } from './external-board-payload';
 
 export class HydroBoardError extends Error {}
 const id = z.string().regex(/^[a-f\d]{24}$/);
@@ -53,19 +54,20 @@ function hydroBoardColor(value: string | null | undefined): string | null | unde
 }
 
 export async function readHydroBoardPage(exam: SourceExam, connection: { baseUrl: string; apiKey: string },
-  cursor: { after: string | null; until: Date }, usernames: Set<string>, signal: AbortSignal,
+  cursor: { after: string | null; until: Date; since?: Date }, usernames: Set<string>, signal: AbortSignal,
   mode: 'export' | 'export-metadata' | 'broadcast' | 'revealed-broadcast' = 'export') {
   const broadcast = mode === 'broadcast' || mode === 'revealed-broadcast';
+  const since = cursor.since && +cursor.since > +exam.startAt ? cursor.since : exam.startAt;
   let target: ReturnType<typeof trustedHydroBrowserTarget>;
   try { connection = hydroBrowserConnection(exam, connection); target = trustedHydroBrowserTarget(exam, connection.baseUrl); }
-  catch { throw new HydroBoardError('HydroOJ 外榜来源无效；使用其他站点时须填写本场插件 API-Key，未填写时须与评测服务使用同一站点'); }
-  if (!connection.apiKey) throw new HydroBoardError('请先在系统设置中配置 HydroOJ 评测 API-Key');
+  catch { throw new HydroBoardError('HydroOJ 外榜来源无效，请检查浏览器站点及本场监考插件 API-Key'); }
+  if (!connection.apiKey) throw new HydroBoardError('请先填写本场 HydroOJ 监考插件 API-Key');
   let response: Response;
   try {
     response = await fetch(`${target.base}/api/proctor/board-contest/${target.contestId}`, {
       method: 'POST', redirect: 'error', cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
       headers: { 'content-type': 'application/json', accept: 'application/json', 'x-proctor-api-key': connection.apiKey },
-      body: JSON.stringify({ since: exam.startAt.toISOString(), until: cursor.until.toISOString(), after: cursor.after, usernames: [...usernames],
+      body: JSON.stringify({ since: since.toISOString(), until: cursor.until.toISOString(), after: cursor.after, usernames: [...usernames],
         ...(broadcast ? { broadcast: true, statistics: true } : {}),
         ...(mode === 'revealed-broadcast' ? { reveal: true } : {}) }),
     });
@@ -74,7 +76,7 @@ export async function readHydroBoardPage(exam: SourceExam, connection: { baseUrl
     await response.body?.cancel();
     throw new HydroBoardError(response.status === 404 ? 'HydroOJ 比赛不存在或插件未更新，请部署 0.3.1 及以上版本'
       : response.status === 400 ? 'HydroOJ 外榜来源不支持该配置，请检查固定时间赛制和同步时间范围'
-        : [401, 403].includes(response.status) ? 'HydroOJ 拒绝读取外榜记录，请检查评测 API-Key' : '读取 HydroOJ 外榜记录失败，请检查服务状态');
+        : [401, 403].includes(response.status) ? 'HydroOJ 拒绝读取外榜记录，请检查监考插件 API-Key' : '读取 HydroOJ 外榜记录失败，请检查服务状态');
   }
   const result = await readPage(response);
   const parsed = pageSchema.safeParse(result?.ok ? result.data : null);
@@ -97,7 +99,7 @@ export async function readHydroBoardPage(exam: SourceExam, connection: { baseUrl
       time_limit: Math.round(row.timeLimitMs), memory_limit: Math.round(row.memoryLimitMb),
     };
   });
-  const inScope = (row: HydroBoardRun) => usernames.has(row.username) && +new Date(row.createdAt) >= +exam.startAt
+  const inScope = (row: HydroBoardRun) => usernames.has(row.username) && +new Date(row.createdAt) >= +since
     && +new Date(row.createdAt) < Math.min(+exam.endAt, +cursor.until);
   if (mode === 'export-metadata') {
     const submissionMetadata: HydroBoardRunMetadata[] = page.records.filter(inScope).map(({ id, username, problemId, status, score, createdAt, language, judgedAt }) =>
@@ -120,7 +122,7 @@ export async function readHydroBoardPage(exam: SourceExam, connection: { baseUrl
     return { remoteId: `hydro:${row.id}`, payload: {
       rid: `hydro:${exam.id}:${namespace}:${row.id}`, username: row.username, problem: problem.label, status, score,
       ...(page.rule !== 'acm' ? { raw_score: neutral ? 0 : row.score, raw_max_score: problem.hydroScore } : {}),
-      language: row.language, code: row.code, runtime: String(Math.round(row.runtime)), memory: String(Math.round(row.memory)),
+      language: sanitizeExternalBoardText(row.language), code: sanitizeExternalBoardText(row.code), runtime: String(Math.round(row.runtime)), memory: String(Math.round(row.memory)),
       submit_time: new Date(+new Date(row.createdAt) + 8 * 3600_000).toISOString().slice(0, 19).replace('T', ' '),
     } };
   });

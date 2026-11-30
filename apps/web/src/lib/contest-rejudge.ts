@@ -9,7 +9,7 @@ const queueData = () => ({ judgeWriteToken: randomUUID(), status: 22, statusText
 });
 /** The HTTP request only enqueues. A lease/token prevents a stale judge response from replacing a newer action. */
 export async function queueContestRejudge(examId: string, submissionId?: string) {
-  const result = await prisma.contestSubmission.updateMany({ where: { examId, problem: { sourceDeleted: false, nativeRevisionId: { not: null } }, ...(submissionId ? { id: submissionId } : {}),
+  const result = await prisma.contestSubmission.updateMany({ where: { examId, exam: { platform: 'HYDRO' }, problem: { sourceDeleted: false, nativeRevisionId: { not: null } }, ...(submissionId ? { id: submissionId } : {}),
     ...(submissionId ? {} : { status: { not: 30 } }), judgeForced: false }, data: queueData() });
   if (result.count) void triggerDeferredJudge();
   return result.count;

@@ -41,9 +41,8 @@
 }
 
 proctoring.example.org {
-	reverse_proxy 127.0.0.1:4031 {
-		flush_interval -1
-	}
+	# SSE flushes automatically. Keep upstream cancellation when a client disconnects.
+	reverse_proxy 127.0.0.1:4031
 }
 
 proctorstu.example.org {

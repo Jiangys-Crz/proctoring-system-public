@@ -23,7 +23,7 @@ import { ClientUpdater, type UpdateFile } from './client-updater';
 import { contestDownloadAllowed, contestDownloadFilename } from './contest-download-policy';
 import { NsisUpdater } from 'electron-updater';
 import { downloadMacInstaller, downloadWindowsInstaller, readUpdateManifest } from './update-download';
-import { chromiumPdfViewerResource, contestPageRequestAllowed } from './contest-page-policy';
+import { chromiumPdfViewerResource, contestPageRequestAllowed, isChromiumPdfViewerPage } from './contest-page-policy';
 import { referenceLinkUrl, referenceNavigationAllowed, referenceRequestAllowed, referenceIsFile, referenceDownloadAllowed } from './reference-link-policy';
 import { startupFailureDetail, writeStartupDiagnostic } from './startup';
 import { relaunchWindowsAdministrator } from './windows-admin-startup';
@@ -33,9 +33,10 @@ import { requestNovaJudgeSubmit } from './novajudge-submit-network';
 import { HYDRO_PROCTOR_HEADER, hydroBrowserClientKey, hydroBrowserCookie, hydroBrowserDownloadAllowed, hydroBrowserFileUrl,
   hydroBrowserHeaders, hydroBrowserInlinePdf, hydroBrowserNavigationAllowed, hydroBrowserRecordId,
   hydroBrowserRequestAllowed, hydroBrowserScope as parseHydroBrowserScope, type HydroBrowserScope } from './hydro-browser-policy';
-import { examBrowserBlocked, examBrowserExternalLink, examBrowserExternalRequest, readExamBrowserPolicy } from './exam-browser-policy';
+import { examBrowserBlocked, examBrowserExternalDownload, examBrowserExternalLink, examBrowserExternalRequest, readExamBrowserPolicy } from './exam-browser-policy';
 
 let mainWindow: BrowserWindow | null = null;
+let mainRendererLifecycle: ReturnType<typeof superviseMainRenderer> | null = null;
 const rendererRecovery = new RendererRecoveryStore();
 const screenControlWindows = new ScreenControlWindows(() => {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -60,18 +61,38 @@ let novaJudgeScope: NovaJudgeScope | null = null;
 let hydroBrowserScope: HydroBrowserScope | null = null;
 let hydroBrowserSessionId = '';
 let hydroBrowserAccessKey = '';
-// Only the browser request that followed an authorized PDF link may display
-// its signed storage response as a document. Entries die with the request.
-type HydroPdfRedirect = { scope: HydroBrowserScope; contentsId: number; source: string; url: string };
-const hydroPdfRedirects = new Map<number, HydroPdfRedirect>();
-const hydroPdfDocuments = new Map<number, HydroPdfRedirect>();
+// A signed storage address belongs to one request. The PDF history below
+// stores the original contest route so revisits get a fresh authorization.
+type HydroFileRedirect = { scope: HydroBrowserScope; contentsId?: number; source: string; url: string; inline: boolean };
+type ExamPdf = { scope: HydroBrowserScope | NovaJudgeScope; source: string; url: string; pageUrl?: string; transfer?: HydroFileRedirect };
+const hydroFileRedirects = new Map<number, HydroFileRedirect>();
+const examPdfDocuments = new Map<number, Map<string, ExamPdf>>();
 let novaJudgeClientAccessKey = '';
 let novaJudgeBackendOrigin = '';
 let novaJudgeLoginGeneration = 0;
 let novaJudgeSubmitLogin: SubmitLogin | null = null;
 let examBrowserPolicy = readExamBrowserPolicy(null);
 let examBrowserOpen = false;
+let browserLoginGeneration = 0;
+let browserCookieWrite = Promise.resolve();
+const ojCookieRequests = new Set<AbortController>();
 const examGuests = new Set<WebContents>();
+
+function writeBrowserCookies<T>(operation: () => Promise<T>) {
+  const task = browserCookieWrite.then(operation);
+  browserCookieWrite = task.then(() => {}, () => {});
+  return task;
+}
+
+function invalidateBrowserLogin() {
+  browserLoginGeneration++;
+  examBrowserOpen = false;
+  hydroBrowserSessionId = '';
+  hydroBrowserAccessKey = '';
+  novaJudgeClientAccessKey = '';
+  for (const request of ojCookieRequests) request.abort();
+  void resetNovaJudgeSubmit();
+}
 
 function externalBrowserNavigationAllowed(url: string) {
   if (!examBrowserOpen || examBrowserBlocked(url, examBrowserPolicy)) return false;
@@ -89,31 +110,96 @@ function browserPageMayOpen(url: string) {
   return externalBrowserNavigationAllowed(url) || browserReferenceAllowed(url);
 }
 
-function hydroPdfAllowed(pdf: HydroPdfRedirect) {
-  return pdf.scope === hydroBrowserScope && externalBrowserNavigationAllowed(pdf.source)
-    && !examBrowserBlocked(pdf.url, examBrowserPolicy);
+function fileAddress(url: string) { return url.split('#', 1)[0]; }
+
+function hydroStorageAllowed(raw: string, scope: HydroBrowserScope) {
+  if (examBrowserBlocked(raw, examBrowserPolicy)) return false;
+  try {
+    const url = new URL(raw);
+    if (url.username || url.password || !['http:', 'https:'].includes(url.protocol)) return false;
+    if (url.origin !== scope.origin) return browserReferenceAllowed(url.href);
+    if (url.pathname.startsWith('/fs/')) return true;
+    // Hydro's local disk driver serves signed links at /storage. Match its
+    // exact query shape. The caller also checks the authorized source route.
+    const query = url.searchParams;
+    return url.pathname === '/storage' && Boolean(query.get('target'))
+      && /^\d{10,16}$/.test(query.get('expire') || '') && /^[\da-f]{32}$/i.test(query.get('secret') || '')
+      && [...query.keys()].every(name => ['target', 'expire', 'secret', 'filename'].includes(name) && query.getAll(name).length === 1);
+  } catch { return false; }
 }
 
-function isHydroPdfTarget(pdf: HydroPdfRedirect, url: string) {
-  return url === pdf.url || url.startsWith(`${pdf.url}#`);
+function hydroFileRedirectAllowed(transfer: HydroFileRedirect) {
+  return transfer.scope === hydroBrowserScope && examBrowserOpen && !examBrowserBlocked(transfer.source, examBrowserPolicy)
+    && hydroBrowserFileUrl(transfer.source, transfer.scope) && hydroStorageAllowed(transfer.url, transfer.scope);
+}
+
+function examPdfAllowed(pdf: ExamPdf) {
+  return pdf.scope === (hydroBrowserScope || novaJudgeScope)
+    && (pdf.transfer ? hydroFileRedirectAllowed(pdf.transfer) : browserPageMayOpen(pdf.source));
+}
+
+function knownInlineHydroPdf(transfer: HydroFileRedirect) {
+  const entry = transfer.contentsId === undefined ? undefined : examPdfDocuments.get(transfer.contentsId)?.get(transfer.url);
+  return Boolean(entry?.transfer && entry.scope === transfer.scope && entry.source === transfer.source && examPdfAllowed(entry));
+}
+
+function guestPdfHistory(contentsId: number, url: string) {
+  const pdf = examPdfDocuments.get(contentsId)?.get(fileAddress(url));
+  return pdf && !pdf.pageUrl ? pdf : undefined;
 }
 
 function browserGuestAddress(contents: WebContents, url = contents.getURL()) {
-  const pdf = hydroPdfDocuments.get(contents.id);
-  if (pdf && isHydroPdfTarget(pdf, url)) {
-    return hydroPdfAllowed(pdf) ? pdf.source + url.slice(pdf.url.length) : '';
-  }
+  const pdf = guestPdfHistory(contents.id, url);
+  if (pdf) return examPdfAllowed(pdf) ? pdf.source + url.slice(pdf.url.length) : '';
   return browserPageMayOpen(url) ? url : '';
 }
 
-function browserOrigin(url: string) {
-  try { return new URL(url).origin; } catch { return ''; }
+function currentExamPdfs(contents: WebContents) {
+  const url = fileAddress(contents.getURL());
+  return [...(examPdfDocuments.get(contents.id)?.values() || [])]
+    .filter(pdf => (pdf.pageUrl || pdf.url) === url && examPdfAllowed(pdf));
 }
 
-function sendBrowserTabAction(action: string, url?: string, guestId?: number) {
+function browserOrigin(url: string) {
+  try {
+    const address = new URL(url);
+    if (address.protocol === 'ws:') address.protocol = 'http:';
+    else if (address.protocol === 'wss:') address.protocol = 'https:';
+    return address.origin === 'null' ? '' : address.origin;
+  } catch { return ''; }
+}
+
+function sendBrowserTabAction(action: string, url?: string, guestId?: number, observedUrl?: string) {
   if (examBrowserOpen && judgeBrowserOrigin() && !screenControlWatcher.isDisplaying && windowMode !== 'locked') {
-    mainWindow?.webContents.send('browser:tab-action', { action, url, guestId });
+    mainWindow?.webContents.send('browser:tab-action', { action, url, guestId, observedUrl });
   }
+}
+
+function saveExamPdf(contents: WebContents) {
+  if (!examGuests.has(contents) || screenControlWatcher.isDisplaying || windowMode === 'locked') return;
+  const documents = currentExamPdfs(contents);
+  const save = (pdf: ExamPdf) => {
+    if (!contents.isDestroyed() && !screenControlWatcher.isDisplaying && windowMode !== 'locked'
+      && currentExamPdfs(contents).includes(pdf)) contents.downloadURL(pdf.source);
+  };
+  if (documents.length === 1) save(documents[0]);
+  else if (documents.length > 1) {
+    Menu.buildFromTemplate(documents.map(pdf => ({
+      label: contestDownloadFilename(new URL(pdf.source).pathname.split('/').pop() || 'PDF'),
+      click: () => save(pdf),
+    }))).popup({ window: mainWindow || undefined });
+  }
+}
+
+function savedPdfMatches(pdf: ExamPdf, chain: string[]) {
+  if (!chain.length) return false;
+  const urls = chain.map(fileAddress);
+  if (urls.every(url => url === pdf.source || url === pdf.url)) return true;
+  if (!pdf.transfer) return false;
+  // Saving may have to refresh an expired signature. Chromium can include
+  // the old signed address at the start of that otherwise authorized chain.
+  const redirect = urls.length === 3 && urls[0] === pdf.url ? urls.slice(1) : urls;
+  return redirect.length === 2 && redirect[0] === pdf.source && hydroStorageAllowed(redirect[1], pdf.transfer.scope);
 }
 
 function externalBrowserFileUrl(url: string) {
@@ -152,11 +238,7 @@ function resetNovaJudgeSubmit() {
 const clientUpdater = new ClientUpdater({
   version: app.getVersion(), platform: process.platform, arch: process.arch, packaged: app.isPackaged,
   origin: bundledUpdateOrigin(),
-  backends: app.isPackaged && /window\.PROCTOR_RELEASE_CHANNEL\s*=\s*['"]unified['"]/.test(readFileSync(path.join(__dirname, '../renderer/config.js'), 'utf8')) ? [
-    { origin: 'https://proctoring.example.test', channel: 'intranet' },
-    { origin: 'https://proctoring.example.org', channel: 'public' },
-  ] : undefined,
-  channel: /window\.PROCTOR_RELEASE_CHANNEL\s*=\s*['"]intranet['"]/.test(readFileSync(path.join(__dirname, '../renderer/config.js'), 'utf8')) ? 'intranet' : 'public',
+  channel: 'public',
   createUpdater: (url) => {
     const updater = new NsisUpdater({ provider: 'generic', url });
     const origin = new URL(url).origin;
@@ -735,10 +817,11 @@ function jsonRequestTimeout(target: URL, options: JsonRequestOptions) {
   ].includes(target.pathname) ? 40_000 : 8000;
 }
 
-function electronNetJsonRequest(target: URL, options: JsonRequestOptions = {}, parse = assertOkResponse) {
+function electronNetJsonRequest(target: URL, options: JsonRequestOptions = {}, parse = assertOkResponse, signal?: AbortSignal) {
   const payload = options.body === undefined ? undefined : JSON.stringify(options.body);
   const timeoutMs = jsonRequestTimeout(target, options);
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new Error('考试登录请求已取消')); return; }
     const request = net.request({
       method: options.method || 'GET',
       url: target.toString(), redirect: 'error', useSessionCookies: false
@@ -748,12 +831,18 @@ function electronNetJsonRequest(target: URL, options: JsonRequestOptions = {}, p
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
+      signal?.removeEventListener('abort', abort);
       callback();
     };
     const timeout = setTimeout(() => {
       request.abort();
       finish(() => reject(new Error(`请求超时：${timeoutMs}ms`)));
     }, timeoutMs);
+    const abort = () => {
+      finish(() => reject(new Error('考试登录请求已取消')));
+      request.abort();
+    };
+    signal?.addEventListener('abort', abort, { once: true });
     request.setHeader('content-type', 'application/json');
     request.setHeader('x-proctor-client', 'desktop');
     Object.entries(options.headers || {}).forEach(([key, value]) => request.setHeader(key, value));
@@ -919,10 +1008,10 @@ async function diagnoseServer(baseUrl: string, requestPath = '/api/health') {
   ]);
 }
 
-async function jsonRequest(baseUrl: string, requestPath: string, options: JsonRequestOptions = {}) {
+async function jsonRequest(baseUrl: string, requestPath: string, options: JsonRequestOptions = {}, signal?: AbortSignal) {
   const target = buildServerUrl(baseUrl, requestPath);
   try {
-    return await electronNetJsonRequest(target, options);
+    return await electronNetJsonRequest(target, options, undefined, signal);
   } catch (electronError) {
     if (electronError instanceof ServerResponseError || !canRetryRequest(options.method)) throw electronError;
     try {
@@ -1019,6 +1108,130 @@ function openRestrictedExternalWindow(rawUrl: string) {
   }
 }
 
+function superviseMainRenderer(window: BrowserWindow) {
+  const contents = window.webContents;
+  let attempt = 0;
+  let ready = false;
+  let shown = false;
+  let stopped = false;
+  let expectingTermination = false;
+  let reportedUnresponsive = false;
+  let readyTimer: ReturnType<typeof setTimeout> | undefined;
+  let hangTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function clearTimers() {
+    clearTimeout(readyTimer);
+    clearTimeout(hangTimer);
+    readyTimer = hangTimer = undefined;
+  }
+
+  function watchForReady() {
+    clearTimeout(readyTimer);
+    const current = attempt;
+    readyTimer = setTimeout(() => {
+      if (attempt === current && !ready) recover('renderer-ready-timeout');
+    }, 45_000);
+  }
+
+  function load() {
+    if (stopped || window.isDestroyed()) return;
+    clearTimers();
+    ready = false;
+    const current = ++attempt;
+    watchForReady();
+    void window.loadFile(rendererFile, { query: { launch: String(current) } }).catch(error => {
+      if (current !== attempt || stopped || window.isDestroyed()) return;
+      writeStartupDiagnostic(app, 'renderer-load-failed', error instanceof Error ? error.name : typeof error);
+      recover('renderer-load-failed');
+    });
+  }
+
+  function recover(reason: string, unresponsive = false) {
+    if (stopped || window.isDestroyed()) return;
+    clearTimers();
+    const active = windowMode !== 'setup' || screenControlWatcher.isDisplaying;
+    if (!rendererRecovery.begin(active)) {
+      writeStartupDiagnostic(app, 'renderer-recovery-stopped', reason);
+      if (unresponsive && ready) {
+        // A renderer with no usable snapshot may still respond again. Keep its
+        // work and exam state alive, then resume monitoring if it does.
+        if (!reportedUnresponsive) dialog.showErrorBox('监考客户端页面暂未响应', startupFailureDetail(app, active));
+        reportedUnresponsive = true;
+        return;
+      }
+      stopped = true;
+      if (!unresponsive) cleanupMonitoring();
+      dialog.showErrorBox('监考客户端页面异常', startupFailureDetail(app, active));
+      if (!active) window.close();
+      return;
+    }
+    ready = false;
+    cleanupMonitoring();
+    writeStartupDiagnostic(app, 'renderer-recovering', `${reason} ${active ? 'restoring original exam session' : 'reloading client page'}`);
+    if (unresponsive && !contents.isCrashed()) {
+      // Electron can emit render-process-gone for this deliberate termination.
+      // It belongs to the recovery already started below.
+      expectingTermination = true;
+      contents.forcefullyCrashRenderer();
+    }
+    load();
+  }
+
+  contents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    if (stopped || !isMainFrame || isInPlace) return;
+    clearTimers();
+    if (ready) cleanupMonitoring();
+    ready = false;
+    watchForReady();
+  });
+  contents.on('render-process-gone', (_event, details) => {
+    writeStartupDiagnostic(app, 'render-process-gone', `${details.reason} exit=${details.exitCode}`);
+    if (expectingTermination) { expectingTermination = false; return; }
+    if (details.reason === 'clean-exit' || window.isDestroyed()) return;
+    recover(`renderer-${details.reason}`);
+  });
+  contents.on('unresponsive', () => {
+    if (stopped || hangTimer) return;
+    hangTimer = setTimeout(() => {
+      hangTimer = undefined;
+      recover('renderer-unresponsive', true);
+    }, 30_000);
+  });
+  contents.on('responsive', () => {
+    clearTimeout(hangTimer);
+    hangTimer = undefined;
+    reportedUnresponsive = false;
+  });
+  contents.on('preload-error', (_event, _preload, error) => {
+    writeStartupDiagnostic(app, 'preload-failed', error.stack || error.message);
+    recover('preload-failed');
+  });
+
+  const matches = (launch: unknown) => !stopped && launch === String(attempt) && !window.isDestroyed();
+  return {
+    load,
+    canPresent: () => shown && !window.isDestroyed(),
+    ready(launch: unknown) {
+      if (!matches(launch)) return;
+      ready = true;
+      expectingTermination = false;
+      reportedUnresponsive = false;
+      clearTimers();
+      if (shown) return;
+      shown = true;
+      window.maximize();
+      window.show();
+    },
+    failed(launch: unknown) {
+      if (matches(launch) && !ready) recover('renderer-initialization-failed');
+    },
+    dispose() {
+      stopped = true;
+      clearTimers();
+    },
+  };
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -1027,7 +1240,7 @@ function createWindow() {
     minHeight: 480,
     title: '程序设计算法协会监考客户端',
     show: false,
-    backgroundColor: '#0f172a',
+    backgroundColor: '#eef2f7',
     webPreferences: {
       preload: path.join(__dirname, '../preload/preload.js'),
       contextIsolation: true,
@@ -1042,17 +1255,8 @@ function createWindow() {
   });
 
   const window = mainWindow;
-  const showWindow = () => {
-    if (window.isDestroyed()) return;
-    window.maximize();
-    window.show();
-  };
-  window.once('ready-to-show', showWindow);
-  window.webContents.once('did-finish-load', showWindow);
-  void window.loadFile(rendererFile).catch(error => {
-    writeStartupDiagnostic(app, 'renderer-load-failed', error.message);
-    dialog.showErrorBox('监考客户端页面加载失败', startupFailureDetail(app));
-  });
+  const lifecycle = superviseMainRenderer(window);
+  mainRendererLifecycle = lifecycle;
   if (process.env.PROCTOR_DEV === '1') {
     mainWindow.webContents.openDevTools({ mode: 'detach' });
   }
@@ -1069,6 +1273,11 @@ function createWindow() {
       const navigatesAway = (input.alt && ['arrowleft', 'arrowright'].includes(key)) || (input.meta && ['[', ']'].includes(key));
       const changesWindowState = key === 'f11' || (input.meta && ['m', 'h'].includes(key)) || (input.alt && key === ' ');
       if (examBrowserOpen && judgeBrowserOrigin()) {
+        if (contestGuest && command && key === 's' && currentExamPdfs(contents).length) {
+          event.preventDefault();
+          saveExamPdf(contents);
+          return;
+        }
         const tabAction = command && ({ t: input.shift ? 'reopen' : 'new', w: 'close', tab: input.shift ? 'previous-tab' : 'next-tab',
           pagedown: 'next-tab', pageup: 'previous-tab' } as Record<string, string>)[key]
           || (navigatesAway && (key === 'arrowleft' || key === '[' ? 'back' : 'forward'));
@@ -1133,7 +1342,9 @@ function createWindow() {
     contents.on('will-redirect', (event, url, _inPlace, isMainFrame) => {
       if (!contestGuest || !judgeBrowserOrigin() || !isMainFrame) return;
       if (screenControlWatcher.isDisplaying || windowMode === 'locked') { event.preventDefault(); return; }
-      const source = contents.getURL();
+      if ([...hydroFileRedirects.values()].some(transfer => transfer.contentsId === contents.id && transfer.inline
+        && transfer.url === fileAddress(url) && hydroFileRedirectAllowed(transfer))) return;
+      const source = browserGuestAddress(contents) || contents.getURL();
       const sourceOrigin = browserOrigin(source);
       if (sourceOrigin && sourceOrigin !== 'null' && sourceOrigin !== browserOrigin(url)
         && (browserReferenceAllowed(url) || browserReferenceAllowed(source) && externalBrowserNavigationAllowed(url))) {
@@ -1141,8 +1352,7 @@ function createWindow() {
         sendBrowserTabAction('open', url);
         return;
       }
-      if (!browserPageMayOpen(url) && ![...hydroPdfRedirects.values()].some(pdf =>
-        pdf.contentsId === contents.id && isHydroPdfTarget(pdf, url) && hydroPdfAllowed(pdf))) event.preventDefault();
+      if (!browserPageMayOpen(url)) event.preventDefault();
     });
     contents.on('context-menu', (event, params) => {
       event.preventDefault();
@@ -1156,6 +1366,7 @@ function createWindow() {
       Menu.buildFromTemplate([...navigation,
         ...(link && externalBrowserFileUrl(link) && !browserReferenceAllowed(address)
           ? [{ label: '保存链接文件', click: () => contents.downloadURL(link) }] : []),
+        ...(currentExamPdfs(contents).length ? [{ label: '保存 PDF', click: () => saveExamPdf(contents) }] : []),
         ...(params.selectionText ? [{ role: 'copy' as const, label: '复制' }] : []),
         ...(params.isEditable ? [{ role: 'paste' as const, label: '粘贴' }] : []),
         { label: '复制标签页', click: () => sendBrowserTabAction('duplicate', address) },
@@ -1184,16 +1395,12 @@ function createWindow() {
     const guestId = guestContents.id;
     guestContents.once('destroyed', () => {
       examGuests.delete(guestContents);
-      hydroPdfDocuments.delete(guestId);
+      examPdfDocuments.delete(guestId);
     });
     guestContents.on('did-navigate', (_event, url) => {
-      const pdf = hydroPdfDocuments.get(guestId);
-      if (!pdf || !isHydroPdfTarget(pdf, url)) {
-        hydroPdfDocuments.delete(guestId);
-        return;
-      }
       const address = browserGuestAddress(guestContents, url);
-      if (address) sendBrowserTabAction('page-location', address, guestId);
+      if (address && address !== url) sendBrowserTabAction('page-location', address, guestId, url);
+      sendBrowserTabAction('pdf-changed', undefined, guestId);
     });
     guestContents.on('did-navigate-in-page', (_event, url, mainFrame) => {
       if (!mainFrame || !judgeBrowserOrigin() || !examBrowserOpen || url === 'about:blank') return;
@@ -1202,36 +1409,21 @@ function createWindow() {
         sendBrowserTabAction('page-blocked', undefined, guestId);
         guestContents.stop();
         void guestContents.loadURL('about:blank').catch(() => {});
-      } else if (address !== url) sendBrowserTabAction('page-location', address, guestId);
+      } else if (address !== url) sendBrowserTabAction('page-location', address, guestId, url);
     });
     protectLoginShortcuts(guestContents, true);
-  });
-  // A refresh or crashed renderer no longer owns the media it previously started.
-  mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
-    if (isMainFrame && !isInPlace) cleanupMonitoring();
-  });
-  mainWindow.webContents.on('render-process-gone', (_event, details) => {
-    cleanupMonitoring();
-    writeStartupDiagnostic(app, 'render-process-gone', `${details.reason} exit=${details.exitCode}`);
-    if (details.reason === 'clean-exit' || window.isDestroyed()) return;
-    const active = windowMode !== 'setup' || screenControlWatcher.isDisplaying;
-    if (rendererRecovery.begin(active)) {
-      writeStartupDiagnostic(app, 'renderer-recovering', active ? 'restoring original exam session' : 'reloading setup');
-      window.webContents.reload();
-      return;
-    }
-    dialog.showErrorBox('监考客户端页面异常', startupFailureDetail(app, true));
-  });
-  mainWindow.webContents.on('preload-error', (_event, _preload, error) => {
-    writeStartupDiagnostic(app, 'preload-failed', error.stack || error.message);
-    dialog.showErrorBox('监考客户端组件加载失败', startupFailureDetail(app));
   });
   mainWindow.on('close', (event) => {
     if (windowMode !== 'setup' || screenControlWatcher.isDisplaying) event.preventDefault();
   });
   mainWindow.on('closed', () => {
-    mainWindow = null;
+    lifecycle.dispose();
+    if (mainWindow === window) {
+      mainWindow = null;
+      mainRendererLifecycle = null;
+    }
   });
+  lifecycle.load();
 }
 
 function pickPrimaryScreenSource(sources: Electron.DesktopCapturerSource[]) {
@@ -1248,50 +1440,118 @@ function configureSession(targetSession: Electron.Session) {
   configuredSessions.add(targetSession);
   if (targetSession === session.fromPartition('persist:proctor-oj')) {
     targetSession.webRequest.onBeforeRedirect(details => {
-      if (!hydroBrowserScope || !details.webContentsId || !externalBrowserNavigationAllowed(details.url)
-        || !['mainFrame', 'subFrame'].includes(details.resourceType)
-        || !hydroBrowserInlinePdf(details.url, hydroBrowserScope)) return;
-      const target = new URL(details.redirectURL);
-      if (target.origin === hydroBrowserScope.origin && target.pathname.startsWith('/fs/')) {
-        target.hash = '';
-        hydroPdfRedirects.set(details.id, { scope: hydroBrowserScope, contentsId: details.webContentsId, source: details.url.split('#', 1)[0], url: target.href });
-      }
+      const scope = hydroBrowserScope;
+      if (!scope || !examBrowserOpen || !['GET', 'HEAD'].includes(details.method)
+        || examBrowserBlocked(details.url, examBrowserPolicy) || !hydroBrowserFileUrl(details.url, scope)) return;
+      hydroFileRedirects.set(details.id, {
+        scope, contentsId: details.webContentsId, source: fileAddress(details.url), url: fileAddress(details.redirectURL),
+        inline: hydroBrowserInlinePdf(details.url, scope),
+      });
     });
-    targetSession.webRequest.onCompleted(({ id }) => hydroPdfRedirects.delete(id));
-    targetSession.webRequest.onErrorOccurred(({ id }) => hydroPdfRedirects.delete(id));
+    targetSession.webRequest.onCompleted(({ id }) => hydroFileRedirects.delete(id));
+    targetSession.webRequest.onErrorOccurred(({ id }) => hydroFileRedirects.delete(id));
     targetSession.webRequest.onBeforeSendHeaders((details, callback) => {
       const headers = novaJudgeHeaders(details.url, details.requestHeaders, novaJudgeScope, novaJudgeClientAccessKey);
-      callback({ requestHeaders: hydroBrowserHeaders(details.url, headers, hydroBrowserScope, hydroBrowserAccessKey) });
+      const requestHeaders = hydroBrowserHeaders(details.url, headers, hydroBrowserScope, hydroBrowserAccessKey);
+      const transfer = hydroFileRedirects.get(details.id);
+      const requestOrigin = browserOrigin(details.url);
+      const judgeOrigin = judgeBrowserOrigin();
+      // A new tab shares the HTTP cache but has no verified PDF document yet.
+      // Its first signed response must include the media type, even on Win7.
+      const requirePdfMediaType = transfer?.inline && !knownInlineHydroPdf(transfer);
+      for (const name of Object.keys(requestHeaders)) {
+        if (requirePdfMediaType && /^(?:if-none-match|if-modified-since)$/i.test(name)) {
+          delete requestHeaders[name];
+          continue;
+        }
+        if (transfer && requestOrigin !== transfer.scope.origin) {
+          if (['authorization', 'cookie', 'cookie2', 'origin', 'referer'].includes(name.toLowerCase())) delete requestHeaders[name];
+        } else if (judgeOrigin && requestOrigin && requestOrigin !== judgeOrigin && name.toLowerCase() === 'cookie'
+          && new URL(requestOrigin).hostname === new URL(judgeOrigin).hostname) {
+          // HTTP cookies ignore ports. An approved origin on another port
+          // must never receive the same host-only exam session cookie.
+          const cookie = hydroBrowserScope ? 'sid=' : 'user_token=';
+          const remaining = requestHeaders[name].split(/;\s*/).filter(value => !value.startsWith(cookie));
+          if (remaining.length) requestHeaders[name] = remaining.join('; ');
+          else delete requestHeaders[name];
+        }
+      }
+      callback({ requestHeaders });
     });
     targetSession.webRequest.onHeadersReceived((details, callback) => {
-      const pdf = hydroPdfRedirects.get(details.id);
-      if (pdf && !hydroPdfAllowed(pdf)) return callback({ cancel: true });
-      if (!hydroBrowserScope || new URL(details.url).origin !== hydroBrowserScope.origin) return callback({});
+      const transfer = hydroFileRedirects.get(details.id);
+      if (transfer && (transfer.url !== fileAddress(details.url) || !hydroFileRedirectAllowed(transfer))) return callback({ cancel: true });
       const responseHeaders = { ...details.responseHeaders };
-      if (pdf && isHydroPdfTarget(pdf, details.url)) {
-        const mime = Object.entries(responseHeaders).find(([name]) => name.toLowerCase() === 'content-type')?.[1]?.[0];
-        if (!/^application\/pdf(?:\s*;|$)/i.test(mime || '')) return callback({ cancel: true });
-        if (details.resourceType === 'mainFrame') hydroPdfDocuments.set(pdf.contentsId, pdf);
+      const mime = Object.entries(responseHeaders).find(([name]) => name.toLowerCase() === 'content-type')?.[1]?.[0];
+      const pdfResponse = /^application\/pdf(?:\s*;|$)/i.test(mime || '');
+      if (transfer?.inline && !pdfResponse && !(details.statusCode === 304 && knownInlineHydroPdf(transfer))) return callback({ cancel: true });
+      const scope = hydroBrowserScope || novaJudgeScope;
+      const contents = details.webContents;
+      const source = transfer?.source || fileAddress(details.url);
+      if (pdfResponse && scope && contents && examGuests.has(contents) && browserPageMayOpen(source)
+        && [200, 206].includes(details.statusCode) && ['mainFrame', 'subFrame', 'object', 'other'].includes(details.resourceType)) {
+        const url = fileAddress(details.url);
+        const disposition = Object.entries(responseHeaders).find(([name]) => name.toLowerCase() === 'content-disposition')?.[1]?.[0];
+        if (!/^attachment(?:\s*;|$)/i.test(disposition || '')) {
+          const documents = examPdfDocuments.get(contents.id) || new Map<string, ExamPdf>();
+          const pageUrl = details.resourceType === 'mainFrame' ? undefined : fileAddress(contents.getURL());
+          const previous = documents.get(url);
+          if (!pageUrl || !previous || previous.pageUrl || previous.scope !== scope) {
+            documents.delete(url);
+            documents.set(url, { scope, source, url, pageUrl, transfer });
+            if (documents.size > 60) documents.delete(documents.keys().next().value!);
+            examPdfDocuments.set(contents.id, documents);
+            if (pageUrl) sendBrowserTabAction('pdf-changed', undefined, contents.id);
+          }
+        }
       }
+      const hydroOrigin = hydroBrowserScope?.origin;
+      const responseOrigin = browserOrigin(details.url);
+      const judgeOrigin = judgeBrowserOrigin();
+      let changedHeaders = false;
       for (const name of Object.keys(responseHeaders)) {
-        if (name.toLowerCase() === 'set-cookie') responseHeaders[name] = responseHeaders[name].filter(value => !/^sid=/i.test(value));
+        if (name.toLowerCase() !== 'set-cookie') continue;
+        if (transfer && responseOrigin !== hydroOrigin) {
+          delete responseHeaders[name];
+          changedHeaders = true;
+        }
+        else if (hydroOrigin && responseOrigin === hydroOrigin) {
+          responseHeaders[name] = responseHeaders[name].filter(value => !/^sid=/i.test(value));
+          changedHeaders = true;
+        } else if (judgeOrigin && responseOrigin && judgeOrigin !== responseOrigin) {
+          const host = new URL(judgeOrigin).hostname;
+          const originHost = new URL(responseOrigin).hostname;
+          const protectedCookie = hydroBrowserScope ? /^sid=/ : /^user_token=/;
+          responseHeaders[name] = responseHeaders[name].filter(value => {
+            if (!protectedCookie.test(value)) return true;
+            const domain = /;\s*domain=([^;]+)/i.exec(value)?.[1].trim().replace(/^\./, '').toLowerCase();
+            return domain ? host !== domain && !host.endsWith(`.${domain}`) : host !== originHost;
+          });
+          changedHeaders = true;
+        }
       }
-      callback({ responseHeaders });
+      callback(changedHeaders ? { responseHeaders } : {});
     });
   }
   targetSession.on('will-download', (event, item, contents) => {
-    const owner = contents?.getType() === 'remote' ? contents.hostWebContents : contents;
+    const chain = item.getURLChain();
+    const browserPdf = contents?.getType() === 'remote' && isChromiumPdfViewerPage(contents.getURL());
+    let owner: WebContents | undefined = contents;
+    if (browserPdf) {
+      const host = contents.hostWebContents;
+      owner = host && examGuests.has(host) ? host : [...examGuests].find(guest => currentExamPdfs(guest).some(pdf => savedPdfMatches(pdf, chain)));
+    }
     const embedded = Boolean(owner && examGuests.has(owner)
       && targetSession === session.fromPartition('persist:proctor-oj') && !screenControlWatcher.isDisplaying);
     const source = owner?.getURL() || '';
     const external = judgeBrowserOrigin();
-    const chain = item.getURLChain();
-    const pdf = owner && hydroPdfDocuments.get(owner.id);
+    const pdfDownload = owner && currentExamPdfs(owner).some(pdf => savedPdfMatches(pdf, chain));
+    const hydroFileDownload = hydroBrowserScope && hydroBrowserNavigationAllowed(source, hydroBrowserScope)
+      && chain.length === 2 && hydroBrowserFileUrl(chain[0], hydroBrowserScope) && hydroStorageAllowed(chain[1], hydroBrowserScope);
     const permitted = external && (!examBrowserOpen || windowMode === 'locked' || chain.some(url => examBrowserBlocked(url, examBrowserPolicy))) ? false
+      : pdfDownload || hydroFileDownload ? embedded
       : external && (browserReferenceAllowed(source) || chain.some(url => browserReferenceAllowed(url)))
-      ? embedded && chain.length > 0 && chain.every(url => browserReferenceAllowed(url))
-      : pdf && isHydroPdfTarget(pdf, source) && hydroPdfAllowed(pdf)
-      ? embedded && chain.length > 0 && chain.every(url => isHydroPdfTarget(pdf, url) || url === pdf.source)
+      ? embedded && chain.length > 0 && chain.every(url => examBrowserExternalDownload(url, source, external, examBrowserPolicy))
       : hydroBrowserScope
       ? hydroBrowserDownloadAllowed(source, chain, hydroBrowserScope, embedded)
       : novaJudgeScope
@@ -1302,6 +1562,13 @@ function configureSession(targetSession: Electron.Session) {
     }
     item.setSaveDialogOptions({ title: '保存考试文件', buttonLabel: '保存',
       defaultPath: path.join(app.getPath('downloads'), contestDownloadFilename(item.getFilename())) });
+    const generation = browserLoginGeneration;
+    item.once('done', (_event, state) => {
+      if (state === 'interrupted' && owner && examGuests.has(owner) && generation === browserLoginGeneration
+        && !screenControlWatcher.isDisplaying && windowMode !== 'locked' && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('browser:tab-action', { action: 'download-failed' });
+      }
+    });
   });
 
   const trustedForCapture = (webContents: Electron.WebContents | null, isMainFrame: boolean, url: string) => {
@@ -1339,25 +1606,45 @@ function configureSession(targetSession: Electron.Session) {
 
   targetSession.webRequest.onBeforeRequest((details, callback) => {
     const external = judgeBrowserOrigin();
-    if (external && targetSession === session.fromPartition('persist:proctor-oj') && details.url !== 'about:blank') {
+    const contestBrowser = external && targetSession === session.fromPartition('persist:proctor-oj');
+    if (contestBrowser && details.url !== 'about:blank') {
       if (!examBrowserOpen || examBrowserBlocked(details.url, examBrowserPolicy)
         || (details.resourceType === 'mainFrame' && (screenControlWatcher.isDisplaying || windowMode === 'locked'))) return callback({ cancel: true });
-      const source = details.webContents?.getURL() || '';
+      if (details.url.startsWith('chrome:') || details.url.startsWith('chrome-extension:')) {
+        const viewer = details.webContents;
+        const document = viewer?.getType() === 'remote' && viewer.session === targetSession ? viewer.getURL() : undefined;
+        return callback({ cancel: !chromiumPdfViewerResource(details.url, details.resourceType, document) });
+      }
+      const transfer = hydroFileRedirects.get(details.id);
+      if (transfer) return callback({ cancel: transfer.contentsId !== details.webContentsId || transfer.url !== fileAddress(details.url)
+        || !['GET', 'HEAD'].includes(details.method) || screenControlWatcher.isDisplaying || windowMode === 'locked'
+        || !hydroFileRedirectAllowed(transfer) });
+      const originator = details.webContents;
+      const pdfViewer = originator?.getType() === 'remote' && isChromiumPdfViewerPage(originator.getURL());
+      const guest = pdfViewer && details.resourceType === 'other'
+        ? [...examGuests].find(contents => currentExamPdfs(contents).some(pdf => pdf.source === fileAddress(details.url) || pdf.url === fileAddress(details.url)))
+        : originator;
+      if (guest && examGuests.has(guest) && ['GET', 'HEAD'].includes(details.method)) {
+        const pdf = guestPdfHistory(guest.id, details.url);
+        if (pdf?.transfer && details.resourceType === 'mainFrame') {
+          return callback(examPdfAllowed(pdf) ? { redirectURL: pdf.source + details.url.slice(pdf.url.length) } : { cancel: true });
+        }
+        if (details.resourceType === 'other' && !screenControlWatcher.isDisplaying && windowMode !== 'locked') {
+          const currentPdf = currentExamPdfs(guest).find(document => document.source === fileAddress(details.url) || document.url === fileAddress(details.url));
+          if (currentPdf?.transfer && currentPdf.url === fileAddress(details.url)) {
+            return callback({ redirectURL: currentPdf.source });
+          }
+          if (currentPdf && browserReferenceAllowed(details.url)) return callback({});
+        }
+      }
+      const source = originator?.getURL() || '';
       if (browserReferenceAllowed(source) || browserReferenceAllowed(details.url)) {
         return callback({ cancel: !examBrowserExternalRequest(details.url, source, external, details.resourceType, details.method, examBrowserPolicy) });
       }
     }
-    if ((hydroBrowserScope || novaJudgeScope) && targetSession === session.fromPartition('persist:proctor-oj')
-      && (details.url.startsWith('chrome:') || details.url.startsWith('chrome-extension:'))) {
-      const viewer = details.webContents;
-      const document = viewer?.getType() === 'remote' && viewer.session === targetSession ? viewer.getURL() : undefined;
-      return callback({ cancel: !chromiumPdfViewerResource(details.url, details.resourceType, document) });
-    }
     if (hydroBrowserScope && targetSession === session.fromPartition('persist:proctor-oj')) {
       const scope = hydroBrowserScope;
       if (details.url === 'about:blank') return callback({});
-      const pdf = hydroPdfRedirects.get(details.id);
-      if (pdf && pdf.contentsId === details.webContentsId && isHydroPdfTarget(pdf, details.url)) return callback({ cancel: !hydroPdfAllowed(pdf) });
       if (!hydroBrowserRequestAllowed(details.url, details.resourceType, scope, details.method)) return callback({ cancel: true });
       const recordId = hydroBrowserRecordId(details.url, scope);
       if (!recordId) return callback({});
@@ -1402,7 +1689,7 @@ app.whenReady().then(async () => {
 });
 
 function cleanupMonitoring() {
-  void resetNovaJudgeSubmit();
+  invalidateBrowserLogin();
   windows7ScreenCapture.stopAll();
   windowsUsbEvents.stop();
   stopNetworkDomainMonitor();
@@ -1411,7 +1698,7 @@ function cleanupMonitoring() {
 }
 
 app.on('second-instance', () => {
-  if (!mainWindow) return;
+  if (!mainWindow || !mainRendererLifecycle?.canPresent()) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
@@ -1471,6 +1758,12 @@ handleClient('net:json', async (_event, baseUrl: string, requestPath: string, op
     if (!clientUpdater.isCurrent()) throw new Error('请先将监考客户端更新至最新版');
     if (clientUpdater.status.serverOrigin && new URL(baseUrl).origin !== clientUpdater.status.serverOrigin) throw new Error('连接后台已切换，请重新生成登录二维码');
   }
+  if (requestPath === '/api/client/oj-cookie' && options?.method === 'POST') {
+    const controller = new AbortController();
+    ojCookieRequests.add(controller);
+    try { return await jsonRequest(baseUrl, requestPath, options, controller.signal); }
+    finally { ojCookieRequests.delete(controller); }
+  }
   return jsonRequest(baseUrl, requestPath, options || {});
 });
 handleClient('client-update:status', () => clientUpdater.status);
@@ -1499,6 +1792,8 @@ handleClient('app:quit', () => {
 });
 
 handleClient('system:getInfo', () => getDesktopInfo());
+handleClient('renderer-lifecycle:ready', (_event, launch: unknown) => { mainRendererLifecycle?.ready(launch); });
+handleClient('renderer-lifecycle:failed', (_event, launch: unknown) => { mainRendererLifecycle?.failed(launch); });
 handleClient('renderer-recovery:save', (_event, value: RendererRecoveryState | null) => {
   if (!value) void resetNovaJudgeSubmit();
   if (value) buildServerUrl(value.serverUrl, '/api/client/heartbeat');
@@ -1507,12 +1802,21 @@ handleClient('renderer-recovery:save', (_event, value: RendererRecoveryState | n
 handleClient('renderer-recovery:get', () => rendererRecovery.read());
 handleClient('renderer-recovery:complete', () => rendererRecovery.restored());
 
-handleClient('desktop:windows7Start', () => {
+function startWindows7ScreenCapture() {
   if (process.platform !== 'win32' || !/^6\.1(?:\.|$)/.test(osRelease())) throw new Error('当前系统不使用 Windows 7 兼容采集');
+  if (process.arch === 'ia32') {
+    // Use the 32-bit process's view of System32, which also matches the bundled FFmpeg.
+    const root = process.env.SystemRoot || process.env.windir || 'C:\\Windows';
+    if (!existsSync(path.win32.join(root, 'System32', 'MFPlat.dll'))) {
+      throw new Error('32 位 Win7 缺少 Media Foundation，请联系管理员安装微软 Media Feature Pack（KB968211）后重试');
+    }
+  }
   // Physical display bounds include taskbars at every edge, at any DPI.
   const bounds = screen.dipToScreenRect(null, screen.getPrimaryDisplay().bounds);
   return windows7ScreenCapture.start(bounds);
-});
+}
+
+handleClient('desktop:windows7Start', startWindows7ScreenCapture);
 handleClient('desktop:windows7Read', (_event, id: string, sequence: number) => windows7ScreenCapture.read(id, sequence));
 handleClient('desktop:windows7Stop', (_event, id: string) => windows7ScreenCapture.stop(id));
 
@@ -1534,7 +1838,7 @@ handleClient('desktop:testScreenCapture', async () => {
   if (process.platform === 'win32' && /^6\.1(?:\.|$)/.test(osRelease())) {
     let lease: string | undefined;
     try {
-      lease = windows7ScreenCapture.start(screen.dipToScreenRect(null, screen.getPrimaryDisplay().bounds));
+      lease = startWindows7ScreenCapture();
       await windows7ScreenCapture.read(lease, 0);
       return { ok: true, sourceCount: 1 };
     } catch (error) {
@@ -1693,9 +1997,8 @@ handleClient('browser:setAllowedHosts', (_event, hosts: string[]) => {
 });
 
 handleClient('browser:setContestScope', async (_event, baseUrl: string, contestId: string, clientWebUrl?: string, platform?: string, backendOrigin?: string) => {
-  examBrowserOpen = false;
+  invalidateBrowserLogin();
   examBrowserPolicy = readExamBrowserPolicy(null);
-  void resetNovaJudgeSubmit();
   novaJudgeBackendOrigin = '';
   if (backendOrigin) {
     const backend = new URL(backendOrigin);
@@ -1704,9 +2007,6 @@ handleClient('browser:setContestScope', async (_event, baseUrl: string, contestI
   const previousNova = novaJudgeScope;
   const previousHydro = hydroBrowserScope;
   hydroBrowserScope = null;
-  hydroBrowserSessionId = '';
-  hydroBrowserAccessKey = '';
-  novaJudgeClientAccessKey = '';
   if (platform === 'NOVAJUDGE') {
     const url = new URL(baseUrl);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || url.hash
@@ -1716,7 +2016,7 @@ handleClient('browser:setContestScope', async (_event, baseUrl: string, contestI
     contestClientScope = null;
     allowedHosts.add(contestScope.host);
     // No previous candidate's global/contest login survives a new session.
-    await session.fromPartition('persist:proctor-oj').clearStorageData();
+    await writeBrowserCookies(() => session.fromPartition('persist:proctor-oj').clearStorageData());
     return;
   }
   novaJudgeScope = null;
@@ -1726,10 +2026,10 @@ handleClient('browser:setContestScope', async (_event, baseUrl: string, contestI
     contestScope = { host: new URL(scope.origin).hostname.toLowerCase(), contestId };
     contestClientScope = null;
     allowedHosts.add(contestScope.host);
-    await session.fromPartition('persist:proctor-oj').clearStorageData();
+    await writeBrowserCookies(() => session.fromPartition('persist:proctor-oj').clearStorageData());
     return;
   }
-  if (previousNova || previousHydro) await session.fromPartition('persist:proctor-oj').clearStorageData();
+  if (previousNova || previousHydro) await writeBrowserCookies(() => session.fromPartition('persist:proctor-oj').clearStorageData());
   const host = hostFromUrl(baseUrl);
   if (host && contestId) {
     allowedHosts.add(host);
@@ -1747,6 +2047,16 @@ handleClient('browser:setContestScope', async (_event, baseUrl: string, contestI
   }
 });
 
+handleClient('browser:pdfAvailable', (_event, guestId: number) => {
+  const guest = [...examGuests].find(contents => contents.id === guestId);
+  return Boolean(guest && currentExamPdfs(guest).length);
+});
+
+handleClient('browser:savePdf', (_event, guestId: number) => {
+  const guest = [...examGuests].find(contents => contents.id === guestId);
+  if (guest) saveExamPdf(guest);
+});
+
 handleClient('browser:setExamBrowserPolicy', (_event, policy: unknown) => {
   examBrowserPolicy = readExamBrowserPolicy(policy);
   if (!examBrowserOpen || !judgeBrowserOrigin()) return;
@@ -1755,6 +2065,8 @@ handleClient('browser:setExamBrowserPolicy', (_event, policy: unknown) => {
     if (url && url !== 'about:blank' && !browserGuestAddress(guest, url)) {
       guest.stop();
       void guest.loadURL('about:blank').catch(() => {});
+    } else if ([...(examPdfDocuments.get(guest.id)?.values() || [])].some(pdf => pdf.pageUrl === fileAddress(url) && !examPdfAllowed(pdf))) {
+      guest.reload();
     }
   }
 });
@@ -1767,44 +2079,63 @@ handleClient('browser:setExamBrowserOpen', (_event, open: boolean) => {
   examBrowserOpen = open === true;
 });
 
+handleClient('browser:resetExamBrowserLogin', () => {
+  const nova = novaJudgeScope, hydro = hydroBrowserScope;
+  invalidateBrowserLogin();
+  return writeBrowserCookies(async () => {
+    const cookies = session.fromPartition('persist:proctor-oj').cookies;
+    if (nova) await cookies.remove(nova.origin, 'user_token');
+    if (hydro) await cookies.remove(hydro.origin, 'sid');
+  });
+});
+
 handleClient('browser:installNovaJudgeLogin', async (_event, login: unknown) => {
   const blocked = () => screenControlWatcher.isDisplaying || windowMode === 'locked';
   if (!novaJudgeScope || blocked()) throw new Error('当前不能登录 NovaJudge');
   const scope = novaJudgeScope;
-  void resetNovaJudgeSubmit();
-  const generation = novaJudgeLoginGeneration;
   const cookie = novaJudgeCookie(login, scope);
   const key = novaJudgeClientKey(login);
-  const target = session.fromPartition('persist:proctor-oj');
-  await target.cookies.set(cookie);
-  if (novaJudgeScope !== scope || generation !== novaJudgeLoginGeneration || blocked()) {
-    await target.cookies.remove(scope.origin, 'user_token');
-    throw new Error('考试状态已变化，请稍后重试');
-  }
-  novaJudgeClientAccessKey = key;
-  novaJudgeSubmitLogin = { scope, backendOrigin: novaJudgeBackendOrigin, cookieToken: cookie.value, proctoringKey: key,
-    contestAccessToken: (login as { contestAccessToken?: unknown }).contestAccessToken };
-  // CLI preparation never blocks or invalidates the successful web login.
-  if (examBrowserOpen) void novaJudgeSubmit.connect(novaJudgeSubmitLogin);
-  return `${scope.origin}/contest/${scope.contestId}`;
+  void resetNovaJudgeSubmit();
+  const submitGeneration = novaJudgeLoginGeneration;
+  const generation = ++browserLoginGeneration;
+  return writeBrowserCookies(async () => {
+    const current = () => novaJudgeScope === scope && submitGeneration === novaJudgeLoginGeneration
+      && generation === browserLoginGeneration && !blocked();
+    if (!current()) throw new Error('考试状态已变化，请稍后重试');
+    const cookies = session.fromPartition('persist:proctor-oj').cookies;
+    await cookies.set(cookie);
+    if (!current()) {
+      await cookies.remove(scope.origin, cookie.name);
+      throw new Error('考试状态已变化，请稍后重试');
+    }
+    novaJudgeClientAccessKey = key;
+    novaJudgeSubmitLogin = { scope, backendOrigin: novaJudgeBackendOrigin, cookieToken: cookie.value, proctoringKey: key,
+      contestAccessToken: (login as { contestAccessToken?: unknown }).contestAccessToken };
+    // CLI preparation never blocks or invalidates the successful web login.
+    if (examBrowserOpen) void novaJudgeSubmit.connect(novaJudgeSubmitLogin);
+    return `${scope.origin}/contest/${scope.contestId}`;
+  });
 });
 handleClient('browser:installHydroBrowserLogin', async (_event, login: unknown) => {
   const blocked = () => screenControlWatcher.isDisplaying || windowMode === 'locked';
   const scope = hydroBrowserScope;
   if (!scope || blocked()) throw new Error('当前不能登录 HydroOJ');
-  const generation = ++novaJudgeLoginGeneration;
   const cookie = hydroBrowserCookie(login, scope);
   const key = hydroBrowserClientKey(login);
-  const target = session.fromPartition('persist:proctor-oj');
-  await target.cookies.set(cookie);
-  if (hydroBrowserScope !== scope || generation !== novaJudgeLoginGeneration || blocked()) {
-    const [installed] = await target.cookies.get({ url: scope.origin, name: cookie.name });
-    if (installed?.value === cookie.value) await target.cookies.remove(scope.origin, cookie.name);
-    throw new Error('考试状态已变化，请稍后重试');
-  }
-  hydroBrowserSessionId = cookie.value;
-  hydroBrowserAccessKey = key;
-  return `${scope.origin}${scope.basePath}/contest/${scope.contestId}`;
+  const generation = ++browserLoginGeneration;
+  return writeBrowserCookies(async () => {
+    const current = () => hydroBrowserScope === scope && generation === browserLoginGeneration && !blocked();
+    if (!current()) throw new Error('考试状态已变化，请稍后重试');
+    const cookies = session.fromPartition('persist:proctor-oj').cookies;
+    await cookies.set(cookie);
+    if (!current()) {
+      await cookies.remove(scope.origin, cookie.name);
+      throw new Error('考试状态已变化，请稍后重试');
+    }
+    hydroBrowserSessionId = cookie.value;
+    hydroBrowserAccessKey = key;
+    return `${scope.origin}${scope.basePath}/contest/${scope.contestId}`;
+  });
 });
 handleClient('novajudge-submit:status', () => novaJudgeSubmit.status);
 handleClient('novajudge-submit:retry', () => {

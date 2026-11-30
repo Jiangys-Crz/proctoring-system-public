@@ -45,6 +45,10 @@ try {
   assert.equal((await change({ action: 'set-room', roomId: 'foreign-room', enabled: false })).status, 404);
   await assert.rejects(prisma.$transaction(tx => bindCandidateLoginIp(tx, examId, a.id, '192.0.2.2')), /绑定其他/);
   await prisma.$transaction(tx => bindCandidateLoginIp(tx, examId, b.id, '192.0.2.2'));
+  // Preserve the stricter policy for an older roster with two assignments.
+  await prisma.examRoomCandidate.create({ data: { roomId: roomA.id, candidateId: b.id } });
+  await assert.rejects(prisma.$transaction(tx => bindCandidateLoginIp(tx, examId, b.id, '192.0.2.3')), /绑定其他/);
+  await prisma.examRoomCandidate.delete({ where: { roomId_candidateId: { roomId: roomA.id, candidateId: b.id } } });
   assert.equal((await change({ action: 'set-room', roomId: roomB.id, enabled: true })).status, 200);
   await assert.rejects(prisma.$transaction(tx => bindCandidateLoginIp(tx, examId, b.id, '192.0.2.3')), /绑定其他/);
   assert.equal((await read()).total, 2);

@@ -83,7 +83,7 @@ export function mergeContestDisplaySettings(settings: ContestDisplaySettings, pa
   if (patch.freeze?.revealed === true && (!freeze.at || +new Date(freeze.at) > +now)) {
     throw new AuthError('达到封榜时间后才可手动揭晓', 400);
   }
-  if (patch.enabled && !freeze.at) throw new AuthError('请先设置大屏封榜时间', 403);
+  if (patch.enabled && !freeze.at) throw new AuthError('请先设置 XCPC 大屏封榜时间', 403);
   const merged = { ...settings, ...patch, freeze, medals: { ...settings.medals, ...patch.medals } };
   const playlistOptions = patch.playlistOptions ?? (patch.playlist ? [] : settings.playlistOptions ?? []);
   return { ...merged, ...(patch.presentationAssets && { presentationAssets: { ...settings.presentationAssets, ...patch.presentationAssets } }),
@@ -107,7 +107,7 @@ function unpack(value: { settings: unknown; keyHash: string | null; revision: nu
 }
 
 function assertSupported(exam: { platform: string; contestRule: string } | null) {
-  if (!exam || !isContestLiveSupported(exam.platform, exam.contestRule)) throw new AuthError('该考试暂无大屏管理', 404);
+  if (!exam || !isContestLiveSupported(exam.platform, exam.contestRule)) throw new AuthError('该考试暂无 XCPC 大屏管理', 404);
 }
 
 export async function readContestDisplayConfig(examId: string) {
@@ -120,11 +120,12 @@ export async function readContestDisplayConfig(examId: string) {
 
 export async function requireContestDisplayManager(examId: string, request?: Request) {
   const user = await requireUser(request);
-  if (!await canManageExam(user, examId)) throw new AuthError('无权管理该考试的大屏', 403);
+  if (!await canManageExam(user, examId)) throw new AuthError('无权管理该考试的 XCPC 大屏', 403);
   return user;
 }
 
 export type ContestDisplayViewer = { manage: boolean; key: string | null };
+export class ContestDisplayAccessLost extends AuthError {}
 export async function getContestDisplayViewer(request: Request, examId: string): Promise<ContestDisplayViewer> {
   const key = new URL(request.url).searchParams.get('key');
   if (key !== null) return { key, manage: false };
@@ -134,10 +135,10 @@ export async function getContestDisplayViewer(request: Request, examId: string):
 
 export function authorizeContestDisplay(config: Config, viewer: ContestDisplayViewer) {
   if (!viewer.manage && (!viewer.key || !contestLiveCredentialMatches(viewer.key, config.keyHash))) {
-    throw new AuthError(viewer.key ? '大屏链接已失效' : '请使用大屏访问链接或管理员预览', viewer.key ? 403 : 401);
+    throw new ContestDisplayAccessLost(viewer.key ? 'XCPC 大屏链接已失效' : '请使用 XCPC 大屏访问链接或管理员预览', viewer.key ? 403 : 401);
   }
-  if (!config.settings.freeze.at) throw new AuthError('请先在大屏管理中设置封榜时间', 403);
-  if (!config.settings.enabled && !viewer.manage) throw new AuthError('大屏播放已暂停', 403);
+  if (!config.settings.freeze.at) throw new ContestDisplayAccessLost('请先在 XCPC 大屏管理中设置封榜时间', 403);
+  if (!config.settings.enabled && !viewer.manage) throw new AuthError('XCPC 大屏播放已暂停', 403);
 }
 
 export async function updateContestDisplayConfig(examId: string, update: (config: Config, timing: Timing) => Pick<Config, 'settings' | 'keyHash'>, restartClock = false) {

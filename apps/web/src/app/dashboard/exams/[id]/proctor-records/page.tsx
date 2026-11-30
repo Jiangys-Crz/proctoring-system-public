@@ -3,6 +3,7 @@ import { ProctorRecordsPageClient, type ProctorRecordRow } from '@/components/Pr
 import { ExamHistoryFrame } from '@/components/ExamHistoryFrame';
 import { getCurrentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import { candidateRoomScope, getExamAccess } from '@/lib/permissions';
 
 function operatorName(user: { realName: string | null; nickname: string | null; username: string | null; numberId: string | null } | null) {
   return user?.realName || user?.nickname || user?.username || user?.numberId || '-';
@@ -25,8 +26,9 @@ function memberText(record: {
 export default async function ProctorRecordsPage({ params }: { params: Promise<{ id: string }> }) {
   const user = await getCurrentUser();
   if (!user) redirect('/login');
-  if (user.role !== 'SUPER_ADMIN') redirect('/dashboard/exams');
   const { id } = await params;
+  const { accessible, manageable } = await getExamAccess(user, id);
+  if (!accessible) redirect('/dashboard/exams');
   const exam = await prisma.exam.findUnique({ where: { id },
       select: {
         id: true,
@@ -38,7 +40,7 @@ export default async function ProctorRecordsPage({ params }: { params: Promise<{
     });
   if (!exam) notFound();
   const records = await prisma.cheatingRecord.findMany({
-      where: { examId: id },
+      where: { examId: id, ...(manageable ? {} : { candidate: candidateRoomScope(id, user.id) }) },
       include: {
         exam: { select: { name: true } },
         candidate: { select: { name: true, studentId: true, teamName: true, teamMembers: true, teamMemberStudentIds: true, examNumber: true, school: true, college: true } },

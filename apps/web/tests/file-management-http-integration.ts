@@ -22,7 +22,7 @@ try {
   const now = Date.now();
   const exam = await prisma.exam.create({ data: { examCode: String(randomInt(1000000000,10000000000)), name: marker,
     startAt: new Date(now - 3600000), latestStartAt: new Date(now - 1800000), endAt: new Date(now - 60000), durationMinutes: 60,
-    platform: 'HYDRO', platformBaseUrl: 'http://localhost', platformContestId: marker, contestType: 'INDIVIDUAL', rules: marker, createdById: owner.id } }); exams.push(exam.id);
+    platform: 'HYDRO', platformBaseUrl: 'http://localhost', platformContestId: marker, contestType: 'INDIVIDUAL', rules: marker, createdById: owner.id, administrators: { create: { userId: owner.id } } } }); exams.push(exam.id);
   const room = await prisma.examRoom.create({ data: { examId: exam.id, name: 'QA Room', proctors: { create: { userId: viewer.id } } } });
   const candidate = await prisma.candidate.create({ data: { examId: exam.id, examNumber: marker, password: marker, seatNo: 'QA', rooms: { create: { roomId: room.id } } } });
   const stored = await storeBuffer(Buffer.from(marker), { prefix: `${exam.id}/${candidate.id}`, filename: 'qa.webm' });

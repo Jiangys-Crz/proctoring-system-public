@@ -1,5 +1,6 @@
 import { formatScore } from '@cwnupaa/proctor-shared';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { copyFile, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sanitizeStatementHtml as sanitizeSharedStatementHtml } from '@cwnupaa/proctor-shared';
@@ -15,6 +16,7 @@ import * as XLSX from 'xlsx';
 import { prisma } from '@/lib/db';
 import { effectiveEnd, IGNORED_SUBMISSION_STATUS, isXcpcScoring, problemLabel, scaledSubmissionScore, scoreRows, type Rule, type ScoreRecord } from '@/lib/contest-rules';
 import { nativeProblemAnswers, nativeProblemFile } from '@/lib/native-problems';
+import { streamStoredZip, type StoredZipEntry } from './stored-zip';
 
 type ExportProblem = {
   id: string;
@@ -187,9 +189,9 @@ function objectiveQuestionScore(problem: ExportProblem, submission: ExportSubmis
   return raw * problem.score / (problem.hydroScore || 100);
 }
 
-function selectedSubmission(rule: Rule, submissions: ExportSubmission[]) {
+function selectedSubmission(rule: Rule, submissions: ScoreRecord[]) {
   const ordered = [...submissions].filter(item => item.status !== IGNORED_SUBMISSION_STATUS).sort((a, b) => +a.createdAt - +b.createdAt || a.id.localeCompare(b.id));
-  let chosen: ExportSubmission | undefined;
+  let chosen: ScoreRecord | undefined;
   for (const record of ordered) {
     if (isXcpcScoring(rule) && chosen?.status === 1) break;
     if (PENDING_STATUSES.has(record.status)) {
@@ -501,19 +503,20 @@ function paperHtml({ examName, candidate, startAt, endAt, totalScore, totalMaxim
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(candidate.studentId || candidate.examNumber)}${escapeHtml(candidate.name || '')}</title><style>${PAPER_CSS}</style></head><body>${markup}</body></html>`;
 }
 
-async function printPdf(chrome: string, html: string, pdfPath: string) {
-  await renderIsolatedPdf(html, pdfPath, chrome);
-}
-
-async function runPool<T>(items: T[], limit: number, task: (item: T, index: number) => Promise<void>) {
+async function runPool<T>(items: T[], limit: number, task: (item: T, index: number) => Promise<void>, signal?: AbortSignal) {
   let index = 0;
-  const workers = Array.from({ length: Math.min(limit, Math.max(1, items.length)) }, async () => {
-    while (index < items.length) {
+  let failed = false;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (!failed && index < items.length) {
+      signal?.throwIfAborted();
       const current = index++;
-      await task(items[current], current);
+      try { await task(items[current], current); }
+      catch (error) { failed = true; throw error; }
     }
   });
-  await Promise.all(workers);
+  const results = await Promise.allSettled(workers);
+  const failure = results.find(result => result.status === 'rejected');
+  if (failure) throw failure.reason;
 }
 
 function fileNames(files: unknown) {
@@ -521,7 +524,7 @@ function fileNames(files: unknown) {
   return files.map(item => typeof item === 'string' ? item : item && typeof item === 'object' ? String((item as Record<string, unknown>).name || '') : '').filter(Boolean);
 }
 
-async function problemAssets(problem: ExportProblem, budget: PdfAssetBudget) {
+async function problemAssets(problem: ExportProblem, budget: PdfAssetBudget, signal?: AbortSignal) {
   const content = localizedContent(problem.content);
   const names = new Set(fileNames(problem.files));
   for (const match of content.matchAll(/file:\/\/([^\s)'"<>]+)/gi)) names.add(assetName(match[0]));
@@ -530,15 +533,16 @@ async function problemAssets(problem: ExportProblem, budget: PdfAssetBudget) {
   if (revisionId) await runPool([...names], 4, async name => {
     claimPdfAsset(budget);
     try {
-      const response = await nativeProblemFile(revisionId, name);
+      const response = await nativeProblemFile(revisionId, name, signal);
       assets.set(name, await normalizePdfRaster(await readPdfAsset(response, budget)));
     } catch (error) {
       if (error instanceof PdfAssetLimitError) throw error;
       // Non-image and unavailable attachments are omitted rather than becoming browser requests.
     }
-  });
+  }, signal);
   const inline = new Set(content.match(/data:image\/(?:png|jpeg|webp|gif);base64,[a-z\d+/=]+/gi) || []);
   for (const source of inline) {
+    signal?.throwIfAborted();
     claimPdfAsset(budget);
     try { assets.set(source, await normalizePdfRaster(readInlinePdfAsset(source, budget))); }
     catch (error) { if (error instanceof PdfAssetLimitError) throw error; }
@@ -615,7 +619,9 @@ async function workbookBytes(examName: string, problems: ExportProblem[], candid
   return Buffer.from(await archive.generateAsync({ type: 'uint8array', compression: 'DEFLATE', compressionOptions: { level: 6 } }));
 }
 
-export async function buildExamPaperArchive(examId: string, options: { candidateLimit?: number; keepFirstPdfAt?: string } = {}) {
+export async function buildExamPaperArchive(examId: string, options: { candidateLimit?: number; keepFirstPdfAt?: string; signal?: AbortSignal } = {}) {
+  const { signal } = options;
+  signal?.throwIfAborted();
   const exam = await prisma.exam.findUnique({
     where: { id: examId },
     include: {
@@ -632,54 +638,90 @@ export async function buildExamPaperArchive(examId: string, options: { candidate
   const submissions = await prisma.contestSubmission.findMany({
     where: { examId, status: { not: IGNORED_SUBMISSION_STATUS } },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-    select: { id: true, candidateId: true, problemId: true, status: true, statusText: true, score: true, manualScore: true, createdAt: true, lang: true, code: true, testCases: true, subtasks: true },
-  }) as ExportSubmission[];
-  const problems = await Promise.all((exam.problems as ExportProblem[]).map(async problem => {
-    if (!problem.nativeRevisionId || !['objective', 'submit_answer'].includes(problem.problemType.toLowerCase())) return problem;
+    select: { id: true, candidateId: true, problemId: true, status: true, score: true, manualScore: true, createdAt: true },
+  });
+  signal?.throwIfAborted();
+  const problems = exam.problems as ExportProblem[];
+  await runPool(problems, 4, async (problem, index) => {
+    if (!problem.nativeRevisionId || !['objective', 'submit_answer'].includes(problem.problemType.toLowerCase())) return;
     try {
       const answers = await nativeProblemAnswers(problem.nativeRevisionId);
       const config = problem.config && typeof problem.config === 'object' ? problem.config as Record<string, unknown> : {};
-      return { ...problem, config: { ...config, answers } };
+      problems[index] = { ...problem, config: { ...config, answers } };
     } catch {
       // Keep historical papers exportable when their answer key is unavailable.
-      return problem;
     }
-  }));
+  }, signal);
   const ranking = scoreRows(exam, problems, allCandidates.filter(candidate => candidate.ranked), submissions, new Date(Math.max(Date.now(), exam.endAt.getTime())), true);
-  const rankingByCandidate = new Map(ranking.rows.map(row => [allCandidates.find(candidate => candidate.examNumber === row.username)?.id || '', row]));
+  const candidateIds = new Map(allCandidates.map(candidate => [candidate.examNumber, candidate.id]));
+  const rankingByCandidate = new Map(ranking.rows.map(row => [candidateIds.get(row.username), row]));
+  const submissionsByCandidate = new Map<string, Map<string, ScoreRecord[]>>();
+  for (const submission of submissions) {
+    let byProblem = submissionsByCandidate.get(submission.candidateId);
+    if (!byProblem) submissionsByCandidate.set(submission.candidateId, byProblem = new Map());
+    const rows = byProblem.get(submission.problemId);
+    if (rows) rows.push(submission); else byProblem.set(submission.problemId, [submission]);
+  }
+  const problemsById = new Map(problems.map(problem => [problem.id, problem]));
+  const totalMaximum = problems.reduce((sum, problem) => sum + problem.score, 0);
   const assets = new Map<string, Map<string, string>>();
   const assetBudget: PdfAssetBudget = { bytes: 0, count: 0 };
-  await runPool(problems, 2, async problem => { assets.set(problem.id, await problemAssets(problem, assetBudget)); });
+  await runPool(problems, 2, async problem => { assets.set(problem.id, await problemAssets(problem, assetBudget, signal)); }, signal);
+  signal?.throwIfAborted();
   const temporary = await mkdtemp(join(tmpdir(), 'proctor-papers-'));
-  const chrome = await pdfChromePath();
-  const generated: Array<{ candidate: ExportCandidate; path: string; fileName: string }> = [];
+  const dispose = () => rm(temporary, { recursive: true, force: true });
+  const generated: Array<{ path: string; fileName: string }> = [];
   try {
+    const chrome = candidates.length ? await pdfChromePath() : undefined;
     await runPool(candidates, 3, async (candidate, index) => {
-      const chosen = new Map<string, ExportSubmission>();
+      const selected = new Map<string, ScoreRecord>();
+      const byProblem = submissionsByCandidate.get(candidate.id);
       for (const problem of problems) {
-        const submission = selectedSubmission(exam.contestRule, submissions.filter(item => item.candidateId === candidate.id && item.problemId === problem.id));
-        if (submission) chosen.set(problem.id, submission);
+        const submission = selectedSubmission(exam.contestRule, byProblem?.get(problem.id) ?? []);
+        if (submission) selected.set(submission.id, submission);
       }
-      const totalScore = rankingByCandidate.get(candidate.id)?.score ?? [...chosen.entries()].reduce((sum, [problemId, submission]) => {
-        const problem = problems.find(item => item.id === problemId)!;
+      // Only the answers shown in this paper need code and judge details.
+      const details = selected.size ? await prisma.contestSubmission.findMany({
+        where: { examId, candidateId: candidate.id, id: { in: [...selected.keys()] } },
+        select: { id: true, statusText: true, lang: true, code: true, testCases: true, subtasks: true },
+      }) : [];
+      signal?.throwIfAborted();
+      if (details.length !== selected.size) throw new Error('试卷导出期间提交记录已变化，请重试');
+      const chosen = new Map<string, ExportSubmission>();
+      for (const detail of details) {
+        const record = selected.get(detail.id)!;
+        chosen.set(record.problemId, { ...record, ...detail });
+      }
+      const totalScore = rankingByCandidate.get(candidate.id)?.score ?? [...selected.values()].reduce((sum, submission) => {
+        const problem = problemsById.get(submission.problemId)!;
         return sum + (submission.manualScore ?? scaledSubmissionScore(exam.contestRule, submission.score, problem.score, problem.hydroScore));
       }, 0);
       const startAt = candidate.startedAt || exam.startAt;
       const endAt = effectiveEnd(exam, candidate.startedAt);
-      const html = paperHtml({ examName: exam.name, candidate, startAt, endAt, totalScore, totalMaximum: problems.reduce((sum, problem) => sum + problem.score, 0), problems, submissions: chosen, assets, rule: exam.contestRule });
+      const html = paperHtml({ examName: exam.name, candidate, startAt, endAt, totalScore, totalMaximum, problems, submissions: chosen, assets, rule: exam.contestRule });
       const pdfPath = join(temporary, `${index}.pdf`);
-      await printPdf(chrome, html, pdfPath);
+      await renderIsolatedPdf(html, pdfPath, chrome, signal);
       const fileName = `${safeName(candidate.studentId || candidate.examNumber, '无学号')}${safeName(candidate.name || '', '')}.pdf`;
-      generated.push({ candidate, path: pdfPath, fileName });
-    });
-    generated.sort((left, right) => candidates.indexOf(left.candidate) - candidates.indexOf(right.candidate));
-    if (options.keepFirstPdfAt && generated[0]) await writeFile(options.keepFirstPdfAt, await readFile(generated[0].path));
-    const zip = new JSZip();
-    for (const item of generated) zip.file(item.fileName, await readFile(item.path));
-    zip.file('最终成绩.xlsx', await workbookBytes(exam.name, problems, allCandidates, ranking.rows));
-    const body = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE', compressionOptions: { level: 6 } });
-    return { body, fileName: `${safeName(exam.name)}-试卷.zip`, candidateCount: generated.length };
-  } finally {
-    await rm(temporary, { recursive: true, force: true });
+      generated[index] = { path: pdfPath, fileName };
+    }, signal);
+    signal?.throwIfAborted();
+    if (options.keepFirstPdfAt && generated[0]) await copyFile(generated[0].path, options.keepFirstPdfAt);
+    const workbook = join(temporary, 'scores.xlsx');
+    await writeFile(workbook, await workbookBytes(exam.name, problems, allCandidates, ranking.rows));
+    signal?.throwIfAborted();
+    const entries: StoredZipEntry[] = [];
+    const names = new Set<string>();
+    for (const item of [...generated, { path: workbook, fileName: '最终成绩.xlsx' }]) {
+      const info = await stat(item.path);
+      let name = item.fileName;
+      for (let suffix = 2; names.has(name); suffix++) name = `${item.fileName.slice(0, -4)}-${suffix}.pdf`;
+      names.add(name);
+      entries.push({ path: name, size: info.size, modifiedAt: info.mtime,
+        open: async (entrySignal) => createReadStream(item.path, { signal: entrySignal, highWaterMark: 64 * 1024 }) });
+    }
+    return { body: streamStoredZip(entries, signal), dispose, fileName: `${safeName(exam.name)}-试卷.zip`, candidateCount: generated.length };
+  } catch (error) {
+    await dispose().catch(() => {});
+    throw error;
   }
 }

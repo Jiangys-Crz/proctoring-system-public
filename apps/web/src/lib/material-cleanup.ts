@@ -1,5 +1,9 @@
 import { prisma } from './db';
-import { deleteStoredObject } from './storage';
+import { deletionStorage, queueFileDeletion } from './file-deletion';
+import { getStorageSettings } from './settings';
+import { lstat, opendir, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 
 const UNUSED_MATERIAL_GRACE_MS = 24 * 60 * 60_000;
 const worker = globalThis as typeof globalThis & {
@@ -10,6 +14,7 @@ const worker = globalThis as typeof globalThis & {
 /** Expired, never-submitted login material is disposable. Exam footage is not. */
 export async function cleanupUnusedLoginMaterials(now = new Date()) {
   const cutoff = new Date(now.getTime() - UNUSED_MATERIAL_GRACE_MS);
+  const storage = deletionStorage(await getStorageSettings());
   let removed = 0;
   let after: { id: string; expiresAt: Date } | undefined;
   const failures: unknown[] = [];
@@ -39,7 +44,8 @@ export async function cleanupUnusedLoginMaterials(now = new Date()) {
             ] } })) continue;
             if (await tx.mediaSegment.count({ where: { objectPath: segment.objectPath, id: { not: segment.id } } })) continue;
             if (await tx.alert.count({ where: { evidencePath: segment.objectPath } })) continue;
-            await deleteStoredObject(segment.objectPath);
+            await queueFileDeletion(tx, { kind: 'MEDIA', examId: segment.examId, objectPath: segment.objectPath,
+              storage, requestedById: 'expired-login-material' }, true);
             await tx.mediaSegment.delete({ where: { id: segment.id } });
             count++;
           }
@@ -57,14 +63,30 @@ export async function cleanupUnusedLoginMaterials(now = new Date()) {
   return removed;
 }
 
+export async function cleanAbandonedFileWorkspaces(directory = os.tmpdir(), now = new Date()) {
+  const cutoff = +now - UNUSED_MATERIAL_GRACE_MS;
+  const entries = await opendir(directory);
+  for await (const entry of entries) {
+    if (!entry.isDirectory() || !/^proctor-(?:upload|papers|pdf-browser|reaction|generate|media)-[A-Za-z0-9]{6}$/.test(entry.name)) continue;
+    const staged = path.join(directory, entry.name);
+    try {
+      const info = await lstat(staged);
+      if (info.isDirectory() && info.mtimeMs < cutoff) await rm(staged, { recursive: true, force: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+}
+
 export function startMaterialCleanup() {
   if (worker.materialCleanupTimer) return;
   const run = async () => {
     if (worker.materialCleanupBusy) return;
     worker.materialCleanupBusy = true;
-    try { await cleanupUnusedLoginMaterials(); }
-    catch (error) { console.error('Unused login material cleanup failed', error); }
-    finally { worker.materialCleanupBusy = false; }
+    try {
+      const results = await Promise.allSettled([cleanupUnusedLoginMaterials(), cleanAbandonedFileWorkspaces()]);
+      for (const result of results) if (result.status === 'rejected') console.error('Unused login material cleanup will retry', result.reason);
+    } finally { worker.materialCleanupBusy = false; }
   };
   worker.materialCleanupTimer = setInterval(() => void run(), 60 * 60_000);
   worker.materialCleanupTimer.unref();

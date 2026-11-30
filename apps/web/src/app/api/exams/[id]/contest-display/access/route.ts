@@ -9,7 +9,7 @@ export const runtime = 'nodejs';
 type Context = { params: Promise<{ id: string }> };
 
 function accessError(error: unknown) {
-  return error instanceof AuthError ? fail(error.message, error.status) : fail('大屏访问链接操作失败，请稍后重试', 500);
+  return error instanceof AuthError ? fail(error.message, error.status) : fail('XCPC 大屏访问链接操作失败，请稍后重试', 500);
 }
 
 export async function POST(request: Request, { params }: Context) {
@@ -18,7 +18,7 @@ export async function POST(request: Request, { params }: Context) {
     await requireContestDisplayManager(id, request);
     const key = makeContestLiveObsKey();
     const state = await updateContestDisplayConfig(id, config => {
-      if (!config.settings.freeze.at) throw new AuthError('请先设置大屏封榜时间', 403);
+      if (!config.settings.freeze.at) throw new AuthError('请先设置 XCPC 大屏封榜时间', 403);
       return { ...config, keyHash: digestContestLiveValue(key) };
     });
     notifyContestDisplay(id);

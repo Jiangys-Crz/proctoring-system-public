@@ -2,7 +2,8 @@ import { z } from 'zod';
 import type { User } from '@prisma/client';
 import { prisma } from './db';
 import { storeReactionAsset } from './reaction-presentation';
-import { deleteStoredObject } from './storage';
+import { getStorageSettings } from './settings';
+import { queueFailedMedia } from './unpublished-media';
 import { UploadSecurityError } from './upload-security';
 
 export const ReactionLogoDetailsSchema = z.object({ label: z.string().trim().min(1).max(100), schoolName: z.string().trim().max(200).optional() }).strict();
@@ -27,7 +28,8 @@ export async function listReactionLogos(user: Pick<User, 'id' | 'role'>, examId:
 }
 export async function createReactionLogo(user: Pick<User, 'id' | 'role'>, examId: string, file: File, details: unknown) {
   const input = ReactionLogoDetailsSchema.parse(details), limits = reactionLogoLibraryLimits();
-  const stored = await storeReactionAsset('logo-library', file, 'logo');
+  const storage = await getStorageSettings();
+  const stored = await storeReactionAsset('logo-library', file, 'logo', { storage });
   try {
     for (let attempt = 0; ; attempt++) {
       try {
@@ -46,7 +48,7 @@ export async function createReactionLogo(user: Pick<User, 'id' | 'role'>, examId
     }
   } catch (error) {
     // Only the fresh, unpublished UUID object from this failed upload is removed.
-    await deleteStoredObject(stored.path).catch(() => {});
+    await queueFailedMedia([stored.path], storage, examId, user.id);
     throw error;
   }
 }

@@ -244,6 +244,7 @@ model Exam {
   codeCheckJobs      CodeCheckJob[]
   questions          ExamQuestion[]
   announcements      ExamAnnouncement[]
+  qaImages           QaImageAsset[]
   printJobs          PrintJob[]
   screenControlGroups ScreenControlGroup[]
   screenControlDisplays ScreenControlDisplay[]
@@ -301,6 +302,7 @@ model ExamProblem {
   hydroDomain    String              @default("system")
   hydroProblemId String
   label          String?             @db.VarChar(6)
+  balloonColor   String?             @db.VarChar(7)
   sourceDeleted  Boolean             @default(false)
   title          String
   content        String              @db.LongText
@@ -363,6 +365,7 @@ model ContestSubmission {
   exam                 Exam        @relation(fields: [examId], references: [id], onDelete: Cascade)
   candidate            Candidate   @relation(fields: [candidateId], references: [id], onDelete: Cascade)
   problem              ExamProblem @relation(fields: [problemId], references: [id], onDelete: Cascade)
+  answerFile           ContestSubmissionAnswerFile?
   // Archived columns remain in the database for existing installations.
   syncOriginNodeId     String?     @db.VarChar(36) @ignore
   federationDirty      Boolean     @default(true) @ignore
@@ -381,6 +384,7 @@ model ContestSubmission {
   @@index([examId, updatedAt, id])
   @@index([examId, federationDirty, updatedAt, id])
   @@index([examId, federationDirty, federationAttemptAt, updatedAt, id], map: "ContestSubmission_federation_retry_idx")
+  @@index([deferredJudge, hydroRecordId, createdAt, id], map: "ContestSubmission_judge_order_idx")
 }
 
 // Problem bank submissions retain their owner, source code and judge record.
@@ -409,6 +413,7 @@ model ProblemSubmission {
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
   user            User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+  answerFile      ProblemSubmissionAnswerFile?
 
   @@index([problemId, createdAt])
   @@index([userId, createdAt])
@@ -416,6 +421,21 @@ model ProblemSubmission {
   @@index([recordExamId])
   @@index([hydroRecordId])
   @@index([judgeAt, judgeClaimedAt])
+  @@index([judgeAt, createdAt, id], map: "ProblemSubmission_judge_order_idx")
+}
+
+model ContestSubmissionAnswerFile {
+  submissionId String            @id
+  name         String            @db.VarChar(255)
+  content      Bytes             @db.LongBlob
+  submission   ContestSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+}
+
+model ProblemSubmissionAnswerFile {
+  submissionId String            @id
+  name         String            @db.VarChar(255)
+  content      Bytes             @db.LongBlob
+  submission   ProblemSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
 }
 
 model NativeProblem {
@@ -657,6 +677,8 @@ model LoginRequest {
   miniProgramDeviceId String?
   rejectReason        String?            @db.Text
   reviewedById        String?
+  reviewedByName      String?
+  reviewMode          LoginReviewMode?
   reviewedAt          DateTime?
   exam                Exam               @relation(fields: [examId], references: [id], onDelete: Cascade)
   candidate           Candidate          @relation(fields: [candidateId], references: [id], onDelete: Cascade)
@@ -667,6 +689,7 @@ model LoginRequest {
   updatedAt           DateTime           @updatedAt
 
   @@index([examId, status])
+  @@index([examId, createdAt, id], map: "LoginRequest_exam_history_idx")
   @@index([candidateId, createdAt])
 }
 
@@ -763,6 +786,9 @@ model MediaSegment {
   validatedAt   DateTime?
   durationSeconds Float?
   reactionCache Boolean @default(false)
+  fullRecording Boolean @default(false)
+  incidentRecording Boolean @default(false)
+  liveRecordingExpiresAt DateTime?
   clockOffsetMs Float?
   clockUncertaintyMs Float?
   receivedAt DateTime @default(now())
@@ -777,6 +803,10 @@ model MediaSegment {
   @@index([objectPath, deletedAt])
   @@index([sessionId, deletedAt, channel, startedAt])
   @@index([examId, deletedAt, startedAt])
+  @@index([examId, candidateId, deletedAt, channel, endedAt], map: "MediaSegment_candidate_overlap_idx")
+  @@index([deletedAt, liveRecordingExpiresAt], map: "MediaSegment_live_expiration_idx")
+  @@index([candidateId, fullRecording, deletedAt, startedAt], map: "MediaSegment_full_recording_idx")
+  @@index([reactionCache, deletedAt, endedAt], map: "MediaSegment_reaction_cache_age_idx")
 }
 
 // Existing deployments apply deployment/migrations/20261104-reactions.sql.
@@ -801,7 +831,7 @@ model ReactionConfig {
   afterSeconds Int @default(10)
   maxPendingSeconds Int @default(1800)
   maxStorageBytes BigInt @default(21474836480)
-  retentionDays Int @default(30)
+  retentionDays Int @default(15)
   uploadGraceSeconds Int @default(30)
   autoGenerate Boolean @default(false)
   presentation Json?
@@ -863,6 +893,8 @@ model Reaction {
   @@unique([examId, legacyDisplayId], map: "Reaction_examId_displayId_key")
   @@index([examId, status, windowStart])
   @@index([generationStatus])
+  @@index([expiresAt, status], map: "Reaction_recording_expiration_idx")
+  @@index([examId, candidateId, status, windowStart], map: "Reaction_exam_candidate_status_window_idx")
 }
 
 model ReactionSegment {
@@ -955,6 +987,7 @@ model OJLoginTicket {
 
   @@index([examId, candidateId, createdAt])
   @@index([status])
+  @@index([sessionId, status, createdAt, id], map: "OJLoginTicket_session_status_created_idx")
 }
 
 model LiveApiKey {
@@ -1423,6 +1456,23 @@ model LiveRelayWebRtcConnection {
 
 
 // Existing discussions can still reference images stored in this table.
+model QaImageAsset {
+  id            String   @id @db.VarChar(36)
+  examId        String?
+  uploaderScope String   @db.VarChar(210)
+  objectPath    String   @unique @db.VarChar(512)
+  accessKeyHash String   @db.VarChar(64)
+  storage       Json
+  expiresAt     DateTime
+  availableAt   DateTime?
+  attachedAt    DateTime?
+  deletedAt     DateTime?
+  exam          Exam?    @relation(fields: [examId], references: [id], onDelete: SetNull)
+
+  @@index([deletedAt, attachedAt, expiresAt])
+  @@index([examId, deletedAt])
+}
+
 model LegacyQaImage {
   id String @id @db.VarChar(36)
   examId String @ignore

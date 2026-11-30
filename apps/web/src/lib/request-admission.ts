@@ -65,38 +65,49 @@ function configuredConcurrency() {
 }
 const shared = globalThis as typeof globalThis & {
   loginAdmission?: ReturnType<typeof createRequestAdmission>;
+  administratorLoginAdmission?: ReturnType<typeof createRequestAdmission>;
+  pairPollAdmission?: ReturnType<typeof createRequestAdmission>;
   contestLoadAdmission?: ReturnType<typeof createRequestAdmission>;
   problemSearchAdmission?: ReturnType<typeof createRequestAdmission>;
 };
 export const acquireLoginSlot = shared.loginAdmission ??= createRequestAdmission(configuredConcurrency());
+const acquireAdministratorLoginSlot = shared.administratorLoginAdmission ??= createRequestAdmission(4, 64, 4000);
+const acquirePairPollSlot = shared.pairPollAdmission ??= createRequestAdmission(16, 256, 2000);
 const acquireContestLoadSlot = shared.contestLoadAdmission ??= createRequestAdmission(4, 128, 5000);
 export const acquireProblemSearchSlot = shared.problemSearchAdmission ??= createRequestAdmission(2, 16, 3000);
 
 /** Bound full statement/history/remote judge loading independently of the
  * login budget, reducing competing work during simultaneous page refreshes. */
-export async function admittedContestLoad(request: Request, handle: () => Promise<Response>) {
-  let release: (() => void) | undefined;
-  try {
-    release = await acquireContestLoadSlot(request.signal);
-    if (request.signal.aborted) throw new RequestAdmissionError();
-    return await handle();
-  } catch (error) {
-    if (!isRequestAdmissionError(error)) throw error;
-    return Response.json({ ok: false, message: '考试页面加载繁忙，正在等待重试' }, { status: 503, headers: {
-      'Retry-After': '2', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*'
-    } });
-  } finally { release?.(); }
+export function admittedContestLoad(request: Request, handle: () => Promise<Response>) {
+  return admittedRequest(request, handle, acquireContestLoadSlot, '考试页面加载繁忙，正在等待重试');
 }
 
-export async function admittedLogin(request: Request, handle: () => Promise<Response>) {
+export function admittedLogin(request: Request, handle: () => Promise<Response>) {
+  return admittedRequest(request, handle, acquireLoginSlot);
+}
+
+/** Administrator password verification uses its own capacity. Candidate
+ * logins must not wait for slow external identity providers or bcrypt work. */
+export function admittedAdministratorLogin(request: Request, handle: () => Promise<Response>) {
+  return admittedRequest(request, handle, acquireAdministratorLoginSlot);
+}
+
+/** Waiting desktops poll independently of login submissions. A burst must not
+ * open unbounded reads or consume the admission slots used to submit a login. */
+export function admittedPairPoll(request: Request, handle: () => Promise<Response>) {
+  return admittedRequest(request, handle, acquirePairPollSlot, '登录状态查询繁忙，请稍后重试');
+}
+
+async function admittedRequest(request: Request, handle: () => Promise<Response>,
+  acquire: ReturnType<typeof createRequestAdmission>, busyMessage?: string) {
   let release: (() => void) | undefined;
   try {
-    release = await acquireLoginSlot(request.signal);
+    release = await acquire(request.signal);
     if (request.signal.aborted) throw new RequestAdmissionError();
     return await handle();
   } catch (error) {
     if (!isRequestAdmissionError(error)) throw error;
-    return Response.json({ ok: false, message: error.message }, { status: 503, headers: {
+    return Response.json({ ok: false, message: busyMessage ?? error.message }, { status: 503, headers: {
       'Retry-After': '2', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*'
     } });
   } finally { release?.(); }

@@ -132,8 +132,11 @@
 .exam-editor-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .exam-editor-heading h2 { margin: 0; }
 .exam-editor-create .exam-editor-form { width: 100%; margin: 0; }
-.exam-editor-footer .button { min-height: 44px; min-width: 150px; font-weight: 600; background: var(--nova-slate); }
-.exam-editor-footer .button:hover:not(:disabled) { background: var(--nova-slate-deep); }
+.exam-editor-footer { flex-wrap: wrap; }
+.exam-editor-footer .button { min-height: 44px; min-width: 150px; font-weight: 600; }
+.exam-editor-footer .button:not(.danger) { background: var(--nova-slate); }
+.exam-editor-footer .button:not(.danger):hover:not(:disabled) { background: var(--nova-slate-deep); }
+.exam-delete-dialog .nova-dialog-footer { flex-wrap: wrap; }
 
 .management-search { position: relative; flex: 1 1 175px; min-width: 0; }
 .management-search svg {

@@ -54,6 +54,7 @@ async function withPeers(options: {
   networkError?: Error;
   remoteError?: Error;
   supportsVp8?: boolean;
+  supportsVp9?: boolean;
 }, run: (fixture: {
   peers: Array<{ mode: string; closed: boolean }>;
   requests: string[];
@@ -84,7 +85,7 @@ async function withPeers(options: {
         getParameters: () => ({ transactionId: 'fixture', codecs: [], headerExtensions: [], rtcp: {}, encodings: [{ active: true, rid: 'camera' }] }),
         setParameters: async (parameters: RTCRtpSendParameters) => { senderParameters.push(parameters); }
       }, setCodecPreferences: (codecs: RTCRtpCodec[]) => {
-        this.mode = codecs.length ? codecs.some(codec => codec.mimeType === 'video/H264') ? 'h264' : 'vp8' : 'default';
+        this.mode = codecs.length ? codecs[0].mimeType.split('/')[1].toLowerCase() : 'default';
       } };
     }
     addEventListener(event: string, listener: () => void) { if (event === 'connectionstatechange') this.listeners.push(listener); }
@@ -101,8 +102,11 @@ async function withPeers(options: {
     getSenders() { return []; }
     close() { this.closed = true; this.connectionState = 'closed'; this.listeners.forEach(listener => listener()); }
   }
-  const codecs = [{ mimeType: 'video/H264', clockRate: 90000 },
-    ...(options.supportsVp8 === false ? [] : [{ mimeType: 'video/VP8', clockRate: 90000 }])];
+  const codecs = [
+    ...(options.supportsVp8 === false ? [] : [{ mimeType: 'video/VP8', clockRate: 90000 }]),
+    ...(options.supportsVp9 ? [{ mimeType: 'video/VP9', clockRate: 90000 }] : []),
+    { mimeType: 'video/H264', clockRate: 90000 }
+  ];
   const capabilities = { getCapabilities: () => ({ codecs }) };
   for (const [key, value] of Object.entries({ window: { setTimeout, clearTimeout }, RTCPeerConnection: Peer, RTCRtpSender: capabilities, RTCRtpReceiver: capabilities })) {
     Object.defineProperty(globalThis, key, { configurable: true, value });
@@ -134,6 +138,18 @@ test('a local H264 SDP failure closes the damaged peer and reconnects with a fre
     await publisher.stop(); await publisher.stop();
     assert.deepEqual(requests, ['POST', 'DELETE']); assert.equal(peers[1].closed, true);
   });
+});
+
+test('an H264 failure prefers VP9 on a fresh peer before the default VP8 offer', async () => {
+  await withPeers({ supportsVp9: true, localError: mode => mode === 'h264' ? codecFailure() : undefined },
+    async ({ peers, requests, publish }) => {
+      const publisher = await publish();
+      assert.deepEqual(peers.map(peer => peer.mode), ['h264', 'vp9']);
+      assert.equal(peers[0].closed, true);
+      assert.equal(publisher.peer, peers[1]);
+      assert.deepEqual(requests, ['POST']);
+      await publisher.stop();
+    });
 });
 
 test('a browser that also rejects default SDP recovers with VP8 on a third peer', async () => {

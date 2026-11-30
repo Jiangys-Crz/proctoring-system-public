@@ -31,3 +31,15 @@ export function statementAttachmentHref(value: string, problemId: string) {
     ? `/api/problems/${encodeURIComponent(problemId)}/file/${encodeURIComponent(target.name)}?download=1`
     : value;
 }
+
+export function statementImageAttachmentName(source: string) {
+  if (!source || /^(?:data:|blob:)/i.test(source)) return '';
+  if (/^https?:/i.test(source)) {
+    const target = statementDownloadTarget(source);
+    return target && !target.url ? target.name : '';
+  }
+  if (source.startsWith('//')) return '';
+  const path = source.replace(/^file:\/\//i, '').split(/[?#]/, 1)[0];
+  const name = path.split('/').at(-1) || '';
+  try { return decodeURIComponent(name); } catch { return ''; }
+}

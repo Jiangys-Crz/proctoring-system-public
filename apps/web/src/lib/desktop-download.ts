@@ -1,5 +1,6 @@
 import { open } from 'node:fs/promises';
-import { Readable } from 'node:stream';
+import { holdAttachment } from './attachment-admission';
+import { nodeReadableBody } from './node-readable-body';
 
 const state = globalThis as typeof globalThis & { desktopDownloads?: { active: number } };
 const downloads = state.desktopDownloads ??= { active: 0 };
@@ -7,8 +8,6 @@ const downloads = state.desktopDownloads ??= { active: 0 };
 /** Stream with backpressure; HEAD/range probes never read a whole installer. */
 export async function desktopDownload(request: Request, asset: { path: string; size: number; name: string; sha512?: string }, privateDownload = false) {
   if (request.signal.aborted) return new Response(null, { status: 408 });
-  if (downloads.active >= 64) return new Response('Downloads busy', { status: 503, headers: { 'Retry-After': '2' } });
-  downloads.active++;
   let handedOff = false;
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
@@ -46,18 +45,22 @@ export async function desktopDownload(request: Request, asset: { path: string; s
     headers.set('Content-Length', String(end - start + 1));
     if (partial) headers.set('Content-Range', `bytes ${start}-${end}/${asset.size}`);
     if (request.method === 'HEAD') return new Response(null, { status: 200, headers });
+    if (request.signal.aborted) return new Response(null, { status: 408 });
+    if (downloads.active >= 64) return new Response('Downloads busy', { status: 503,
+      headers: { 'Retry-After': '2', 'Cache-Control': 'no-store' } });
     const stream = handle!.createReadStream({ start, end, autoClose: true, highWaterMark: 64 * 1024 });
-    const abort = () => stream.destroy();
-    stream.once('close', () => { request.signal.removeEventListener('abort', abort); downloads.active--; });
-    request.signal.addEventListener('abort', abort, { once: true });
-    handedOff = true;
-    if (request.signal.aborted) abort();
-    // Count bytes, not chunks: otherwise a slow downloader can fill a Web
-    // stream queue with thousands of 64 KiB chunks before backpressure applies.
-    return new Response(Readable.toWeb(stream, { strategy: {
-      highWaterMark: 64 * 1024, size: (chunk: Uint8Array) => chunk.byteLength,
-    } }) as ReadableStream<Uint8Array>, { status: partial ? 206 : 200, headers });
+    downloads.active++;
+    let released = false;
+    const release = () => { if (!released) { released = true; downloads.active--; } };
+    try {
+      const response = new Response(nodeReadableBody(stream), { status: partial ? 206 : 200, headers });
+      // A slow connection can finish a large installer if bytes are still
+      // moving. A connection that stops reading cannot occupy a slot forever.
+      const held = holdAttachment(response, request.signal, release, 90_000, 'idle');
+      handedOff = true;
+      return held;
+    } catch (error) { stream.destroy(); release(); throw error; }
   } finally {
-    if (!handedOff) { await handle?.close().catch(() => {}); downloads.active--; }
+    if (!handedOff) await handle?.close().catch(() => {});
   }
 }

@@ -60,6 +60,30 @@ test('initial identity materials obtain a scoped ticket before either upload, an
   for (const call of h.calls.slice(1, 3)) assert.equal(call.header['x-proctor-upload-ticket'], 'audit-upload-proof');
   assert.equal(h.calls[3].data.uploadTicket, 'audit-upload-proof'); assert.equal(h.calls[3].data.identityPhotoPath, 'IDENTITY_PHOTO/owned.jpg'); assert.equal(h.storage.get('miniProgramSessionToken'), 'audit-token');
 });
+test('a retry reuses an unexpired grant and sends only the missing login material', async () => {
+  let videoAttempts = 0;
+  const h = harness((options, isUpload) => {
+    if (isUpload) {
+      if (options.formData.channel === 'ROOM_VIDEO' && !videoAttempts++) return { ok: false, message: '上传中断' };
+      return { ok: true, data: { stored: { objectPath: options.formData.channel + '/owned' } } };
+    }
+    if (options.url.endsWith('material-upload-ticket')) {
+      return { ok: true, data: { uploadTicket: 'audit-upload-proof', expiresAt: new Date(Date.now() + 60000).toISOString() } };
+    }
+    return { ok: true, data: { id: 'login-1', candidateId: 'c1', sessionId: 's1', miniProgramSessionToken: 'audit-token' } };
+  });
+  h.load('pages/login/index.js');
+  const page = h.page();
+  Object.assign(page.data, { exams: [{ id: 'e1', examCode: '1234567890' }], examIndex: 0, pairCode: '123456', identityPhotoPath: '/photo', roomVideoPath: '/video' });
+  const first = page.submitLoginRequest();
+  await page.submitLoginRequest();
+  await first;
+  assert.equal(page.data.message, '上传中断');
+  await page.submitLoginRequest();
+  assert.equal(h.calls.filter(call => call.url.endsWith('material-upload-ticket')).length, 1);
+  assert.deepEqual(h.calls.flatMap(call => call.formData ? [call.formData.channel] : []), ['IDENTITY_PHOTO', 'ROOM_VIDEO', 'ROOM_VIDEO']);
+  assert.equal(h.storage.get('miniProgramSessionToken'), 'audit-token');
+});
 test('environment video capture rejects durations outside 3–15 seconds and accepts both endpoints', () => {
   const h = harness(); h.load('pages/login/index.js');
   h.wx.chooseMedia = options => { h.wx.media = options; };

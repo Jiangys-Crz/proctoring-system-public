@@ -39,7 +39,7 @@ test('first boot creates expected admin; later boots preserve password and role 
   const client: any = { $transaction: async (callback: any) => callback(tx) };
   assert.equal(await ensureBootstrapAdministrator(client), true);
   assert.equal(existing.username, 'admin'); assert.equal(existing.role, 'SUPER_ADMIN');
-  assert.equal(await bcrypt.compare(digestPasswordForStorage('LocalDemoOnly403!'), existing.passwordHash), true);
+  assert.equal(await bcrypt.compare(digestPasswordForStorage('proctor-dev-only-password'), existing.passwordHash), true);
   existing = { id: 'admin', passwordHash: 'administrator-changed-password', role: 'ADMIN', status: 'DISABLED' };
   assert.equal(await ensureBootstrapAdministrator(client), false);
   assert.equal(creates, 1); assert.equal(existing.passwordHash, 'administrator-changed-password'); assert.equal(existing.role, 'ADMIN'); assert.equal(existing.status, 'DISABLED');

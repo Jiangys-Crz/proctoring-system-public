@@ -1,5 +1,4 @@
-import { candidateLoginIpEnabled } from './room-login-ip';
-import type { Exam, PairingSession, Prisma } from '@prisma/client';
+import type { ClientSession, Exam, ExamRoom, PairingSession, Prisma } from '@prisma/client';
 import { prisma } from './db';
 import { createClientSessionToken } from './client-auth';
 import { LoginFlowError, requireRoomLoginMethod, type LoginMethod } from './room-login-policy';
@@ -7,9 +6,10 @@ import { isPublicTestExam } from './public-test';
 import { candidateLoginError } from './contest-rules';
 import { validatedLoginMaterials } from './upload-security';
 import { getStorageSettings } from './settings';
-import { assertLoginIp, bindCandidateLoginIp } from './login-ip';
+import { bindCandidateLoginIp } from './login-ip';
 import { restrictHydroBrowserAccount } from './hydro-browser';
 import { stopTerminalSessionMedia } from './session-media-lifecycle';
+import type { CandidateLoginSubject } from './candidate-verify';
 
 export async function candidateLoginTransaction<T>(operation: (tx: Prisma.TransactionClient) => Promise<T>, options: {
   signal?: AbortSignal; deadlineAt?: number;
@@ -41,23 +41,33 @@ export async function candidateLoginTransaction<T>(operation: (tx: Prisma.Transa
   }
 }
 
-export async function createCandidateLoginRequest({ exam, pairing, candidateId, memberIdentity, materials, method, now = new Date(), signal }: {
-  exam: Exam; pairing: PairingSession; candidateId: string;
+type LoginRoom = Pick<ExamRoom, 'id' | 'examId' | 'loginMode' | 'loginReviewMode' | 'requireFrontCamera' | 'requireSecondCamera'>;
+export const loginRoomSelect = { id: true, examId: true, loginMode: true, loginReviewMode: true, requireFrontCamera: true, requireSecondCamera: true } as const;
+
+type LoginSubject = { candidate: CandidateLoginSubject; candidateId?: never } | { candidate?: never; candidateId: string };
+
+export async function createCandidateLoginRequest({ exam, pairing, candidate: snapshot, candidateId: requestedId, knownRoom, memberIdentity, materials, method, now = new Date(), signal }: {
+  exam: Exam; pairing: PairingSession; knownRoom?: LoginRoom;
   memberIdentity: { memberStudentId: string | null; memberName: string | null } | null;
   materials: { uploadTicket?: string; miniProgramDeviceId?: string; identityPhotoPath?: string; roomVideoPath?: string };
   method: LoginMethod; now?: Date; signal?: AbortSignal;
-}) {
+} & LoginSubject) {
   const deadlineAt = Date.now() + 30_000;
   if (await isPublicTestExam(exam.id)) throw new LoginFlowError('请在浏览器填写测试账号，通过扫码或配对码登录', 403);
-  const candidate = await prisma.candidate.findUnique({ where: { id: candidateId } });
+  const candidate = snapshot ?? (requestedId ? await prisma.candidate.findUnique({ where: { id: requestedId }, select: {
+    id: true, examId: true, status: true, startedAt: true, lateStartAllowedAt: true,
+  } }) : null);
   if (!candidate || candidate.examId !== exam.id) throw new LoginFlowError('考生不存在', 404);
+  const candidateId = candidate.id;
   if (candidate.status === 'FINISHED') throw new LoginFlowError('该考生的考试已经结束，不能再次登录', 403);
   const timingError = candidateLoginError(exam, candidate.startedAt, now, false, candidate.lateStartAllowedAt);
   if (timingError) throw new LoginFlowError(timingError, 403);
   if (pairing.expiresAt < now || pairing.claimedAt) throw new LoginFlowError('登录配对已使用或过期，请返回客户端重新登录');
   if (pairing.purpose !== 'INITIAL' || !pairing.pollTokenHash) throw new LoginFlowError('请使用电脑端新生成的登录二维码，恢复二维码不能用于首次登录', 403);
   if (!pairing.screenOk) throw new LoginFlowError('电脑端屏幕采集未通过，请先完成屏幕检测');
-  const room = await prisma.examRoom.findFirst({ where: { examId: exam.id, candidates: { some: { candidateId: candidateId } } } });
+  const room = knownRoom?.examId === exam.id ? knownRoom : await prisma.examRoom.findFirst({
+    where: { examId: exam.id, candidates: { some: { candidateId } } }, select: loginRoomSelect,
+  });
   requireRoomLoginMethod(room, method);
   const requireFrontCamera = room?.requireFrontCamera ?? exam.requireFrontCamera;
   const requireSecondCamera = room?.requireSecondCamera ?? exam.requireMiniProgram;
@@ -75,19 +85,23 @@ export async function createCandidateLoginRequest({ exam, pairing, candidateId, 
     await tx.$queryRaw`SELECT id FROM ClientSession WHERE candidateId = ${candidateId}
       AND status IN ('WAITING_REVIEW', 'APPROVED', 'IN_EXAM', 'LOCKED', 'OFFLINE') ORDER BY id FOR UPDATE`;
     await tx.$queryRaw`SELECT id FROM Candidate WHERE id = ${candidateId} FOR UPDATE`;
-    const current = await tx.candidate.findUnique({ where: { id: candidateId } });
+    const current = await tx.candidate.findUnique({ where: { id: candidateId }, select: {
+      id: true, examId: true, status: true, startedAt: true, lateStartAllowedAt: true, loginIp: true, loginIpReleasedAt: true,
+    } });
     if (!current || current.examId !== exam.id) throw new LoginFlowError('考生不存在', 404);
     if (current.status === 'FINISHED') throw new LoginFlowError('该考生的考试已经结束，不能再次登录', 403);
-    const currentExam = await tx.exam.findUnique({ where: { id: exam.id } });
+    const currentExam = await tx.exam.findUnique({ where: { id: exam.id }, select: {
+      id: true, platform: true, platformBaseUrl: true, platformContestId: true, hydroBrowserApiKey: true,
+      startAt: true, latestStartAt: true, endAt: true, contestRule: true, flexible: true, durationMinutes: true,
+    } });
     if (!currentExam) throw new LoginFlowError('考试不存在', 404);
-    const currentRoom = await tx.examRoom.findFirst({ where: { examId: exam.id, candidates: { some: { candidateId } } } });
+    const currentRoom = await tx.examRoom.findFirst({ where: { examId: exam.id, candidates: { some: { candidateId } } }, select: loginRoomSelect });
     requireRoomLoginMethod(currentRoom, method);
     if (currentRoom!.id !== room!.id || currentRoom!.requireFrontCamera !== requireFrontCamera
       || currentRoom!.requireSecondCamera !== requireSecondCamera || currentRoom!.loginReviewMode !== room!.loginReviewMode) {
       throw new LoginFlowError('考室设置已更新，请重新提交登录', 409);
     }
     const loginNow = new Date();
-    assertLoginIp(await candidateLoginIpEnabled(tx, exam.id, candidateId), current.loginIp, pairing.desktopLoginIp);
     const teacherReleased = Boolean(current.loginIpReleasedAt && !current.loginIp);
     const firstStartedAt = current.startedAt;
     const currentTimingError = candidateLoginError(currentExam, firstStartedAt, loginNow, false, current.lateStartAllowedAt);
@@ -95,15 +109,11 @@ export async function createCandidateLoginRequest({ exam, pairing, candidateId, 
     const checkedMaterials = requireSecondCamera ? await validatedLoginMaterials(tx, materials, exam.id, candidateId, pairing.id, loginNow, memberIdentity, storage, preparedMaterials?.verifiedFiles) : null;
     // Re-read after acquiring the candidate lock: a concurrent initial login
     // may have committed a session since the first session lookup.
-    await tx.$queryRaw`SELECT id FROM ClientSession WHERE candidateId = ${candidateId}
+    const activeSessions = await tx.$queryRaw<Pick<ClientSession, 'id' | 'loginRequestId' | 'lockdown' | 'lockdownReason' | 'createdAt'>[]>`
+      SELECT id, loginRequestId, lockdown, lockdownReason, createdAt FROM ClientSession WHERE candidateId = ${candidateId}
       AND status IN ('WAITING_REVIEW', 'APPROVED', 'IN_EXAM', 'LOCKED', 'OFFLINE') ORDER BY id FOR UPDATE`;
-    const activeSessions = await tx.clientSession.findMany({
-      where: {
-        candidateId: candidateId,
-        status: { in: ['WAITING_REVIEW', 'APPROVED', 'IN_EXAM', 'LOCKED', 'OFFLINE'] }
-      },
-      orderBy: { createdAt: 'desc' }
-    });
+    // Lock in the same order as the first scan, then retain the newest lock.
+    activeSessions.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
     // Reinstalling or logging in again cannot erase a proctor's active lock.
     const inheritedLock = activeSessions.find(session => session.lockdown);
     const activeSessionIds = activeSessions.map(session => session.id);
@@ -111,7 +121,7 @@ export async function createCandidateLoginRequest({ exam, pairing, candidateId, 
       where: { id: pairing.id, purpose: 'INITIAL', pollTokenHash: pairing.pollTokenHash, claimedAt: null, expiresAt: { gt: loginNow } }, data: { claimedAt: loginNow }
     });
     if (!claimed.count) throw new LoginFlowError('登录配对已使用或过期，请返回客户端重新登录', 409);
-    await bindCandidateLoginIp(tx, exam.id, candidateId, pairing.desktopLoginIp);
+    await bindCandidateLoginIp(tx, exam.id, candidateId, pairing.desktopLoginIp, current);
     if (activeSessions.length) {
       const activeLoginRequestIds = activeSessions
         .map((session) => session.loginRequestId)
@@ -143,10 +153,11 @@ export async function createCandidateLoginRequest({ exam, pairing, candidateId, 
         roomVideoPath: materials.roomVideoPath,
         miniProgramDeviceId: materials.miniProgramDeviceId,
         status: autoApprove ? 'APPROVED' : 'REQUESTING',
+        reviewMode: autoApprove ? 'AUTO' : undefined,
         reviewedAt: autoApprove ? loginNow : undefined
       },
     });
-    await tx.pairingSession.update({
+    await tx.pairingSession.updateMany({
       where: { id: pairing.id },
       data: {
         loginRequestId: created.id,
@@ -170,12 +181,12 @@ export async function createCandidateLoginRequest({ exam, pairing, candidateId, 
         startedAt: autoApprove ? firstStartedAt : undefined,
         peripheralsBaselineFingerprint: pairing.peripheralsFingerprint,
         lastPeripheralsFingerprint: pairing.peripheralsFingerprint
-      }
+      }, select: { id: true },
     });
     const updatedCandidate = await tx.candidate.update({
       where: { id: candidateId },
       data: { status: inheritedLock ? 'ONLINE_ABNORMAL' : autoApprove ? (firstStartedAt ? 'ONLINE_NORMAL' : 'APPROVED') : 'REQUESTING',
-        ...(inheritedLock ? { abnormal: true } : {}) }
+        ...(inheritedLock ? { abnormal: true } : {}) }, select: { id: true, examNumber: true },
     });
     if (checkedMaterials) {
       const consumed = await tx.materialUploadGrant.updateMany({
@@ -200,8 +211,6 @@ export async function createCandidateLoginRequest({ exam, pairing, candidateId, 
     ...loginRequest.loginRequest,
     miniProgramSessionToken: miniProgramToken.token,
     requirements: {
-      saveFullRecording: loginRequest.exam.saveFullRecording, saveIncidentRecording: loginRequest.exam.saveIncidentRecording,
-      reactionEnabled: loginRequest.exam.reactionEnabled,
       requireFrontCamera,
       requireSecondCamera,
       loginMode: room!.loginMode, isPublicTest: false

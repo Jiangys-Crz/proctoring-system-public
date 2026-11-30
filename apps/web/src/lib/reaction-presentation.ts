@@ -1,11 +1,9 @@
-import path from 'node:path';
-import { readFile, realpath, stat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
-import { GetObjectCommand } from '@aws-sdk/client-s3';
 import { z } from 'zod';
-import { getStorageSettings } from './settings';
-import { withS3Client } from './s3-client-pool';
+import type { StorageSettings } from './settings';
+import { readStoredImage, StoredImageReadError } from './stored-image-read';
+import { processMedia } from './media-processing';
 import { storeBuffer } from './storage';
 import { UploadSecurityError } from './upload-security';
 import { prisma } from './db';
@@ -70,38 +68,12 @@ export async function resolveReactionLogoAsset(examId: string, reference?: React
 }
 
 /** Bounded, authorized callers only. The URL never chooses a raw storage key. */
-export async function readReactionAsset(examId: string, key: string) {
+export async function readReactionAsset(examId: string, key: string, storage?: StorageSettings) {
   reactionAssetFilename(examId, key);
-  const settings = await getStorageSettings();
   let buffer: Buffer;
-  try {
-    if (settings.provider === 'S3') {
-      buffer = await withS3Client(settings, async client => {
-        const response = await client.send(new GetObjectCommand({ Bucket: settings.s3.bucket, Key: key }), { abortSignal: AbortSignal.timeout(10000) });
-        if (!response.Body) throw new UploadSecurityError('素材不存在', 404);
-        if (Number(response.ContentLength) > REACTION_ASSET_MAX_BYTES) throw new UploadSecurityError('素材文件过大', 413);
-        const reader = response.Body.transformToWebStream().getReader();
-        const chunks: Uint8Array[] = []; let size = 0;
-        try {
-          for (;;) {
-            const { done, value } = await reader.read(); if (done) break;
-            size += value.byteLength;
-            if (size > REACTION_ASSET_MAX_BYTES) { await reader.cancel(); throw new UploadSecurityError('素材文件过大', 413); }
-            chunks.push(value);
-          }
-        } finally { reader.releaseLock(); }
-        return Buffer.concat(chunks, size);
-      });
-    } else {
-      const root = await realpath(path.resolve(/* turbopackIgnore: true */ process.cwd(), settings.localUploadDir || './uploads'));
-      const filename = await realpath(path.join(root, key));
-      if (!filename.startsWith(root + path.sep)) throw new UploadSecurityError('素材路径无效', 400);
-      const info = await stat(filename);
-      if (!info.isFile()) throw new UploadSecurityError('素材不存在', 404);
-      if (info.size > REACTION_ASSET_MAX_BYTES) throw new UploadSecurityError('素材文件过大', 413);
-      buffer = await readFile(filename);
-    }
-  } catch (error) {
+  try { buffer = await readStoredImage(key, REACTION_ASSET_MAX_BYTES, storage); }
+  catch (error) {
+    if (error instanceof StoredImageReadError) throw new UploadSecurityError(error.message, error.status);
     if (error && typeof error === 'object' && ('code' in error && ['ENOENT', 'ENOTDIR'].includes(String(error.code)) || '$metadata' in error && (error.$metadata as { httpStatusCode?: number })?.httpStatusCode === 404)) throw new UploadSecurityError('素材不存在，请重新上传', 404);
     throw error;
   }
@@ -126,23 +98,24 @@ export async function validateReactionPresentationAssets(examId: string, value: 
   }
 }
 
-export async function storeReactionAsset(examId: string, file: File, kind: 'background' | 'logo') {
+export async function storeReactionAsset(examId: string, file: File, kind: 'background' | 'logo', options: { storage?: StorageSettings; signal?: AbortSignal } = {}) {
   const mimeFormats: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpeg', 'image/webp': 'webp' };
   if (!mimeFormats[file.type] || file.size === 0) throw new UploadSecurityError('仅支持 PNG、JPEG、WebP 图片');
   if (file.size > REACTION_ASSET_MAX_BYTES) throw new UploadSecurityError('图片不能超过 4 MiB', 413);
-  let image: Buffer;
-  try {
-    const input = Buffer.from(await file.arrayBuffer());
-    const decoder = sharp(input, { limitInputPixels: MAX_PIXELS, failOn: 'warning', animated: false });
-    const metadata = await decoder.metadata();
-    if (metadata.format !== mimeFormats[file.type] || !metadata.width || !metadata.height || metadata.width * metadata.height > MAX_PIXELS || metadata.width > 8192 || metadata.height > 8192 || (metadata.pages || 1) !== 1) throw new Error('Invalid image');
-    const limit = kind === 'background' ? 1920 : 1024;
-    // Re-encoding strips EXIF, external metadata and appended non-image bytes.
-    image = await decoder.rotate().resize({ width: limit, height: limit, fit: 'inside', withoutEnlargement: true }).png({ compressionLevel: 9 }).toBuffer();
-  } catch { throw new UploadSecurityError('图片无法解码，或超过 1600 万像素；请上传静态 PNG、JPEG、WebP'); }
+  const image = await processMedia(async () => {
+    try {
+      const input = Buffer.from(await file.arrayBuffer());
+      const decoder = sharp(input, { limitInputPixels: MAX_PIXELS, failOn: 'warning', animated: false });
+      const metadata = await decoder.metadata();
+      if (metadata.format !== mimeFormats[file.type] || !metadata.width || !metadata.height || metadata.width * metadata.height > MAX_PIXELS || metadata.width > 8192 || metadata.height > 8192 || (metadata.pages || 1) !== 1) throw new Error('Invalid image');
+      const limit = kind === 'background' ? 1920 : 1024;
+      // Re-encoding strips EXIF, external metadata and appended non-image bytes.
+      return await decoder.rotate().resize({ width: limit, height: limit, fit: 'inside', withoutEnlargement: true }).png({ compressionLevel: 9 }).toBuffer();
+    } catch { throw new UploadSecurityError('图片无法解码，或超过 1600 万像素；请上传静态 PNG、JPEG、WebP'); }
+  }, options.signal);
   if (image.length > REACTION_ASSET_MAX_BYTES) throw new UploadSecurityError('处理后的图片超过 4 MiB，请降低图片尺寸', 413);
   const filename = `${randomUUID()}.png`;
   reactionAssetKey(examId, filename);
-  const stored = await storeBuffer(image, { filename, contentType: 'image/png', prefix: `reactions/${examId}/assets`, stableName: true, immutable: true });
+  const stored = await storeBuffer(image, { filename, contentType: 'image/png', prefix: `reactions/${examId}/assets`, stableName: true, immutable: true }, options.storage);
   return { path: stored.objectPath, assetId: filename, previewUrl: `/api/exams/${encodeURIComponent(examId)}/reactions/assets?asset=${filename}` };
 }

@@ -110,7 +110,8 @@ try {
     }
   }
   await db.examRoomCandidate.delete({ where: { roomId_candidateId: { roomId: spareRoom.id, candidateId: candidates[1].id } } });
-  assert.equal(await currentAuthorization({ ...outsider, id: "x' OR 1=1 --" }, sessions[0].id, 'DESKTOP_SCREEN'), 403, 'user IDs remain bound SQL parameters');
+  assert.equal(await currentAuthorization({ ...outsider, id: "x' OR 1=1 --" }, sessions[0].id, 'DESKTOP_SCREEN'), 401, 'user IDs remain bound SQL parameters');
+  assert.equal(await currentAuthorization(creator, sessions[0].id, 'DESKTOP_SCREEN', false), 403, 'creation alone grants no media access');
   assert.equal(await currentAuthorization(proctor, sessions[0].id, 'MOBILE_CAMERA', false), 200, 'WHEP cleanup retains access to a disabled channel');
   await db.examRoom.update({ where: { id: rooms[0].id }, data: { requireSecondCamera: true } });
   assert.equal(await currentAuthorization(proctor, sessions[0].id, 'MOBILE_CAMERA'), 200);
@@ -122,13 +123,13 @@ try {
   await db.examAdministrator.delete({ where: { examId_userId: { examId: exam.id, userId: administrator.id } } });
   assert.equal(await currentAuthorization(administrator, sessions[0].id, 'DESKTOP_SCREEN'), 403, 'removed administrator loses access immediately');
   await db.clientSession.update({ where: { id: sessions[0].id }, data: { status: 'FINISHED', revokedAt: now } });
-  assert.equal(await currentAuthorization(creator, sessions[0].id, 'DESKTOP_SCREEN'), 409, 'revocation blocks the next live read');
-  assert.equal(await currentAuthorization(creator, sessions[0].id, 'DESKTOP_SCREEN', false), 200, 'resource cleanup survives revocation');
+  assert.equal(await currentAuthorization(proctor, sessions[0].id, 'DESKTOP_SCREEN'), 409, 'revocation blocks the next live read');
+  assert.equal(await currentAuthorization(proctor, sessions[0].id, 'DESKTOP_SCREEN', false), 200, 'resource cleanup survives revocation');
   await db.exam.update({ where: { id: exam.id }, data: { endAt: new Date(now.getTime() - 1) } });
-  assert.equal(await currentAuthorization(creator, sessions[1].id, 'DESKTOP_SCREEN'), 409, 'the exam deadline stops live reads before the session is finalized');
+  assert.equal(await currentAuthorization(proctor, sessions[1].id, 'DESKTOP_SCREEN'), 409, 'the exam deadline stops live reads before the session is finalized');
   await db.exam.update({ where: { id: exam.id }, data: { endAt: exam.endAt, flexible: true, contestRule: 'OI' } });
   await db.candidate.update({ where: { id: candidates[1].id }, data: { startedAt: new Date(now.getTime() - 3_600_001) } });
-  assert.equal(await currentAuthorization(creator, sessions[1].id, 'DESKTOP_SCREEN'), 409, 'the individual deadline applies to flexible contests');
+  assert.equal(await currentAuthorization(proctor, sessions[1].id, 'DESKTOP_SCREEN'), 409, 'the individual deadline applies to flexible contests');
   await db.candidate.update({ where: { id: candidates[1].id }, data: { startedAt: null } });
   await db.clientSession.update({ where: { id: sessions[0].id }, data: { status: 'IN_EXAM', revokedAt: null } });
 
@@ -145,7 +146,7 @@ try {
   const before = await measure('previous', previousAuthorization);
   const after = await measure('optimized', currentAuthorization as typeof previousAuthorization);
   assert.equal(after.queries, 30, 'one live query shared by the three simultaneous channel requests per candidate');
-  assert.ok(before.queries >= after.queries * 6, 'reduces round trips even when Prisma batches simultaneous findUnique reads');
+  assert.ok(before.queries >= after.queries * 5, 'reduces round trips even when Prisma batches session and administrator reads');
   console.log(`PASS: ${compared} permission/policy comparisons; immediate revocation; bound parameters; independent cross-exam checks.`);
 } finally {
   if (examIds.length) await db.exam.deleteMany({ where: { id: { in: examIds } } });

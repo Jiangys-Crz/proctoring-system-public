@@ -27,10 +27,6 @@ project.private.config.json
 /apps/desktop/build/legacy-electron/
 /apps/desktop/build/windows-prerequisites/
 /apps/desktop/build/wx-mac/
-/apps/mobile/android/.gradle/
-/apps/mobile/android/.kotlin/
-/apps/mobile/android/app/build/
-/apps/mobile/android/local.properties
 **/xcuserdata/
 
 # Public source distribution: never publish deployment or personal artifacts.

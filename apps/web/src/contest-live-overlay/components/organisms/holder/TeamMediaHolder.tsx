@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import styled from "styled-components";
-import { createProctorWebRtcReader } from "../../../../../public/live-webrtc.js";
+import { playProctorWebRtcVideo } from "../../../../../public/live-webrtc.js";
 import { MediaType } from "../../../api";
 
 type MediaHolderProps = {
@@ -33,32 +33,19 @@ const LiveVideo = ({ media, onLoadStatus, className }: Omit<MediaHolderProps, "m
     useEffect(() => { notify.current = onLoadStatus; }, [onLoadStatus]);
     useEffect(() => {
         const video = element.current;
-        if (!video || typeof RTCPeerConnection === "undefined") return;
-        let active = true;
-        const reader = createProctorWebRtcReader({
+        if (!video) return;
+        const player = playProctorWebRtcVideo({
             url: media.url,
-            onTrack: (event) => {
-                if (event.track.kind !== "video") return;
-                video.srcObject = event.streams[0] || new MediaStream([event.track]);
-                void video.play().catch(() => {});
-            },
-            onReset: () => {
-                video.srcObject = null;
-                if (!active) return;
-                setPlaying(false);
-                notify.current?.(false);
+            video,
+            audio: false,
+            onStatus: (status) => {
+                if (status === "stalled") return;
+                const loaded = status === "playing";
+                setPlaying(loaded);
+                notify.current?.(loaded);
             },
         });
-        const onPlaying = () => {
-            setPlaying(true);
-            notify.current?.(true);
-        };
-        video.addEventListener("playing", onPlaying);
-        return () => {
-            active = false;
-            video.removeEventListener("playing", onPlaying);
-            reader.close();
-        };
+        return () => player.close();
     }, [media.url]);
     return (
         <MediaWrapper className={className} style={{ visibility: playing ? undefined : "hidden" }}>

@@ -11,6 +11,7 @@ test('Hydro subtask totals override generic 100-point problem metadata', () => {
     assert.equal(problemFullScore({ score: 100, config: { type: 'default', subtasks: [{ score: full, type: 'sum', cases: [{}, {}] }] } }), full);
   }
   assert.equal(problemFullScore({ score: 100, config: { subtasks: [{ score: 20 }, { score: '30' }, { score: 0 }] } }), 50);
+  assert.equal(problemFullScore({ score: 100, config: { subtasks: [{ score: '30', cases: [{}, {}] }] } }), 30);
   assert.equal(problemFullScore({ score: 100, config: { subtasks: [{ score: 20 }, {}] } }), 100);
   assert.equal(problemFullScore({ score: 100, config: { score: 25 } }), 25);
   assert.equal(problemFullScore({ score: 200 }), 200);
@@ -19,6 +20,26 @@ test('Hydro subtask totals override generic 100-point problem metadata', () => {
 
 test('objective full scores still use answer weights before generic metadata', () => {
   assert.equal(problemFullScore({ score: 100, config: { type: 'objective', answers: { a: ['A', 5], b: { B: 3, C: 2 } } } }), 8);
+});
+
+test('Hydro derives the attainable score from explicit flat cases and assigns remaining points to unweighted cases', () => {
+  assert.equal(problemFullScore({ config: { type: 'default', cases: [{ input: '1.in', output: '1.out', score: 40 }] } }), 40);
+  assert.equal(problemFullScore({ config: { type: 'default', cases: [{ score: 40 }, {}] } }), 100);
+  assert.equal(problemFullScore({ config: { type: 'default', cases: [{}, {}, {}] } }), 100);
+});
+
+test('Hydro subtask maxima account for sum, min, max and partially assigned weights', () => {
+  assert.equal(problemFullScore({ config: { subtasks: [
+    { id: 1, type: 'sum', score: 70, cases: [{ score: 10 }, {}, {}] },
+    { id: 2, type: 'min', score: 30, cases: [{ score: 20 }, {}] },
+  ] } }), 90);
+  assert.equal(problemFullScore({ config: { subtasks: [
+    { id: 1, type: 'sum', score: 30, cases: [{ score: 9 }, { score: 11 }] },
+    { id: 2, type: 'max', cases: [{ score: 20 }, { score: 40 }] },
+  ] } }), 60);
+  assert.equal(problemFullScore({ config: { subtasks: [
+    { id: 2, type: 'max', score: 30, cases: [{ id: 2, score: 45 }, { id: 1, score: 30 }] },
+  ] } }), 30);
 });
 
 test('real four-problem KS scores normalize 25/50/75/100 into exam maxima 20/20/25/35', () => {
@@ -43,8 +64,10 @@ test('exam setup keeps the native revision full score and defaults to normalized
     id: 'native-version', problemId: 9, content: 'Statement', score: 25, config: { type: 'default', subtasks: [{ score: 25 }] }, files: [],
   }));
   const writes: any[] = [];
+  let bankDeleted = false;
   replace(prisma, '$transaction', async (operation: any) => operation({
-    $queryRaw: async () => [],
+    $queryRaw: async (sql: TemplateStringsArray) => sql.join('').includes('FROM NativeProblem') && !bankDeleted
+      ? [{ id: 9, revisionId: 'native-version' }] : [],
     contestLiveSettings: { findUnique: async () => null },
     exam: { update: async () => ({ id: 'e' }) },
     examProblem: { findMany: async () => [], deleteMany: async () => ({}), create: async ({ data }: any) => { writes.push(data); return data; } },
@@ -56,4 +79,7 @@ test('exam setup keeps the native revision full score and defaults to normalized
   assert.equal(writes[0].hydroScore, 25);
   assert.equal(writes[0].scorePercent, 100);
   assert.equal(writes[0].score, 100);
+  bankDeleted = true;
+  await assert.rejects(saveExam(input, 'admin', 'e'), /题库中的题目不存在/);
+  assert.equal(writes.length, 1);
 });

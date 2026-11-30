@@ -13,7 +13,9 @@ export function configureWindowsRendering(runtime: Pick<App, 'disableHardwareAcc
     runtime.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
   }
   try {
-    if (!runtime.getPath) return;
+    // Chromium can write verbose GPU and media logs for the whole exam.
+    // Enable this only for a diagnostic launch; the bounded startup log stays on.
+    if (!runtime.getPath || process.env.PROCTOR_CHROMIUM_LOG !== '1') return;
     const directory = path.join(runtime.getPath('userData'), 'logs');
     mkdirSync(directory, { recursive: true });
     runtime.commandLine.appendSwitch('enable-logging', 'file');
@@ -35,8 +37,8 @@ export function writeStartupDiagnostic(runtime: Pick<App, 'getPath' | 'getVersio
 
 export function startupFailureDetail(runtime: Pick<App, 'getPath'>, duringRuntime = false) {
   const message = duringRuntime
-    ? '客户端页面进程异常退出，自动恢复未完成。请联系监考老师检查日志并恢复考试；该提示不表示安装包损坏。'
-    : '客户端页面未能正常启动，请联系监考老师检查日志及客户端安装。';
+    ? '客户端未能自动恢复。请联系监考老师检查日志并恢复原考试会话。'
+    : '客户端页面未能正常启动，请联系监考老师检查本机环境与启动日志。';
   try {
     return `${message}若问题持续，请将此目录中的日志交给监考老师：\n${path.join(runtime.getPath('userData'), 'logs')}\n\n崩溃报告目录：${runtime.getPath('crashDumps')}`;
   } catch {

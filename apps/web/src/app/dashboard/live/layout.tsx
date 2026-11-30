@@ -7,7 +7,7 @@ export default async function LiveManagementLayout({ children }: { children: Rea
   if (!user) redirect('/login');
 
   return <div className="grid">
-    <LiveManagementNav canManageRelay={user.role === 'SUPER_ADMIN'} />
+    <LiveManagementNav />
     {children}
   </div>;
 }

@@ -2,6 +2,7 @@ import { admittedQaRead, admittedQaWrite } from '@/lib/qa-admission';
 import { randomUUID } from 'node:crypto';
 import { appendQuestionMessage, ensureQuestionMessages, initialQuestionMessageId, resolveQaMessageId, qaContentDto, qaMessagesForRead, refreshQuestionSummary, requireFreshQaSession, requireQuestionExam } from '@/lib/qa-thread';
 import { readCandidateQa } from '@/lib/qa-read';
+import { attachQaImages } from '@/lib/qa-image-assets';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { verifyClientTokenForAnySide } from '@/lib/client-auth';
@@ -93,6 +94,7 @@ async function postQa(request: Request) {
         if (current!.candidateId !== fresh.candidateId) throw new AuthError('无权继续该问题会话', 403);
         await ensureQuestionMessages(tx, existing.id);
         if (effectiveEnd(fresh.exam, fresh.candidate.startedAt || fresh.startedAt) <= new Date()) throw new AuthError('考试已结束，不能继续提问', 409);
+        await attachQaImages(tx, { examId: fresh.examId, uploaderScope: `candidate:${fresh.candidateId}` }, input.content);
         const saved = await appendQuestionMessage(tx, existing.id, { sender: 'CANDIDATE', content: input.content });
         await refreshQuestionSummary(tx, existing.id);
         return saved;
@@ -108,6 +110,7 @@ async function postQa(request: Request) {
       const problem = local && input.problem ? await tx.examProblem.findFirst({ where: { examId: fresh.examId, hydroProblemId: input.problem.pid }, select: { hydroProblemId: true, label: true, order: true, title: true } }) : null;
       if (local && input.problem && !problem) throw new RequestParseError('所选题目不属于本场考试，请刷新后重试');
       const initialClock = BigInt(Date.now());
+      await attachQaImages(tx, { examId: fresh.examId, uploaderScope: `candidate:${fresh.candidateId}` }, input.content);
       return tx.examQuestion.create({
         data: {
           messageClock: initialClock, initialMessageId: initialQuestionMessageId(questionId), id: questionId, examId: fresh.examId,

@@ -1,17 +1,16 @@
-import { Uint8ArrayReader, ZipReader, type FileEntry } from '@zip.js/zip.js';
-import { load, CORE_SCHEMA } from 'js-yaml';
+import { BlobReader, Uint8ArrayReader, ZipReader, type FileEntry } from '@zip.js/zip.js';
 import { RequestParseError } from './http';
 import { compileProblemDraft, validateProblemDraft, type ProblemDraft } from './problem-authoring';
 import { problemFullScore } from './problem-score';
 import { parseObjectiveContent } from '@cwnupaa/proctor-shared';
+import { isProblemConfigFile, managedProblemConfig, problemConfigRecord, problemConfigYaml, readProblemIni, readProblemYaml, safeProblemFileName } from './native-problem-config';
 
 export const MAX_HYDRO_ZIP_BYTES = 64 * 1024 * 1024;
 export const MAX_HYDRO_MIGRATION_ZIP_BYTES = 128 * 1024 * 1024;
 export const MAX_PROBLEM_BYTES = 48 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES = 192 * 1024 * 1024;
-const MAX_FILE_BYTES = 32 * 1024 * 1024;
+export const MAX_PROBLEM_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_ENTRIES = 5000;
-const MAX_CONFIG_BYTES = 1024 * 1024;
 export const hydroPidPattern = /^(?:[a-z0-9]{1,10}-)?[a-z][0-9a-z]*$/i;
 
 export type ProblemFile = { name: string; scope: 'public' | 'testdata'; content: Uint8Array };
@@ -29,36 +28,8 @@ export type PackagedProblem = {
 };
 
 function fail(message: string): never { throw new RequestParseError(message); }
-function record(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
+const record = problemConfigRecord;
 function text(file: Uint8Array) { return Buffer.from(file).toString('utf8'); }
-
-function yamlObject(file: Uint8Array, name: string) {
-  if (file.length > MAX_CONFIG_BYTES) fail(`${name} 超过 1 MiB`);
-  try {
-    const value = load(text(file), { schema: CORE_SCHEMA, filename: name });
-    if (value === undefined || value === null) return {};
-    if (!record(value)) fail(`${name} 必须是 YAML 对象`);
-    // Bound YAML alias expansion and depth before handing objects to the database or judge.
-    let nodes = 0;
-    let bytes = 0;
-    function visit(node: unknown, depth: number) {
-      if (++nodes > 50_000 || depth > 40) fail(`${name} 的 YAML 结构过于复杂`);
-      bytes += typeof node === 'string' ? Buffer.byteLength(node) : 8;
-      if (bytes > MAX_CONFIG_BYTES) fail(`${name} 解码后的体积超过 1 MiB`);
-      if (node && typeof node === 'object') for (const [key, child] of Object.entries(node)) {
-        bytes += Buffer.byteLength(key);
-        visit(child, depth + 1);
-      }
-    }
-    visit(value, 0);
-    return value;
-  } catch (error) {
-    if (error instanceof RequestParseError) throw error;
-    return fail(`${name} 无法解析为 YAML`);
-  }
-}
 
 function zipPath(path: string) {
   const normalized = path.replace(/^(?:\.\/)+/, '').replace(/\/$/, '');
@@ -118,6 +89,17 @@ export function authoredProblem(draft: ProblemDraft): PackagedProblem {
   };
 }
 
+export function configuredProblem({ title, content, config }: Pick<PackagedProblem, 'title' | 'content' | 'config'>,
+  retained: ReadonlySet<string>, rawYaml?: string): PackagedProblem {
+  const normalized = managedProblemConfig(config, retained);
+  const original = rawYaml !== undefined && JSON.stringify(normalized) === JSON.stringify(config)
+    ? rawYaml : problemConfigYaml(normalized);
+  return {
+    title, content, config: normalized, tags: [], difficulty: 0, score: problemFullScore({ config: normalized }) ?? 100,
+    files: [{ name: 'config.yaml', scope: 'testdata', content: Buffer.from(original) }],
+  };
+}
+
 function statement(files: Map<string, Uint8Array>, prefix: string) {
   const plain = files.get(`${prefix}problem.md`);
   if (plain) return text(plain);
@@ -133,7 +115,7 @@ function statement(files: Map<string, Uint8Array>, prefix: string) {
 }
 
 function packageProblem(files: Map<string, Uint8Array>, prefix: string): PackagedProblem {
-  const info = yamlObject(files.get(`${prefix}problem.yaml`)!, `${prefix}problem.yaml`);
+  const info = readProblemYaml(text(files.get(`${prefix}problem.yaml`)!), `${prefix}problem.yaml`);
   const rawTitle = info.title || info.name;
   if (typeof rawTitle !== 'string' || !rawTitle.trim() || rawTitle.trim().length > 255) fail(`${prefix}problem.yaml 缺少有效题目标题`);
   const title = rawTitle.trim();
@@ -148,23 +130,28 @@ function packageProblem(files: Map<string, Uint8Array>, prefix: string): Package
   const result = new Map<string, ProblemFile>();
   const testConfig = ['config.yaml', 'config.yml', 'Config.yaml', 'Config.yml']
     .map(name => files.get(`${prefix}testdata/${name}`)).find(Boolean);
-  const config = testConfig ? yamlObject(testConfig, `${prefix}testdata 配置`) : {};
-  let configChanged = false;
+  const legacyConfig = files.get(`${prefix}testdata/config.ini`);
+  const rawYaml = testConfig && text(testConfig);
+  const config: Record<string, unknown> = rawYaml !== undefined ? readProblemYaml(rawYaml, `${prefix}testdata 配置`)
+    : legacyConfig ? readProblemIni(text(legacyConfig)) : {};
   if (record(info.limits)) {
     if (Number(info.limits.time_limit) > 0) config.time = `${Number(info.limits.time_limit) * 1000}ms`;
     if (Number(info.limits.memory) > 0) config.memory = `${Number(info.limits.memory)}m`;
-    configChanged = true;
   }
   const add = (scope: ProblemFile['scope'], name: string, content: Uint8Array) => {
+    if (!safeProblemFileName(name, scope)) fail(`${title} 包含不支持的文件名：${name}`);
+    if (scope === 'testdata' && isProblemConfigFile(name)) return;
     result.set(`${scope}/${name}`, { name, scope, content });
   };
   for (const [path, data] of files) {
     if (!path.startsWith(prefix)) continue;
-    const [directory, group, name, ...rest] = path.slice(prefix.length).split('/');
-    if (rest.length) continue;
+    const relative = path.slice(prefix.length);
+    const [directory, group, name, ...rest] = relative.split('/');
     if (directory === 'testdata' && group) {
-      add('testdata', name && ['input', 'output'].includes(group) ? `${group}/${name}` : name || group, data);
+      add('testdata', relative.slice('testdata/'.length), data);
+      continue;
     }
+    if (rest.length) continue;
     if (['attachments', 'generators', 'include'].includes(directory) && group) add('testdata', name || group, data);
     if (['additional_file', 'attachments', 'statement', 'problem_statement'].includes(directory) && group && !name) add('public', group, data);
     if (!group && /^problem(?:[_.][a-zA-Z_]+)?\.pdf$/.test(directory)) add('public', directory, data);
@@ -174,67 +161,114 @@ function packageProblem(files: Map<string, Uint8Array>, prefix: string): Package
     }
     if (directory === 'output_validators' && name && name !== 'testlib.h') {
       add('testdata', name, data);
-      if (group === 'checker') { config.checker_type = 'testlib'; config.checker = name; configChanged = true; }
-      if (group === 'interactor') { config.type = 'interactive'; config.interactor = name; configChanged = true; }
+      if (group === 'checker') { config.checker_type = 'testlib'; config.checker = name; }
+      if (group === 'interactor') { config.type = 'interactive'; config.interactor = name; }
     }
     if (['attachments', 'include'].includes(directory) && group && !name) {
       for (const key of ['user_extra_files', 'judge_extra_files']) {
         config[key] = [...new Set([...(Array.isArray(config[key]) ? config[key] : []), group])];
       }
-      configChanged = true;
     }
   }
   const ini = files.get(`${prefix}domjudge-problem.ini`);
   const limit = ini && text(ini).match(/^\s*timelimit\s*=\s*([\d.]+)\s*$/m)?.[1];
-  if (limit && Number(limit) > 0) { config.time = `${Number(limit) * 1000}ms`; configChanged = true; }
-  if (configChanged || !result.has('testdata/config.yaml') && testConfig && !result.has('testdata/config.yml')) {
-    add('testdata', 'config.yaml', Buffer.from(JSON.stringify(config)));
-  }
-  const problemFiles = [...result.values()];
+  if (limit && Number(limit) > 0) config.time = `${Number(limit) * 1000}ms`;
+  const referenced = new Set([...result.values()].filter(file => file.scope === 'testdata').map(file => file.name));
+  const normalized = configuredProblem({ title, content, config }, referenced);
+  const problemFiles = [...result.values(), ...normalized.files];
+  if (referenced.size >= 1500) fail(`${title} 的测试文件超过 1500 个`);
   if (problemFiles.reduce((total, file) => total + file.content.length, 0) > MAX_PROBLEM_BYTES) fail(`${title} 的附件和测试数据超过 48 MiB`);
-  const draft = importedObjectiveDraft(title, content, config);
-  const score = problemFullScore({ config }) ?? 100;
-  return { sourceId, pid, title, tags, difficulty, content, config, files: problemFiles, score, draft };
+  const draft = importedObjectiveDraft(title, content, normalized.config);
+  return { ...normalized, sourceId, pid, tags, difficulty, files: problemFiles, draft };
 }
 
 /** Read Hydro ZIPs without extracting external paths or trusting declared decompressed lengths. */
-export async function readHydroProblemPackage(bytes: Uint8Array, maxZipBytes = MAX_HYDRO_ZIP_BYTES) {
-  if (!bytes.length || bytes.length > maxZipBytes) fail(`请选择不超过 ${maxZipBytes / (1024 * 1024)} MiB 的 Hydro 题包 ZIP`);
-  const zip = new ZipReader(new Uint8ArrayReader(bytes));
+export async function readHydroProblemPackage(archive: Uint8Array | Blob, maxZipBytes = MAX_HYDRO_ZIP_BYTES, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const size = archive instanceof Blob ? archive.size : archive.byteLength;
+  if (!size || size > maxZipBytes) fail(`请选择不超过 ${maxZipBytes / (1024 * 1024)} MiB 的 Hydro 题包 ZIP`);
+  const zip = new ZipReader(archive instanceof Blob ? new BlobReader(archive) : new Uint8ArrayReader(archive));
   const files = new Map<string, Uint8Array>();
   let extracted = 0;
   try {
     const entries: Array<{ entry: FileEntry; path: string }> = [];
     let count = 0;
     for await (const entry of zip.getEntriesGenerator()) {
+      signal?.throwIfAborted();
       if (++count > MAX_ENTRIES) fail('ZIP 包含的目录和文件数量超过 5000');
       const path = zipPath(entry.filename);
       if (entry.directory) continue;
-      if (!path || entry.encrypted || entry.uncompressedSize > MAX_FILE_BYTES) fail(`${path || 'ZIP 条目'} 加密或超过 32 MiB`);
+      if (!path || entry.encrypted || entry.uncompressedSize > MAX_PROBLEM_FILE_BYTES) fail(`${path || 'ZIP 条目'} 加密或超过 32 MiB`);
       entries.push({ entry, path });
     }
     const roots = entries.filter(({ path }) => /(?:^|\/)problem\.yaml$/.test(path)).map(({ path }) => path.slice(0, -'problem.yaml'.length));
     const selected = roots.includes('') ? [''] : roots.filter(root => !roots.some(other => other !== root && root.startsWith(other)));
     if (!selected.length || selected.length > 200) fail('ZIP 需包含 1～200 个以 problem.yaml 定义的 Hydro 题目');
     for (const { entry, path } of entries) {
+      signal?.throwIfAborted();
       if (!selected.some(root => path.startsWith(root))) continue;
       if (files.has(path)) fail(`ZIP 中存在重复文件 ${path}`);
-      const chunks: Uint8Array[] = [];
-      let length = 0;
-      const writable = new WritableStream<Uint8Array>({
-        write(chunk) {
-          length += chunk.byteLength;
-          extracted += chunk.byteLength;
-          if (length > MAX_FILE_BYTES || extracted > MAX_EXTRACTED_BYTES) fail('ZIP 解压后的文件体积超过限制');
-          chunks.push(chunk);
-        },
-      });
-      await entry.getData(writable, { checkSignature: true, useWebWorkers: false });
-      files.set(path, Buffer.concat(chunks, length));
+      files.set(path, await readProblemZipFile(entry, bytes => {
+        extracted += bytes;
+        if (extracted > MAX_EXTRACTED_BYTES) fail('ZIP 解压后的文件体积超过限制');
+      }, signal));
     }
     return selected.map(prefix => packageProblem(files, prefix));
   } catch (error) {
+    signal?.throwIfAborted();
     if (error instanceof RequestParseError) throw error;
     return fail('无法打开 Hydro 题包 ZIP，请检查文件完整性和编码');
+  } finally { await zip.close(); }
+}
+
+async function readProblemZipFile(entry: FileEntry, count: (bytes: number) => void, signal?: AbortSignal) {
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  const writable = new WritableStream<Uint8Array>({
+    write(chunk) {
+      length += chunk.byteLength;
+      if (length > MAX_PROBLEM_FILE_BYTES) fail('ZIP 解压后的文件体积超过限制');
+      count(chunk.byteLength);
+      chunks.push(chunk);
+    },
+  });
+  await entry.getData(writable, { checkSignature: true, useWebWorkers: false, signal });
+  return Buffer.concat(chunks, length);
+}
+
+/** Hydro testdata ZIP uploads expand within the private file scope. */
+export async function readTestdataArchive(archive: Blob, availableBytes: number, signal?: AbortSignal) {
+  const zip = new ZipReader(new BlobReader(archive));
+  const files: ProblemFile[] = [];
+  const seen = new Set<string>();
+  let extracted = 0;
+  let count = 0;
+  let configYaml: string | undefined;
+  try {
+    for await (const entry of zip.getEntriesGenerator()) {
+      signal?.throwIfAborted();
+      if (++count > MAX_ENTRIES) fail('测试数据 ZIP 条目不能超过 5000 个');
+      const name = zipPath(entry.filename);
+      if (entry.directory) continue;
+      if (!safeProblemFileName(name, 'testdata') || entry.encrypted || entry.uncompressedSize > MAX_PROBLEM_FILE_BYTES
+        || seen.has(name) || seen.size >= 1500) fail(`测试数据 ZIP 中的文件名、大小或数量无效：${name}`);
+      seen.add(name);
+      const content = await readProblemZipFile(entry, bytes => {
+        extracted += bytes;
+        if (extracted > availableBytes) fail('测试数据 ZIP 解压后超过题目文件上限');
+      }, signal);
+      if (isProblemConfigFile(name)) {
+        if (configYaml !== undefined) fail('测试数据 ZIP 只能包含一个评测配置文件');
+        const raw = text(content);
+        configYaml = /\.ini$/i.test(name) ? problemConfigYaml(readProblemIni(raw)) : raw;
+        readProblemYaml(configYaml, name);
+      } else files.push({ name, content, scope: 'testdata' });
+    }
+    if (!seen.size) fail('测试数据 ZIP 中没有文件');
+    return { files, configYaml };
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof RequestParseError) throw error;
+    return fail('无法打开测试数据 ZIP，请检查压缩包完整性');
   } finally { await zip.close(); }
 }

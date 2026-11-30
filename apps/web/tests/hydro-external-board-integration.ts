@@ -6,6 +6,7 @@ import { saveHydroSettings } from '../src/lib/settings';
 import { pushExternalBoard, cancelExternalBoardPush } from '../src/lib/external-board';
 import { saveExternalBoardSettings } from '../src/lib/external-board-settings';
 import { readExternalBoardLogs } from '../src/lib/external-board-log';
+import { EXTERNAL_BOARD_RECONCILE_MS } from '../src/lib/external-board-payload';
 
 if (!process.env.DATABASE_URL?.includes('/proctor_external_board_qa')) throw new Error('Use the external-board fixture database.');
 const tid = '691000000000000000000001';
@@ -28,7 +29,9 @@ const server = createServer(async (req, res) => {
       assert.equal(req.headers['x-proctor-api-key'], 'fixture-source-key');
       assert.deepEqual(body.usernames, ['team01']); sourceCalls.push(body);
       await sourceHook?.();
-      const page = rows.filter(row => !body.after || row.id > body.after).slice(0, 51);
+      const page = rows.filter(row => (!body.after || row.id > body.after)
+        && Date.parse(row.createdAt) >= Date.parse(body.since) && Date.parse(row.createdAt) < Date.parse(body.until))
+        .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0).slice(0, 51);
       res.end(JSON.stringify({ ok: true, data: { contestId: tid, rule: 'acm', problems,
         records: page.slice(0, 50).filter(row => body.usernames.includes(row.username)), nextAfter: page.length > 50 ? page[49].id : null } }));
       return;
@@ -55,7 +58,7 @@ async function cycle() {
   throw new Error('Scan did not complete');
 }
 try {
-  await saveHydroSettings({ baseUrl: base, apiKey: 'fixture-source-key', problemDomainId: 'Problems' });
+  await saveHydroSettings({ baseUrl: base, apiKey: 'fixture-source-key' });
   const startAt = new Date(+stamp - 3600_000);
   const exam = await prisma.exam.create({ data: { examCode: '2099010110', name: 'Hydro external board QA',
     startAt, latestStartAt: startAt, endAt: new Date(Date.now() + 3600_000), durationMinutes: 120,
@@ -78,7 +81,7 @@ try {
   assert.ok(sourceCalls.slice(0, 4).every(call => call.until === cutoff), 'a resumed scan preserves its upper bound');
   const beforeUnchanged = posts.length;
   await cycle();
-  assert.equal(posts.slice(beforeUnchanged).flatMap(post => post.submissions ?? []).length, 55);
+  assert.equal(posts.length, beforeUnchanged, 'unchanged historical scans produce no receiver POSTs');
   assert.ok(posts.slice(beforeUnchanged).every(post => !post.problems));
   rows[50].status = 2; rows[50].score = 0; rows[105].status = 1;
   await cycle(); assert.equal(received.size, 56, 'old rejudge updates instead of adding another RID');
@@ -88,6 +91,30 @@ try {
   rows[51].status = 2; mode = 'fail'; await tick(); await tick();
   assert.ok((await state()).lastError); assert.ok(!JSON.stringify(readExternalBoardLogs(examId)).includes('fixture-target-key'));
   mode = 'ok'; await cycle();
+
+  // A verdict from before the overlap is recovered when the durable scan crosses a reconciliation boundary.
+  const historicalAt = new Date(+startAt + 5000);
+  const historical = { ...rows[50], id: Math.floor(+historicalAt / 1000).toString(16).padStart(8, '0') + '0'.repeat(16),
+    createdAt: historicalAt.toISOString(), status: 1, score: 100 };
+  rows.push(historical);
+  const forceFullScan = () => prisma.externalBoardSync.update({ where: { examId }, data: {
+    syncedThrough: new Date(Date.now() - EXTERNAL_BOARD_RECONCILE_MS), scanUntil: null, cursorId: null, cursorAt: null,
+  } });
+  await forceFullScan();
+  await cycle();
+  const historicalRid = [...received.keys()].find(rid => rid.endsWith(historical.id))!;
+  assert.equal(received.get(historicalRid).status, 'Accepted');
+  historical.status = 2;
+  historical.score = 0;
+  const withinWindow = new Date();
+  await prisma.externalBoardSync.update({ where: { examId }, data: {
+    scanUntil: withinWindow, syncedThrough: withinWindow, cursorId: null, cursorAt: null,
+  } });
+  await cycle();
+  assert.equal(received.get(historicalRid).status, 'Accepted');
+  await forceFullScan();
+  await cycle();
+  assert.equal(received.get(historicalRid).status, 'Wrong Answer');
 
   // Closing between the manifest and submissions must cancel the second POST.
   problems[0].title = 'Renamed native problem'; rows[50].status = 1;
@@ -109,7 +136,7 @@ try {
   sourceHook = undefined; assert.equal(posts.length, postsBeforeAbort); assert.equal((await state()).lastError, null);
   const readsBeforeOff = sourceCalls.length; await tick(); assert.equal(sourceCalls.length, readsBeforeOff);
   assert.ok(posts.every(post => !post.submissions || post.submissions.length <= 50));
-  console.log('PASS: native HTTP export, full submission replay, persisted cursor, partial-response retry, rejudge and in-flight cancellation.');
+  console.log('PASS: native HTTP export, historical scan deduplication, persisted cursor, partial-response retry, rejudge and in-flight cancellation.');
 } finally {
   if (examId) { cancelExternalBoardPush(examId); await (globalThis as any).externalBoardTask; await prisma.exam.deleteMany({ where: { id: examId } }); }
   await prisma.systemSetting.deleteMany({ where: { key: 'hydro' } });

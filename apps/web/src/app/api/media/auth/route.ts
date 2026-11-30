@@ -2,8 +2,9 @@ import { parseBody } from '@/lib/http';
 import { admittedRelay } from '@/lib/live-relay-http';
 import { RelayMediaAuthSchema, authorizeRelayMedia } from '@/lib/live-relay-media-auth';
 import { prisma } from '@/lib/db';
-import { verifyMediaPublishToken } from '@/lib/media-publish-token';
+import { matchMediaPublishSession, readMediaPublishClaims } from '@/lib/media-publish-token';
 import { canPublishChannel } from '@/lib/media-publish-access';
+import { readClientMediaSession } from '@/lib/client-media-session';
 import { verifyMediaReadToken } from '@/lib/media-read-token';
 import { authorizeMediaRead } from '@/lib/media-read-access';
 import { verifyMediaApiToken } from '@/lib/media-api-auth';
@@ -64,19 +65,20 @@ export async function POST(request: Request) {
     }
     const claims = verifyMediaReadToken(parsed.data.token, sessionId, channel);
     if (!claims) return unauthorized();
-    const user = await prisma.user.findUnique({ where: { id: claims.userId } });
-    if (!user || user.status !== 'ACTIVE') return unauthorized();
-    try { await authorizeMediaRead(user, sessionId, channel); }
+    try { await authorizeMediaRead({ id: claims.userId }, sessionId, channel); }
     catch { return unauthorized(); }
     return new Response(null, { status: 204 });
   }
   if (parsed.data.action !== 'publish' || !['rtmp', 'webrtc'].includes(parsed.data.protocol)) return unauthorized();
-  const session = await prisma.clientSession.findUnique({
-    where: { id: sessionId },
-    select: { id: true, examId: true, candidateId: true, startedAt: true, status: true, revokedAt: true, desktopTokenHash: true, miniProgramTokenHash: true }
-  });
-  if (!session || session.status === 'FINISHED') return unauthorized();
-  if (!verifyMediaPublishToken(parsed.data.token, session, channel) || !await canPublishChannel(session, channel)) return unauthorized();
+  const claims = readMediaPublishClaims(input.token, sessionId, channel);
+  if (!claims) return unauthorized();
+  const session = await readClientMediaSession(sessionId);
+  if (!session || !session.hasRoom || session.status === 'FINISHED' || !matchMediaPublishSession(claims, session) || session.end <= new Date()) {
+    return unauthorized();
+  }
+  if ((channel === 'DESKTOP_CAMERA' && !session.requireFrontCamera) || (channel === 'MOBILE_CAMERA' && !session.requireSecondCamera)) {
+    return unauthorized();
+  }
 
   return new Response(null, { status: 204 });
 }

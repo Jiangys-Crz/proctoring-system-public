@@ -3,12 +3,13 @@ import { CreateExamSchema } from '@cwnupaa/proctor-shared';
 import { ContestRule, Prisma, ReactionLogoMatchBy } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { AuthError, requireUser } from '@/lib/auth';
-import { canAccessExam, canManageExam } from '@/lib/permissions';
+import { canManageExam, getExamAccess } from '@/lib/permissions';
 import { isPublicTestExam } from '@/lib/public-test';
 import { saveExam } from '@/lib/exam-save';
 import { ExamSettingsError, normalizeExamSettings } from '@/lib/exam-settings';
 import { options, fail, ok, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 import { publicDto, PUBLIC_USER_SELECT } from '@/lib/public-dto';
+import { deleteExam } from '@/lib/exam-deletion';
 
 const EditableExamSchema = CreateExamSchema.extend({
   contestRule: z.enum(ContestRule).default('IOI'),
@@ -25,13 +26,13 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
   try {
     const user = await requireUser();
     const { id } = await context.params;
-    if (!(await canAccessExam(user, id))) return fail('无权查看该考试', 403);
-    const manageable = await canManageExam(user, id);
+    const { accessible, manageable } = await getExamAccess(user, id);
+    if (!accessible) return fail('无权查看该考试', 403);
     const exam = await prisma.exam.findUnique({
       where: { id },
       include: {
-        problems: { orderBy: { order: 'asc' } },
-        administrators: { select: { user: { select: { id: true, username: true, realName: true, numberId: true } } } },
+        ...(manageable ? { problems: { orderBy: { order: 'asc' } },
+          administrators: { select: { user: { select: { id: true, username: true, realName: true, numberId: true } } } } } as const : {}),
         rooms: {
           ...(manageable ? {} : { where: { proctors: { some: { userId: user.id } } } }),
           include: {
@@ -42,6 +43,10 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
       }
     });
     if (!exam) return fail('考试不存在', 404);
+    if (!manageable) {
+      const { id, examCode, name, platform, startAt, latestStartAt, endAt, durationMinutes, contestType, contestRule, published, rooms } = exam;
+      return ok(publicDto({ id, examCode, name, platform, startAt, latestStartAt, endAt, durationMinutes, contestType, contestRule, published, rooms, problems: [], administrators: [] }));
+    }
     return ok(publicDto({ ...exam, novaJudgeApiKeyConfigured: Boolean(exam.novaJudgeApiKey?.trim()), hydroBrowserApiKeyConfigured: Boolean(exam.hydroBrowserApiKey?.trim()), hydroBrowserEventFeedApiKeyConfigured: Boolean(exam.hydroBrowserEventFeedApiKey?.trim()) }));
   } catch (error) {
     if (error instanceof AuthError) return fail(error.message, error.status);
@@ -59,7 +64,11 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     if (Object.keys(input).some(key => key.startsWith('externalBoard'))) return fail('请在考试管理的“外榜推送”中修改配置和实时开关', 400);
     if (reactionLogoMatchBy !== undefined && Object.keys(input).length === 0) {
       try {
-        const setting = await prisma.exam.update({ where: { id }, data: { reactionLogoMatchBy }, select: { reactionLogoMatchBy: true } });
+        const setting = await prisma.$transaction(async tx => {
+          await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${id} FOR UPDATE`;
+          if (!await canManageExam(user, id, tx)) throw new AuthError('无权编辑该考试', 403);
+          return tx.exam.update({ where: { id }, data: { reactionLogoMatchBy }, select: { reactionLogoMatchBy: true } });
+        });
         return ok(setting);
       } catch (error) {
         if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') return fail('考试不存在', 404);
@@ -77,12 +86,28 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       && await prisma.candidate.count({ where: { examId: id } })) {
       return fail('已有考生后不能切换比赛类型或团队账号方式，请先清空考生名单', 400);
     }
-    const exam = await saveExam({ ...merged, reactionLogoMatchBy }, user.id, id, input.novaJudgeApiKey,
+    const exam = await saveExam({ ...merged, reactionLogoMatchBy }, user, id, input.novaJudgeApiKey,
       input.hydroBrowserApiKey, input.hydroBrowserEventFeedApiKey, current.updatedAt);
     return ok(exam);
   } catch (error) {
     if (error instanceof AuthError) return fail(error.message, error.status);
     if (error instanceof ExamSettingsError) return fail(error.message, error.status);
+    if (error instanceof RequestParseError) return fail(error.message, 400, error.details);
+    return fail(toErrorMessage(error), 500);
+  }
+}
+
+const DeleteExamSchema = z.object({ confirmExamId: z.string().min(1).max(128) }).strict();
+
+export async function DELETE(request: Request, context: { params: Promise<{ id: string }> }) {
+  try {
+    const user = await requireUser(request);
+    const { id } = await context.params;
+    const input = await parseBody(request, DeleteExamSchema, 1024);
+    if (input.confirmExamId !== id) return fail('请确认要删除的考试', 400);
+    return ok(await deleteExam(user, id));
+  } catch (error) {
+    if (error instanceof AuthError) return fail(error.message, error.status);
     if (error instanceof RequestParseError) return fail(error.message, 400, error.details);
     return fail(toErrorMessage(error), 500);
   }

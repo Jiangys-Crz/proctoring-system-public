@@ -28,15 +28,7 @@ const state = {
   clockTimer: 0,
   startPromptKey: '',
   startingExamSession: null,
-  uploadFlushTimer: 0,
-  uploadFlushBusy: false,
-  uploadFlushRetryAt: 0,
-  uploadFlushFailures: 0,
-  uploadFallback: new Map(),
-  uploadRecent: new Map(),
-  uploadRetryAt: new Map(),
-  recordingSaves: new Set(),
-  recordingBuffers: new Map(),
+  alertFlushTimer: 0,
   mediaStateTimer: 0,
   mediaStateRequestId: 0,
   mediaStateRequest: null,
@@ -44,7 +36,6 @@ const state = {
   mobileReconnectPairExpiresAt: 0,
   mobileReconnectQrGenerating: false,
   mobileReconnectQrContext: null,
-  liveFrameTimer: 0,
   reconnectTimer: 0,
   reconnectAttempts: 0,
   connectionStatusTimer: 0,
@@ -67,13 +58,14 @@ const state = {
   usbEventSnapshot: null,
   usbEventRequest: null,
   peripheralUnlockObserved: null,
-  reactionClockRequest: null,
   securityAlertObservation: null,
   alertFlushRequest: null,
   captureRecoveryTimer: 0,
   captureRecoveryBusy: false,
   captureRecoveryRetries: 0,
   screenCaptureRetryAt: 0,
+  cameraCaptureRetryAt: 0,
+  cameraRecoveryTimer: 0,
   screenCaptureProbe: null,
   mediaProbeResults: {},
   mediaProbeRequests: new Map(),
@@ -90,17 +82,14 @@ const state = {
   mediaReady: false,
   loginStepReached: false,
   loginMethod: 'qr',
-  liveFrameBusy: {},
-  mediaRecorders: [],
   whipPublishers: new Map(),
   whipReconnectTimers: new Map(),
+  whipReconnectAttempts: new Map(),
+  whipRetirements: new Map(),
   whipStartingChannels: new Set(),
   whipAttempts: new Map(),
-  rtmpStreaming: false,
   rtmpStreamingChannels: new Set(),
   rtmpStreamingSessionId: '',
-  rtmpFps: {},
-  rtmpWriteFailures: {},
   contestPageLoading: false,
   contestPageLoaded: false,
   contestPageRetryAt: 0,
@@ -111,6 +100,8 @@ const state = {
   nativeContestScope: '',
   nativeBrowserPolicy: '',
   browserLogin: null,
+  browserLoginAttemptId: '',
+  browserLoginReset: null,
   browserTabs: [],
   closedBrowserTabs: [],
   activeBrowserTab: null,
@@ -127,10 +118,8 @@ window.proctorDesktopMicrophone = window.createProctorMicrophoneCapture?.({
     const changed = window.proctorDesktopMicrophone.attach(state.screenStream);
     if (changed && !state.monitoringStarting) {
       const sessionId = state.session.id, generation = state.monitoringGeneration;
-      for (const recorder of state.mediaRecorders.filter(item => item.channel === 'DESKTOP_SCREEN')) trackRecordingSave(recorder.stop());
-      state.mediaRecorders = state.mediaRecorders.filter(item => item.channel !== 'DESKTOP_SCREEN');
       void stopWhipChannel('DESKTOP_SCREEN').then(() => {
-        if (!state.finishedScreenVisible && state.session?.id === sessionId && state.monitoringGeneration === generation) { startSegmentRecorders(); void startRtmpStreams(); }
+        if (!state.finishedScreenVisible && state.session?.id === sessionId && state.monitoringGeneration === generation) void startRtmpStreams();
       });
     }
   },
@@ -148,7 +137,6 @@ let lastPairError = '';
 const lastAlertReports = new Map();
 const pendingAlertReports = new Map();
 const alertRequests = new Set();
-const evidenceFlushTimers = new Set();
 const lastWarningAt = new Map();
 const ALERT_COOLDOWN_MS = 5 * 60_000;
 const examNoticeInbox = window.createProctorNoticeInbox({
@@ -183,12 +171,7 @@ const captureProfile = {
   cameraFrameRate: 20,
   screenLiveBitrate: 3_000_000,
   cameraLiveBitrate: 450_000,
-  recordingFrameRate: 20,
-  screenBitrate: 3_000_000,
-  cameraBitrate: 600_000,
-  audioBitrate: 32_000,
-  liveFrameWidth: 1920,
-  liveFrameQuality: 0.85
+  audioBitrate: 32_000
 };
 
 function configureCaptureProfile(os) {
@@ -198,7 +181,6 @@ function configureCaptureProfile(os) {
   // resolution while reducing redundant full-frame copies and encoding work.
   captureProfile.frameRate = 15;
   captureProfile.cameraFrameRate = 15;
-  captureProfile.recordingFrameRate = 10;
 }
 
 async function saveRendererRecovery() {
@@ -216,7 +198,7 @@ async function saveRendererRecovery() {
     exam: fields(state.exam, ['id', 'name', 'platform', 'platformBaseUrl', 'platformContestId', 'rules',
       'startAt', 'latestStartAt', 'endAt', 'durationMinutes', 'contestRule', 'flexible', 'updatedAt']),
     requirements: fields(state.requirements, [
-      'roomName', 'requireFrontCamera', 'requireSecondCamera', 'isPublicTest', 'saveFullRecording', 'saveIncidentRecording'
+      'roomName', 'requireFrontCamera', 'requireSecondCamera', 'isPublicTest'
     ]),
     baselineFingerprint: state.baselineFingerprint, pairCode: state.pairCode, pairPollToken: state.pairPollToken
   } : null;
@@ -241,7 +223,9 @@ async function saveRendererRecovery() {
 
 async function restoreRendererRecovery(saved) {
   const contextVersion = state.loginContextVersion;
-  Object.assign(state, saved);
+  // A retry can already hold a newer session or a rotated token from the
+  // previous attempt's successful heartbeat. Only hydrate an empty page.
+  if (!state.session || !state.sessionToken) Object.assign(state, saved);
   if (window.PROCTOR_RELEASE_CHANNEL === 'unified') window.PROCTOR_PUBLIC_API_URL = state.serverUrl;
   setOnly('waitingPanel');
   $('waitingHint').textContent = '正在恢复考试，请稍等…';
@@ -250,7 +234,13 @@ async function restoreRendererRecovery(saved) {
   if (contextVersion !== state.loginContextVersion) return;
   // Revalidate the original token and current session before reopening the
   // contest. The server retains the start time, lock state and exam deadline.
-  await sendHeartbeat();
+  const previousMonitoringStarting = state.monitoringStarting;
+  state.monitoringStarting = true;
+  try {
+    await sendHeartbeat();
+  } finally {
+    if (contextVersion === state.loginContextVersion) state.monitoringStarting = previousMonitoringStarting;
+  }
   if (contextVersion !== state.loginContextVersion) return;
   if (!state.finishedScreenVisible) {
     await startSubmittedMonitoring(state.session, state.requirements);
@@ -259,7 +249,6 @@ async function restoreRendererRecovery(saved) {
       await ensureScreenCapture();
       if (state.requirements?.requireFrontCamera) void startOptionalCameraCapture();
       if (contextVersion !== state.loginContextVersion) return;
-      startSegmentRecorders();
       void startRtmpStreams();
     }
   }
@@ -267,8 +256,7 @@ async function restoreRendererRecovery(saved) {
     if (state.session.approvedAt && ['APPROVED', 'IN_EXAM', 'LOCKED'].includes(state.session.status)) await enterApproved();
     else if (state.pairCode && state.pairPollToken) {
       $('waitingHint').textContent = '连接已恢复，正在等待监考审核。';
-      clearInterval(state.pairTimer);
-      state.pairTimer = window.setInterval(pollPair, 2500);
+      startPairPolling();
     }
   }
   $('app').inert = false;
@@ -547,13 +535,6 @@ function mobileWebsiteUrl() {
   return new URL(origin === new URL(state.serverUrl).origin ? '/candidate' : '/', origin).toString();
 }
 
-function mediaRtmpBase() {
-  const configured = String(window.PROCTOR_MEDIA_RTMP_BASE || '').trim().replace(/\/+$/, '');
-  if (configured) return configured;
-  const server = new URL(state.serverUrl);
-  return `rtmp://${server.hostname}:1935`;
-}
-
 function isNovaJudgeExam() { return state.exam?.platform === 'NOVAJUDGE'; }
 function isHydroBrowserExam() { return state.exam?.platform === 'HYDRO_BROWSER'; }
 function isBrowserExam() { return isNovaJudgeExam() || isHydroBrowserExam(); }
@@ -597,12 +578,15 @@ async function configureContestBrowser() {
   const policy = { allowedExternalUrls: browserPolicyRules('allowedExternalUrls'), blockedUrls: browserPolicyRules('blockedUrls') };
   const version = JSON.stringify(policy);
   if (state.nativeBrowserPolicy === version) return;
-  const visibleAddresses = new Map(state.browserTabs.map(tab => [tab, tab.view.tagName === 'WEBVIEW' ? targetBrowserUrl(tab.view, tab.url) : tab.url]));
+  const visibleAddresses = new Map(state.browserTabs.map(tab => [tab, tab.view?.tagName === 'WEBVIEW' ? targetBrowserUrl(tab.view, tab.url) : tab.url]));
   await window.proctorApi.setExamBrowserPolicy(policy);
   if (!current()) return;
   state.nativeBrowserPolicy = version;
   for (const tab of [...state.browserTabs]) {
-    if (!browserNavigationAllowed(tab.url) || visibleAddresses.has(tab) && !browserNavigationAllowed(visibleAddresses.get(tab))) {
+    const visible = visibleAddresses.get(tab);
+    const visibleAllowed = !visible || browserNavigationAllowed(visible)
+      || (isElectronHydroPdfStorage(tab.view, visible) && !browserPolicyMatches(new URL(visible), 'blockedUrls'));
+    if (!browserNavigationAllowed(tab.url) || !visibleAllowed) {
       closeBrowserTab(tab, true);
     }
   }
@@ -698,234 +682,52 @@ async function api(path, options = {}) {
   return fetchJsonFromRenderer(path, options);
 }
 
-let uploadDbConnection = null;
-function openUploadDb() {
-  if (uploadDbConnection) return uploadDbConnection;
+let alertDbConnection = null;
+function openAlertDb() {
+  if (alertDbConnection) return alertDbConnection;
   const connecting = new Promise((resolve, reject) => {
     const nativeHost = Boolean(window.chrome?.webview);
     const request = indexedDB.open('cwnupaa-proctor-offline', nativeHost ? 3 : 2);
     request.onupgradeneeded = () => {
       const db = request.result;
-      if (!db.objectStoreNames.contains('uploads')) {
-        db.createObjectStore('uploads', { keyPath: 'id' });
-      }
       if (!db.objectStoreNames.contains('alerts')) db.createObjectStore('alerts', { keyPath: 'id' });
       if (nativeHost && !db.objectStoreNames.contains('migration-receipts')) db.createObjectStore('migration-receipts');
     };
     request.onsuccess = () => {
       const db = request.result;
       const release = () => {
-        if (uploadDbConnection === connecting) uploadDbConnection = null;
+        if (alertDbConnection === connecting) alertDbConnection = null;
       };
       db.onversionchange = () => { release(); db.close(); };
       db.onclose = release;
-      if (uploadDbConnection === connecting) resolve(db);
+      if (alertDbConnection === connecting) resolve(db);
       else db.close();
     };
     request.onerror = () => reject(request.error || new Error('离线队列打开失败'));
     request.onblocked = () => reject(new Error('离线队列正在被另一个窗口使用'));
   });
-  uploadDbConnection = connecting;
+  alertDbConnection = connecting;
   void connecting.catch(() => {
-    if (uploadDbConnection === connecting) uploadDbConnection = null;
+    if (alertDbConnection === connecting) alertDbConnection = null;
   });
   return connecting;
 }
 
-async function withUploadStore(mode, callback, storeName = 'uploads') {
-  const db = await openUploadDb();
+async function withAlertStore(mode, callback) {
+  const db = await openAlertDb();
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction(storeName, mode);
-    const request = callback(transaction.objectStore(storeName));
+    const transaction = db.transaction('alerts', mode);
+    const request = callback(transaction.objectStore('alerts'));
     // Request success precedes the durable IndexedDB transaction commit.
     transaction.oncomplete = () => resolve(request.result);
-    transaction.onabort = () => reject(transaction.error || new Error('离线录像保存事务已取消'));
-    transaction.onerror = () => reject(transaction.error || new Error('离线录像保存失败'));
+    transaction.onabort = () => reject(transaction.error || new Error('离线告警保存事务已取消'));
+    transaction.onerror = () => reject(transaction.error || new Error('离线告警保存失败'));
     request.onerror = () => reject(request.error || new Error('离线队列读写失败'));
   });
 }
 
-async function queueUpload(blob, filename, fields, sessionToken = state.sessionToken, serverUrl = state.serverUrl) {
-  const item = {
-    id: fields.uploadId || window.proctorUploadId(), blob, filename, fields, sessionToken, serverUrl, createdAt: Date.now()
-  };
-  // Retain an in-memory copy if disk quota/IndexedDB fails, and keep retrying.
-  state.uploadFallback.set(item.id, item);
-  try {
-    await withUploadStore('readwrite', (store) => store.put(item));
-    state.uploadFallback.delete(item.id);
-    state.uploadRecent.set(item.id, item);
-    while (state.uploadRecent.size > 8) state.uploadRecent.delete(state.uploadRecent.keys().next().value);
-  } catch (error) {
-    warnCandidate('录像暂未能保存到本地磁盘，正在重试上传；请勿退出客户端，并联系监考老师。', 'recording-storage');
-    console.error('[recording-storage]', error);
-  }
-  ensureUploadFlushTimer();
-}
-
-async function deleteQueuedUpload(id) {
-  await withUploadStore('readwrite', (store) => store.delete(id));
-}
-
-async function listQueuedUploads(serverUrl, sessionId) {
-  const db = await openUploadDb();
-  return new Promise((resolve, reject) => {
-    const items = [];
-    const transaction = db.transaction('uploads', 'readonly');
-    const store = transaction.objectStore('uploads');
-    const cursor = store.openKeyCursor();
-    transaction.oncomplete = () => resolve(items);
-    transaction.onabort = () => reject(transaction.error || new Error('离线录像队列读取失败'));
-    transaction.onerror = () => reject(transaction.error || new Error('离线录像队列读取失败'));
-    cursor.onsuccess = () => {
-      const entry = cursor.result;
-      if (!entry) return;
-      if ((state.uploadRetryAt.get(String(entry.primaryKey)) || 0) > Date.now()) { entry.continue(); return; }
-      const request = store.get(entry.primaryKey);
-      request.onsuccess = () => {
-        const item = request.result;
-        if (item && (item.serverUrl ? item.serverUrl === serverUrl : sessionId && item.fields?.sessionId === sessionId)) {
-          items.push(item);
-        }
-        if (items.length < 8) entry.continue();
-      };
-    };
-  });
-}
-
-async function uploadBlob(blob, filename, fields, sessionToken = state.sessionToken, serverUrl = state.serverUrl) {
-  const form = new FormData();
-  form.append('file', blob, filename);
-  Object.entries(fields).forEach(([key, value]) => {
-    if (value !== undefined && value !== null && value !== '') form.append(key, String(value));
-  });
-  const abort = new AbortController();
-  const timeout = window.setTimeout(() => abort.abort(), 60_000);
-  try {
-    return await fetchJsonFromRenderer('/api/client/upload', {
-      method: 'POST', serverUrl, body: form, signal: abort.signal,
-      headers: { 'x-proctor-session-token': sessionToken || '' }
-    });
-  } finally {
-    window.clearTimeout(timeout);
-  }
-}
-
-async function uploadLiveFrameBlob(blob, channel) {
-  if (!state.session?.id) return;
-  const form = new FormData();
-  form.append('file', blob, `live-${channel}.jpg`);
-  form.append('sessionId', state.session.id);
-  form.append('channel', channel);
-  form.append('capturedAt', new Date().toISOString());
-  await api('/api/client/live-frame', { method: 'POST', body: form });
-}
-
-function captureVideoElementFrame(video, maxWidth = 960, quality = 0.68) {
-  return new Promise((resolve, reject) => {
-    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
-      reject(new Error('视频画面尚未就绪'));
-      return;
-    }
-    const scale = Math.min(1, maxWidth / video.videoWidth);
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
-    const context = canvas.getContext('2d');
-    if (!context) {
-      reject(new Error('无法创建画布'));
-      return;
-    }
-    context.drawImage(video, 0, 0, canvas.width, canvas.height);
-    canvas.toBlob((blob) => {
-      if (blob) resolve(blob);
-      else reject(new Error('实时帧编码失败'));
-    }, 'image/jpeg', quality);
-  });
-}
-
-async function uploadLiveFrame(channel, videoId) {
-  if (!state.session?.id || state.session.status === 'FINISHED' || state.liveFrameBusy[channel]) return;
-  state.liveFrameBusy[channel] = true;
-  try {
-    const blob = await captureVideoElementFrame($(videoId), channel === 'DESKTOP_SCREEN' ? captureProfile.liveFrameWidth : captureProfile.cameraWidth, channel === 'DESKTOP_SCREEN' ? captureProfile.liveFrameQuality : 0.62);
-    await uploadLiveFrameBlob(blob, channel);
-  } catch (error) {
-    console.warn('实时预览帧上传失败', channel, errorMessage(error));
-    // Live frames are best-effort; evidence clips and heartbeats still report failures.
-  } finally {
-    state.liveFrameBusy[channel] = false;
-  }
-}
-
-function uploadLiveFrames() {
-  // RTMP/HLS is the real-time transport. Live frames are no longer used for monitoring.
-}
-
-async function flushUploadQueue() {
-  if (state.uploadFlushBusy || performance.now() < state.uploadFlushRetryAt) return;
-  const serverUrl = state.serverUrl;
-  const sessionId = state.session?.id;
-  const contextVersion = state.loginContextVersion;
-  const isCurrent = () => serverUrl === state.serverUrl && sessionId === state.session?.id
-    && contextVersion === state.loginContextVersion;
-  state.uploadFlushBusy = true;
-  try {
-    const disk = await listQueuedUploads(serverUrl, sessionId).catch(() => []);
-    const diskIds = new Set([...disk.map((item) => item.id), ...state.uploadRecent.keys()]);
-    const queued = [...new Map([...disk, ...state.uploadRecent.values(), ...state.uploadFallback.values()].map((item) => [item.id, item])).values()];
-    const priority = item => item.fields?.sessionId === sessionId && (!item.serverUrl || item.serverUrl === serverUrl)
-      && (state.uploadRecent.has(item.id) || state.uploadFallback.has(item.id)) ? 0 : 1;
-    queued.sort((a, b) => priority(a) - priority(b) || a.createdAt - b.createdAt);
-    let attempts = 0;
-    for (const item of queued) {
-      if (!isCurrent()) break;
-      // Never send a saved session token to a different configured server.
-      if (item.serverUrl && item.serverUrl !== serverUrl) continue;
-      if (!item.serverUrl && (!sessionId || item.fields?.sessionId !== sessionId)) continue;
-      if ((state.uploadRetryAt.get(item.id) || 0) > Date.now()) continue;
-      if (attempts++ >= 8) break;
-      try {
-        if (state.uploadFallback.has(item.id)) {
-          await withUploadStore('readwrite', (store) => store.put(item)).then(() => {
-            diskIds.add(item.id);
-            state.uploadFallback.delete(item.id);
-          }).catch(() => {});
-        }
-        // Saving the in-memory fallback can finish after switching backend or
-        // session. Leave it on disk for the right connection to pick up.
-        if (!isCurrent()) break;
-        const token = item.fields?.sessionId === sessionId ? state.sessionToken : item.sessionToken;
-        await uploadBlob(item.blob, item.filename, item.fields || {}, token, serverUrl);
-        state.uploadFallback.delete(item.id);
-        if (diskIds.has(item.id)) await deleteQueuedUpload(item.id);
-        state.uploadRecent.delete(item.id);
-        state.uploadRetryAt.delete(item.id);
-        if (isCurrent()) {
-          state.uploadFlushRetryAt = 0;
-          state.uploadFlushFailures = 0;
-        }
-      } catch (error) {
-        if (!isCurrent()) break;
-        const message = errorMessage(error);
-        state.uploadRetryAt.set(item.id, Date.now() + (/补传窗口已关闭|令牌无效|考试已结束|客户端会话不存在/.test(message) ? 60_000 : 10_000));
-        // An expired token is not permission to destroy unuploaded evidence.
-        warnCandidate('仍有录像片段未上传成功，客户端会继续重试；请勿退出客户端。', 'recording-upload');
-        if (!/补传窗口已关闭|令牌无效|考试已结束|客户端会话不存在/.test(message)) {
-          state.uploadFlushFailures = Math.min(state.uploadFlushFailures + 1, 4);
-          state.uploadFlushRetryAt = performance.now() + Math.min(30_000, 2000 * 2 ** state.uploadFlushFailures) * (0.75 + Math.random() * 0.5);
-          break;
-        }
-      }
-    }
-  } finally {
-    state.uploadFlushBusy = false;
-  }
-}
-
-function ensureUploadFlushTimer() {
-  if (!state.uploadFlushTimer) state.uploadFlushTimer = window.setInterval(() => {
-    void flushUploadQueue();
+function ensureAlertFlushTimer() {
+  if (!state.alertFlushTimer) state.alertFlushTimer = window.setInterval(() => {
     void flushPendingAlerts();
   }, 10000);
 }
@@ -972,8 +774,7 @@ async function runServerConnectionCheck(serverUrl, loginContextVersion) {
   box.classList.add('ok');
   $('serverStatusText').textContent = `已连接：${serverUrl}`;
   setCheck('serverCheck', true, '本地网络：已授权，监考服务器可访问');
-  ensureUploadFlushTimer();
-  void flushUploadQueue();
+  ensureAlertFlushTimer();
   void flushPendingAlerts();
   return true;
 }
@@ -984,7 +785,7 @@ async function saveServerUrlFromInput() {
     const channel = window.PROCTOR_RELEASE_CHANNEL;
     if (['public', 'intranet'].includes(channel)
         && new URL(nextServer).origin !== new URL(window.PROCTOR_DEFAULT_SERVER_URL).origin) {
-      throw new Error(`${channel === 'intranet' ? '内网' : '公网'}客户端只能连接配置的监考后台，请使用对应网络的安装包。`);
+      throw new Error(`该客户端连接 ${window.PROCTOR_DEFAULT_SERVER_URL}。`);
     }
     if (new URL(nextServer).origin !== new URL(state.serverUrl).origin) {
       await resetWaitingLogin('服务器已更换，请重新登录。');
@@ -1080,7 +881,7 @@ function renderClientUpdate(status) {
     if (window.PROCTOR_RELEASE_CHANNEL === 'unified') window.PROCTOR_PUBLIC_API_URL = origin;
   }
   state.clientUpdate = status;
-  $('clientVersionStatus').textContent = `${status.releaseChannel ? (status.releaseChannel === 'intranet' ? '已选择内网后台 · ' : '已选择公网后台 · ') : ''}${status.message}`;
+  $('clientVersionStatus').textContent = status.message;
   const visible = status.required && !state.session;
   $('clientUpdateModal').classList.toggle('hidden', !visible);
   $('app').inert = visible;
@@ -1126,7 +927,7 @@ function warnCandidate(message, key = message) {
   warningTimer = window.setTimeout(() => box.classList.add('hidden'), 8000);
 }
 
-async function reportAlert(type, severity, message, withEvidence = false, observation = {}) {
+async function reportAlert(type, severity, message, observation = {}) {
   if (state.requirements?.isPublicTest) return false;
   if (!state.session || state.session.status === 'FINISHED' || state.finishedScreenVisible) return false;
   const sessionId = state.session.id;
@@ -1136,7 +937,7 @@ async function reportAlert(type, severity, message, withEvidence = false, observ
   if (!observation.transition && now - lastAt < ALERT_COOLDOWN_MS) return false;
   // Confirmed recovery followed by a new incident must survive the ordinary
   // cooldown and must not overwrite an earlier incident still queued offline.
-  const eventId = window.proctorUploadId();
+  const eventId = crypto.randomUUID();
   const key = observation.transition ? `${cooldownKey}:${eventId}` : cooldownKey;
   if (alertRequests.has(key)) return false;
   let pending = pendingAlertReports.get(key);
@@ -1146,11 +947,9 @@ async function reportAlert(type, severity, message, withEvidence = false, observ
       payload: { sessionId, type, severity, message, eventId, occurredAt: new Date(now).toISOString() }
     };
     pendingAlertReports.set(key, pending);
-    markRecordingEvent({ id: pending.payload.eventId, occurredAt: pending.payload.occurredAt, channel: window.proctorEvidenceChannel(type, { message }) });
-    if (withEvidence) captureEvidenceNow();
-    await withUploadStore('readwrite', (store) => store.put(pending), 'alerts').catch(() => {});
+    await withAlertStore('readwrite', (store) => store.put(pending)).catch(() => {});
   }
-  ensureUploadFlushTimer();
+  ensureAlertFlushTimer();
   return sendPendingAlert(pending);
 }
 
@@ -1171,7 +970,7 @@ async function sendPendingAlert(pending) {
     const cooldownKey = pending.cooldownKey || key;
     lastAlertReports.set(cooldownKey, Math.max(lastAlertReports.get(cooldownKey) || 0, new Date(pending.payload.occurredAt).getTime()));
     pendingAlertReports.delete(key);
-    await withUploadStore('readwrite', (store) => store.delete(key), 'alerts').catch(() => {});
+    await withAlertStore('readwrite', (store) => store.delete(key)).catch(() => {});
     return true;
   } catch {
     return false;
@@ -1184,7 +983,7 @@ async function sendPendingAlert(pending) {
 async function flushPendingAlerts() {
   if (state.alertFlushRequest) return state.alertFlushRequest;
   const request = (async () => {
-    const saved = await withUploadStore('readonly', (store) => store.getAll(), 'alerts').catch(() => []);
+    const saved = await withAlertStore('readonly', (store) => store.getAll()).catch(() => []);
     for (const item of saved) if (!pendingAlertReports.has(item.id)) pendingAlertReports.set(item.id, item);
     const pending = [...pendingAlertReports.values()].filter(item => item.serverUrl === state.serverUrl);
     let next = 0;
@@ -1197,20 +996,6 @@ async function flushPendingAlerts() {
   state.alertFlushRequest = request;
   try { await request; }
   finally { if (state.alertFlushRequest === request) state.alertFlushRequest = null; }
-}
-
-function captureEvidenceNow() {
-  flushRecorders();
-  void flushUploadQueue();
-  const sessionId = state.session?.id;
-  const timer = window.setTimeout(() => {
-    evidenceFlushTimers.delete(timer);
-    if (state.session?.id === sessionId) {
-      flushRecorders();
-      void flushUploadQueue();
-    }
-  }, 20000);
-  evidenceFlushTimers.add(timer);
 }
 
 async function runWithButtonBusy(buttonId, busyText, task) {
@@ -1263,11 +1048,11 @@ function statusLabel(status) {
 }
 
 function screenCaptureLive() {
-  return !!state.screenStream?.getVideoTracks().some((track) => track.readyState === 'live');
+  return !!state.screenStream?.getVideoTracks().some((track) => track.readyState === 'live' && !track.muted);
 }
 
 function cameraCaptureLive() {
-  return !!state.cameraStream?.getVideoTracks().some((track) => track.readyState === 'live');
+  return !!state.cameraStream?.getVideoTracks().some((track) => track.readyState === 'live' && !track.muted);
 }
 
 function screenSourceUsable() {
@@ -1349,6 +1134,15 @@ function setPreviewStream(videoId, stream) {
   const video = $(videoId);
   if (!video || video.srcObject === stream) return;
   video.srcObject = stream || null;
+  if (stream) void video.play().catch(() => {});
+}
+
+function updateCapturePreviewStatus(channel, live) {
+  const id = channel === 'DESKTOP_SCREEN' ? 'screenPreviewStatus' : 'cameraPreviewStatus';
+  const reconnecting = state.whipReconnectTimers.has(channel) || state.whipPublishers.get(channel)?.disconnectTimer;
+  const text = !live ? '未采集' : state.rtmpStreamingChannels.has(channel) ? 'WebRTC 直播中'
+    : reconnecting ? 'WebRTC 正在重连' : state.whipStartingChannels.has(channel) ? '正在连接监考端' : '实时采集中';
+  setPreviewStatus(id, text);
 }
 
 function updateLocalPreviews() {
@@ -1367,8 +1161,8 @@ function updateLocalPreviews() {
   $('monitorPreview').classList.toggle('hidden', !previewVisible);
   $('monitorPreviewRestore').classList.toggle('hidden', !hasPreview || !state.monitorPreviewHidden || novaWaiting);
   $('monitorPreview').classList.toggle('single', policy.previewScreen !== policy.previewCamera);
-  setPreviewStatus('screenPreviewStatus', screenLive ? '实时采集中' : '未采集');
-  setPreviewStatus('cameraPreviewStatus', cameraLive ? '实时采集中' : '未采集');
+  updateCapturePreviewStatus('DESKTOP_SCREEN', screenLive);
+  updateCapturePreviewStatus('DESKTOP_CAMERA', cameraLive);
 }
 
 function placeMonitorPreviewRestore(rect) {
@@ -1659,13 +1453,16 @@ function waitForVideoFrame(stream) {
   return new Promise((resolve, reject) => {
     const video = document.createElement('video');
     let settled = false;
+    let frameRequest;
     const cleanup = () => {
       window.clearTimeout(timer);
+      if (frameRequest !== undefined) video.cancelVideoFrameCallback?.(frameRequest);
+      video.onloadeddata = video.onloadedmetadata = video.onerror = null;
       video.pause();
       video.srcObject = null;
     };
     const finish = () => {
-      if (settled) return;
+      if (settled || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
       settled = true;
       cleanup();
       resolve(true);
@@ -1688,14 +1485,14 @@ function waitForVideoFrame(stream) {
       if (played?.then) {
         played
           .then(() => {
+            if (settled) return;
             if (typeof video.requestVideoFrameCallback === 'function') {
-              video.requestVideoFrameCallback(() => finish());
-            } else if (video.videoWidth || video.videoHeight) {
-              finish();
+              frameRequest = video.requestVideoFrameCallback(finish);
             }
+            finish();
           })
           .catch(fail);
-      } else if (video.videoWidth || video.videoHeight) {
+      } else {
         finish();
       }
     };
@@ -1736,16 +1533,21 @@ function attachScreenTrackWatchers() {
       setCheck('screenCheck', false, '屏幕采集：已停止');
       updateLocalPreviews();
       if (!state.session) return;
-      void reportAlert('SCREEN_CAPTURE_LOST', 5, '电脑屏幕采集被停止', true);
-      scheduleWindowModeCaptureRecovery(1200);
+      void reportAlert('SCREEN_CAPTURE_LOST', 5, '电脑屏幕采集被停止');
+      scheduleWindowModeCaptureRecovery(1200, stream);
     });
     track.addEventListener('mute', () => {
-      if (state.screenStream === stream && state.session && !state.finishedScreenVisible) scheduleWindowModeCaptureRecovery(1500);
+      if (state.screenStream === stream && state.session && !state.finishedScreenVisible && !state.captureRecoveryTimer) {
+        scheduleWindowModeCaptureRecovery(1500, stream);
+      }
+    });
+    track.addEventListener('unmute', () => {
+      if (state.screenStream === stream && state.session && !state.finishedScreenVisible) updateLocalPreviews();
     });
   });
 }
 
-function scheduleWindowModeCaptureRecovery(delay = 1200) {
+function scheduleWindowModeCaptureRecovery(delay = 1200, interruptedStream = null) {
   window.clearTimeout(state.captureRecoveryTimer);
   if (!state.session?.id || state.session.status === 'FINISHED' || state.finishedScreenVisible) return;
   const generation = state.monitoringGeneration;
@@ -1753,11 +1555,12 @@ function scheduleWindowModeCaptureRecovery(delay = 1200) {
   state.captureRecoveryTimer = window.setTimeout(async () => {
     state.captureRecoveryTimer = 0;
     if (generation !== state.monitoringGeneration || state.session?.id !== sessionId || state.finishedScreenVisible) return;
-    if (state.captureRecoveryBusy) { scheduleWindowModeCaptureRecovery(1000); return; }
+    if (interruptedStream && (state.screenStream !== interruptedStream || screenCaptureLive())) return;
+    if (state.captureRecoveryBusy) { scheduleWindowModeCaptureRecovery(1000, interruptedStream); return; }
     const recovered = await recoverWindowModeCapture(generation, sessionId);
     if (!recovered && state.captureRecoveryRetries < 2 && generation === state.monitoringGeneration && state.session?.id === sessionId) {
       state.captureRecoveryRetries += 1;
-      scheduleWindowModeCaptureRecovery(3000);
+      scheduleWindowModeCaptureRecovery(3000, interruptedStream);
     }
   }, delay);
 }
@@ -1769,7 +1572,7 @@ async function recoverWindowModeCapture(generation, sessionId) {
   try {
     // Fullscreen/kiosk transitions can leave a track "live" but stop its
     // frames. Acquire and verify a replacement while the old stream keeps
-    // recording and publishing, then replace only the screen track; the camera stays live.
+    // publishing, then replace only the screen track.
     replacement = await captureScreen();
     await waitForVideoFrame(replacement);
     if (generation !== state.monitoringGeneration || state.session?.id !== sessionId || state.finishedScreenVisible) return false;
@@ -1779,7 +1582,6 @@ async function recoverWindowModeCapture(generation, sessionId) {
     replacement = null;
     attachScreenTrackWatchers();
     updateLocalPreviews();
-    startSegmentRecorders();
     const publisher = state.whipPublishers.get('DESKTOP_SCREEN');
     const sender = publisher?.peer.getSenders().find((item) => item.track?.kind === 'video');
     if (publisher && sender && publisher.peer.connectionState === 'connected') {
@@ -1854,14 +1656,14 @@ async function acquireScreenCapture(generation) {
     window.proctorDesktopMicrophone?.attach?.(stream);
     updateLocalPreviews();
     attachScreenTrackWatchers();
-    setCheck('screenCheck', true, '屏幕采集：1080p/30fps 正常');
+    setCheck('screenCheck', true, '屏幕采集：正常');
     return true;
   } catch (error) {
     if (generation !== state.monitoringGeneration || state.finishedScreenVisible) return false;
     setCheck('screenCheck', false, '屏幕检测：未获取画面');
     showError(error, '屏幕画面获取失败，请检查屏幕录制权限后重试');
     if (state.session) {
-      await reportAlert('SCREEN_CAPTURE_LOST', 5, `电脑屏幕采集启动失败：${errorMessage(error)}`, true);
+      await reportAlert('SCREEN_CAPTURE_LOST', 5, `电脑屏幕采集启动失败：${errorMessage(error)}`);
     }
     return false;
   }
@@ -1876,7 +1678,6 @@ async function startOptionalCameraCapture() {
   try {
     const ready = await ensureCameraCapture();
     if (!ready || generation !== state.monitoringGeneration || state.session?.id !== sessionId || state.finishedScreenVisible) return;
-    startSegmentRecorders();
     void startRtmpStreams();
   } catch (error) { console.warn('[optional-camera]', errorMessage(error)); }
 }
@@ -1899,8 +1700,9 @@ async function acquireCameraCapture(generation) {
     if (generation !== state.monitoringGeneration || state.finishedScreenVisible || state.session && !state.requirements?.requireFrontCamera) { stopStream(stream); return false; }
     state.cameraStream = stream;
     state.cameraCaptureRetryAt = 0;
+    attachCameraTrackWatchers(stream, generation);
     updateLocalPreviews();
-    setCheck('cameraCheck', true, '摄像头采集：1080p/30fps 正常');
+    setCheck('cameraCheck', true, '摄像头采集：正常');
     return true;
   } catch (error) {
     if (generation !== state.monitoringGeneration || state.finishedScreenVisible) return false;
@@ -1911,6 +1713,38 @@ async function acquireCameraCapture(generation) {
     return false;
   }
 }
+
+function attachCameraTrackWatchers(stream, generation) {
+  const isCurrent = () => state.cameraStream === stream && state.monitoringGeneration === generation && !state.finishedScreenVisible;
+  const recover = (delay) => {
+    if (!isCurrent() || !state.session?.id || !state.requirements?.requireFrontCamera || state.cameraRecoveryTimer) return;
+    state.cameraRecoveryTimer = window.setTimeout(() => {
+      state.cameraRecoveryTimer = 0;
+      if (!isCurrent() || !state.session?.id || state.session.status === 'FINISHED' || !state.requirements?.requireFrontCamera || cameraCaptureLive()) return;
+      setCheck('cameraCheck', null, '前置摄像头：正在重新采集，不影响继续考试');
+      updateLocalPreviews();
+      void startOptionalCameraCapture();
+    }, delay);
+  };
+  for (const track of stream.getVideoTracks()) {
+    track.addEventListener?.('ended', () => recover(0), { once: true });
+    track.addEventListener?.('mute', () => recover(2500));
+    track.addEventListener?.('unmute', () => {
+      if (!isCurrent()) return;
+      window.clearTimeout(state.cameraRecoveryTimer);
+      state.cameraRecoveryTimer = 0;
+      updateLocalPreviews();
+      void startRtmpStreams();
+    });
+  }
+}
+
+navigator.mediaDevices?.addEventListener?.('devicechange', () => {
+  if (!state.session?.id || state.session.status === 'FINISHED' || state.finishedScreenVisible || state.monitoringStarting
+      || !state.requirements?.requireFrontCamera || cameraCaptureLive()) return;
+  state.cameraCaptureRetryAt = 0;
+  void startOptionalCameraCapture();
+});
 
 function setActionVisibility(platform, permissions, capabilities) {
   [
@@ -2425,8 +2259,7 @@ async function showPair(pair, credentialTicket = '') {
   pairQr.onerror = null;
   pairQr.removeAttribute('src');
   $('pairStatus').textContent = '正在生成登录二维码';
-  clearInterval(state.pairTimer);
-  state.pairTimer = window.setInterval(pollPair, 2500);
+  startPairPolling();
   const showQrFailure = (error) => {
     if (!current()) return;
     console.error('登录二维码生成失败', error);
@@ -2470,10 +2303,19 @@ async function submitCredentialLogin() {
     state.credentialMaterials = true;
     await showPair(pair, result.credentialTicket);
   } else {
-    clearInterval(state.pairTimer);
-    state.pairTimer = window.setInterval(pollPair, 2500);
+    startPairPolling();
     await pollPair();
   }
+}
+
+// Clients starting or reconnecting together should not keep the same phase.
+function staggeredClientInterval(intervalMs) {
+  return intervalMs + Math.floor(Math.random() * 501) - 250;
+}
+
+function startPairPolling() {
+  clearInterval(state.pairTimer);
+  state.pairTimer = window.setInterval(pollPair, staggeredClientInterval(2500));
 }
 
 async function pollPair() {
@@ -2515,7 +2357,7 @@ async function pollPair() {
     state.candidate = login.candidate;
     if (state.exam?.id !== login.exam.id || !(Date.parse(state.exam.updatedAt) > Date.parse(login.exam.updatedAt))) state.exam = login.exam;
     // Once monitoring starts, its serialized heartbeat owns policy refreshes.
-    // A slower pair poll must not restore older camera/recording requirements.
+    // A slower pair poll must not restore older camera requirements.
     if (!state.heartbeatTimer || state.monitoringSessionId !== login.session?.id) {
       state.requirements = login.requirements || {
         requireFrontCamera: login.exam.requireFrontCamera === true,
@@ -2525,7 +2367,7 @@ async function pollPair() {
     $('pairStatus').textContent = result.testLogin ? '登录成功，正在进入' : '登录请求已提交，等待监考审核';
     $('waitingHint').textContent = state.requirements.requireFrontCamera
       ? '正在采集电脑屏幕；前置摄像头可用时自动采集并推流，录像按考试设置保存。请勿触碰显示器及电脑。'
-      : '正在采集电脑屏幕，并上传请求登录阶段录像。请勿触碰显示器及电脑。';
+      : '正在采集并实时推流电脑屏幕，录像按考试设置在服务端保存。请勿触碰显示器及电脑。';
     if (!result.testLogin) setOnly('waitingPanel');
     await configureContestBrowser();
     if (contextVersion !== state.loginContextVersion || state.pairCode !== pairCode || state.pairPollToken !== pollToken || state.serverUrl !== serverUrl || state.finishedScreenVisible) return;
@@ -2616,10 +2458,9 @@ async function startSubmittedMonitoring(session, requirements) {
       updateLocalPreviews();
     }
     if (generation !== state.monitoringGeneration || state.finishedScreenVisible) return;
-    startSegmentRecorders();
     // WebRTC 推流异步启动，不阻塞心跳上报。
     void startRtmpStreams();
-    setCheck('screenCheck', screenCaptureLive() ? true : screenOk, screenCaptureLive() ? state.requirements?.isPublicTest ? '屏幕检测：正在进行测试推流，不保存录像' : '屏幕检测：1080p/30fps 实时采集中，录像按考试设置保存' : '屏幕检测：等待重新采集');
+    setCheck('screenCheck', screenCaptureLive() ? true : screenOk, screenCaptureLive() ? state.requirements?.isPublicTest ? '屏幕检测：正在进行测试推流，不保存录像' : '屏幕检测：实时采集中，录像按考试设置保存' : '屏幕检测：等待重新采集');
     if (state.requirements?.requireFrontCamera) setCheck('cameraCheck', cameraCaptureLive() ? true : null, cameraCaptureLive() ? '前置摄像头：已获取画面' : '前置摄像头：未获取画面，不影响继续考试');
   } finally {
     if (generation === state.monitoringGeneration) state.monitoringStarting = false;
@@ -2659,7 +2500,6 @@ async function clearWaitingLogin(message) {
   state.clockTimer = 0;
   clearInterval(state.pairTimer);
   state.pairTimer = 0;
-  stopRecorders();
   stopMonitoringTimers();
   state.recoveryPayload = undefined;
   await window.proctorApi.saveRendererRecovery?.(null).catch(error => console.warn('[renderer-recovery-clear]', errorMessage(error)));
@@ -2717,7 +2557,6 @@ async function showFinishedScreen(message) {
   state.clockTimer = 0;
   clearInterval(state.pairTimer);
   state.pairTimer = 0;
-  stopRecorders();
   stopMonitoringTimers();
   state.recoveryPayload = undefined;
   await window.proctorApi.saveRendererRecovery?.(null).catch(error => console.warn('[renderer-recovery-clear]', errorMessage(error)));
@@ -2731,9 +2570,6 @@ async function showFinishedScreen(message) {
   state.contestPageRetryAt = 0;
   state.pairCode = '';
   state.rtmpStreamingChannels = new Set();
-  state.rtmpFps = {};
-  state.rtmpWriteFailures = {};
-  state.rtmpStreaming = false;
   state.contestLoadGeneration++;
   state.nativeContestScope = '';
   state.nativeBrowserPolicy = '';
@@ -2790,23 +2626,42 @@ async function enterApproved() {
 function resetBrowserLogin() {
   state.contestLoadGeneration++;
   state.browserLogin = null;
+  state.browserLoginAttemptId = '';
   state.contestPageLoading = false;
   state.contestPageLoaded = false;
   state.contestPageRetryAt = 0;
   state.contestPageFailures = 0;
+  if (isBrowserExam()) {
+    closeStartConfirmation();
+    showBrowserLogin('waiting');
+    const clear = window.proctorApi.resetExamBrowserLogin?.() ?? window.proctorApi.setExamBrowserOpen(false);
+    state.browserLoginReset = clear;
+    void clear.catch(error => console.warn('[browser-login-reset]', errorMessage(error))).finally(() => {
+      if (state.browserLoginReset === clear) state.browserLoginReset = null;
+    });
+  }
 }
 
 function ensureBrowserLogin() {
   if (state.browserLogin) return state.browserLogin.promise;
   const sessionId = state.session.id;
   const scope = state.nativeContestScope;
+  const token = state.sessionToken;
+  const attemptId = state.browserLoginAttemptId ||= crypto.randomUUID();
+  const retryId = state.ojLoginRetryId || null;
   const loginRequest = { promise: null, target: '' };
   const current = () => state.browserLogin === loginRequest && state.session?.id === sessionId
-    && state.nativeContestScope === scope && !state.session.lockdown && !state.loginResetting && !state.finishedScreenVisible;
+    && state.sessionToken === token && state.nativeContestScope === scope && (state.ojLoginRetryId || null) === retryId
+    && !state.session.lockdown && !state.loginResetting && !state.finishedScreenVisible;
   loginRequest.promise = (async () => {
     $('examBrowserLoginProgress').textContent = '正在登录答题平台…';
-    const login = await api('/api/client/oj-cookie', { method: 'POST', body: JSON.stringify({ sessionId }) });
+    await state.browserLoginReset;
     if (!current()) throw new Error('当前考试登录状态已变化');
+    const login = await api('/api/client/oj-cookie', { method: 'POST', body: JSON.stringify({ sessionId, attemptId, retryId }) });
+    if (!current()) throw new Error('当前考试登录状态已变化');
+    if ((login.attemptId !== undefined && login.attemptId !== attemptId) || (login.retryId !== undefined && login.retryId !== retryId)) {
+      throw new Error('答题平台登录已更新，请稍后重试');
+    }
     const target = await (isHydroBrowserExam() ? window.proctorApi.installHydroBrowserLogin(login) : window.proctorApi.installNovaJudgeLogin(login));
     if (!current()) throw new Error('当前考试登录状态已变化');
     loginRequest.target = target;
@@ -2968,9 +2823,16 @@ function refreshContestPage() {
   const view = state.activeBrowserTab?.view || $('ojView');
   const tab = state.activeBrowserTab;
   const currentUrl = targetBrowserUrl(view);
+  if (tab) {
+    if (tab.loading) return;
+    if (!tab.loaded || !currentUrl || tab.pdfStorageUrl === currentUrl || isElectronHydroPdfStorage(view, currentUrl)) {
+      void loadBrowserTab(tab);
+      return;
+    }
+  }
   if (currentUrl && currentUrl !== 'about:blank' && browserNavigationAllowed(currentUrl)) {
-    if (tab && isElectronHydroPdfStorage(view, currentUrl)) void loadBrowserTab(tab);
-    else view.reload();
+    try { view.reload(); }
+    catch (error) { showError(error, '页面刷新失败，请稍后重试'); }
     return;
   }
   state.contestPageLoaded = false;
@@ -2986,10 +2848,11 @@ function targetBrowserUrl(view, fallback = '') {
 }
 
 function isElectronHydroPdfStorage(view, url) {
-  if (!isHydroBrowserExam() || view.tagName !== 'WEBVIEW') return false;
+  if (!isHydroBrowserExam() || view?.tagName !== 'WEBVIEW') return false;
   try {
     const target = new URL(url);
-    return target.origin === new URL(state.exam.platformBaseUrl).origin && target.pathname.startsWith('/fs/');
+    return target.origin === new URL(state.exam.platformBaseUrl).origin && (target.pathname.startsWith('/fs/')
+      || target.pathname === '/storage' && ['target', 'expire', 'secret'].every(key => target.searchParams.has(key)));
   } catch { return false; }
 }
 
@@ -3025,13 +2888,14 @@ function renderBrowserTabs() {
   }
   $('examBrowserNewTab').disabled = state.browserTabs.length >= 16;
   $('examBrowserDuplicateTab').disabled = state.browserTabs.length >= 16;
+  updateBrowserPdfButton();
 }
 
 function updateBrowserTabLocation(tab, url, label) {
   if (!url || url === 'about:blank' || !browserNavigationAllowed(url)) return;
   // The main process sends the stable competition address once the redirect
   // is verified. Signed storage URLs cannot be loaded on their own.
-  if (isElectronHydroPdfStorage(tab.view, url)) return;
+  if (tab.pdfStorageUrl === url || isElectronHydroPdfStorage(tab.view, url)) return;
   tab.url = url;
   if (tab.history[tab.historyIndex] !== url) {
     tab.history.splice(tab.historyIndex + 1, Infinity, url);
@@ -3049,35 +2913,74 @@ function updateBrowserTabLocation(tab, url, label) {
 
 async function loadBrowserTab(tab) {
   const view = tab.view;
+  if (!view) return;
   const native = view.tagName !== 'WEBVIEW';
-  const request = {};
+  const url = tab.url;
+  if (tab.loading?.url === url) return;
+  const request = { url };
   tab.loading = request;
+  const current = () => state.browserTabs.includes(tab) && tab.view === view && tab.loading === request
+    && (!native || state.activeBrowserTab === tab);
+  let navigationTimeout;
   try {
     let attached = native;
     try { attached ||= view.getWebContentsId() > 0; } catch { /* Wait for the guest to attach below. */ }
     if (!attached) {
       await new Promise((resolve, reject) => {
-        const timeout = window.setTimeout(() => reject(new Error('标签页容器尚未准备完成')), 3000);
-        view.addEventListener('dom-ready', () => { window.clearTimeout(timeout); resolve(); }, { once: true });
+        const ready = () => { window.clearTimeout(timeout); resolve(); };
+        const timeout = window.setTimeout(() => {
+          view.removeEventListener('dom-ready', ready);
+          reject(new Error('标签页容器尚未准备完成，请刷新重试'));
+        }, 5000);
+        view.addEventListener('dom-ready', ready, { once: true });
       });
     }
-    if (!state.browserTabs.includes(tab) || !browserTabsAvailable() || !browserNavigationAllowed(tab.url)) return;
-    await view.loadURL(tab.url, { examTab: true });
-    if (!state.browserTabs.includes(tab) || tab.loading !== request) return;
+    if (!current() || !browserTabsAvailable() || !browserNavigationAllowed(url)) return;
+    const navigation = view.loadURL(url, { examTab: true });
+    await Promise.race([navigation, new Promise((_, reject) => {
+      navigationTimeout = window.setTimeout(() => {
+        reject(new Error('标签页加载超时，请刷新重试'));
+        if (current()) {
+          try { view.stop?.(); } catch { /* The guest may already have closed. */ }
+        }
+      }, 45_000);
+    })]);
+    if (!current()) return;
     tab.loaded = true;
-    if (!native || tab === state.activeBrowserTab) updateBrowserTabLocation(tab, targetBrowserUrl(view, tab.url));
+    updateBrowserTabLocation(tab, targetBrowserUrl(view, url));
   } catch (error) {
-    if (state.browserTabs.includes(tab) && !/ERR_ABORTED|取消/.test(errorMessage(error))) showError(error, '标签页暂时无法打开');
-  } finally { if (tab.loading === request) tab.loading = null; }
+    if (current() && !/ERR_ABORTED|取消/.test(errorMessage(error))) {
+      tab.loaded = false;
+      if (tab === state.activeBrowserTab) showError(error, '标签页暂时无法打开，请刷新重试');
+    }
+  } finally {
+    window.clearTimeout(navigationTimeout);
+    if (tab.loading === request) tab.loading = null;
+  }
 }
 
 async function activateBrowserTab(tab) {
   if (!browserTabsAvailable() || !state.browserTabs.includes(tab) || tab === state.activeBrowserTab) return;
+  if (!browserNavigationAllowed(tab.url)) {
+    closeBrowserTab(tab, true);
+    return;
+  }
+  const original = $('ojView');
+  const singleGuest = original.tagName !== 'WEBVIEW';
+  if (!tab.view) {
+    const view = document.createElement('webview');
+    for (const key of ['partition', 'allowpopups', 'webpreferences']) view.setAttribute(key, original.getAttribute(key) || '');
+    view.setAttribute('src', 'about:blank');
+    view.className = 'browser hidden';
+    installWebviewGuards(view);
+    tab.view = view;
+    original.after(view);
+  }
+  if (singleGuest && state.activeBrowserTab) state.activeBrowserTab.loading = null;
   state.activeBrowserTab = tab;
-  const singleGuest = $('ojView').tagName !== 'WEBVIEW';
   if (!singleGuest) {
-    $('ojView').classList.toggle('hidden', tab.view !== $('ojView'));
-    for (const other of state.browserTabs) other.view.classList.toggle('hidden', other !== tab);
+    original.classList.toggle('hidden', tab.view !== original);
+    for (const other of state.browserTabs) other.view?.classList.toggle('hidden', other !== tab);
   }
   updateBrowserAddress(tab.url);
   renderBrowserTabs();
@@ -3098,23 +3001,11 @@ function openBrowserTab(url = contestWebsiteUrl(), foreground = true) {
   const parsed = new URL(url);
   if (!['http:', 'https:'].includes(parsed.protocol)) return;
   const original = $('ojView');
-  let view = original;
-  if (original.tagName === 'WEBVIEW') {
-    view = document.createElement('webview');
-    for (const key of ['partition', 'allowpopups', 'webpreferences']) view.setAttribute(key, original.getAttribute(key) || '');
-    view.setAttribute('src', 'about:blank');
-    view.className = 'browser hidden';
-    installWebviewGuards(view);
-    original.after(view);
-  }
   const label = parsed.href === contestWebsiteUrl() ? '比赛主页' : parsed.hostname;
-  const tab = { view, url, label, loaded: false, history: [url], historyIndex: 0 };
+  const tab = { view: original.tagName === 'WEBVIEW' ? null : original, url, label, loaded: false, history: [url], historyIndex: 0 };
   state.browserTabs.push(tab);
   if (foreground || !state.activeBrowserTab) void activateBrowserTab(tab);
-  else {
-    renderBrowserTabs();
-    if (view.tagName === 'WEBVIEW') void loadBrowserTab(tab);
-  }
+  else renderBrowserTabs();
 }
 
 function closeBrowserTab(tab = state.activeBrowserTab, fromPolicy = false) {
@@ -3126,8 +3017,8 @@ function closeBrowserTab(tab = state.activeBrowserTab, fromPolicy = false) {
     state.closedBrowserTabs.push(tab.url);
     if (state.closedBrowserTabs.length > 16) state.closedBrowserTabs.shift();
   }
-  if (tab.view !== $('ojView')) tab.view.remove();
-  else if (tab.view.tagName === 'WEBVIEW' && tab.view.getURL?.() !== 'about:blank') {
+  if (tab.view !== $('ojView')) tab.view?.remove();
+  else if (tab.view.tagName === 'WEBVIEW') {
     tab.view.classList.add('hidden');
     tab.view.src = 'about:blank';
   }
@@ -3148,23 +3039,33 @@ function closeBrowserTab(tab = state.activeBrowserTab, fromPolicy = false) {
 }
 
 function resetBrowserTabs() {
-  for (const tab of state.browserTabs) if (tab.view !== $('ojView')) tab.view.remove();
+  for (const tab of state.browserTabs) if (tab.view !== $('ojView')) tab.view?.remove();
   state.browserTabs = [];
   state.closedBrowserTabs = [];
   state.activeBrowserTab = null;
   renderBrowserTabs();
 }
 
-window.proctorApi.onExamBrowserAction?.(({ action, url, guestId }) => {
+window.proctorApi.onExamBrowserAction?.(({ action, url, guestId, observedUrl }) => {
+  if (action === 'download-failed') {
+    if (state.session?.status === 'IN_EXAM' && !state.session.lockdown) showError(new Error('考试文件保存中断，请重新下载'));
+    return;
+  }
   if (!browserTabsAvailable()) return;
-  if (action === 'open') openBrowserTab(url);
+  if (action === 'pdf-changed') {
+    if (guestId === activeExamBrowserGuestId()) updateBrowserPdfButton();
+  }
+  else if (action === 'open') openBrowserTab(url);
   else if (action === 'open-background') openBrowserTab(url, false);
   else if (action === 'page-location' || action === 'page-blocked') {
     const tab = state.browserTabs.find(item => {
-      try { return item.view.getWebContentsId?.() === guestId; } catch { return false; }
+      try { return item.view?.getWebContentsId?.() === guestId; } catch { return false; }
     });
     if (tab && action === 'page-blocked') closeBrowserTab(tab, true);
-    else if (tab) updateBrowserTabLocation(tab, url);
+    else if (tab) {
+      tab.pdfStorageUrl = observedUrl;
+      updateBrowserTabLocation(tab, url);
+    }
   }
   else if (action === 'new') openBrowserTab();
   else if (action === 'reopen' && state.browserTabs.length < 16) {
@@ -3255,6 +3156,27 @@ function updateBrowserHistoryButtons() {
     $('browserBackBtn').disabled = true;
     $('browserForwardBtn').disabled = true;
   }
+  updateBrowserPdfButton();
+}
+
+function activeExamBrowserGuestId() {
+  if (!browserTabsAvailable()) return 0;
+  try { return state.activeBrowserTab?.view?.getWebContentsId?.() || 0; }
+  catch { return 0; }
+}
+
+let examPdfCheck = 0;
+function updateBrowserPdfButton() {
+  const check = ++examPdfCheck;
+  const guestId = activeExamBrowserGuestId();
+  const button = $('browserSavePdfBtn');
+  if (!guestId || !window.proctorApi.examBrowserPdfAvailable) {
+    button.classList.add('hidden');
+    return;
+  }
+  void window.proctorApi.examBrowserPdfAvailable(guestId).then(available => {
+    if (check === examPdfCheck) button.classList.toggle('hidden', !available);
+  }).catch(() => { if (check === examPdfCheck) button.classList.add('hidden'); });
 }
 
 function navigateContestHistory(direction) {
@@ -3305,6 +3227,7 @@ function updateBrowserAddress(url) {
 function installWebviewGuards(view = $('ojView')) {
   if (view.dataset.guardsInstalled === '1') return;
   view.dataset.guardsInstalled = '1';
+  const viewTab = () => view.tagName === 'WEBVIEW' ? state.browserTabs.find(item => item.view === view) : state.activeBrowserTab;
   const block = (event) => {
     const url = event.url || event.newURL || '';
     if (browserNavigationAllowed(url)) return;
@@ -3320,16 +3243,17 @@ function installWebviewGuards(view = $('ojView')) {
     }
     event.preventDefault?.();
     if (isBrowserExam() && state.browserTabs.length) {
-      void reportAlert('NETWORK_POLICY', 4, '内置浏览器尝试访问未授权页面', true);
+      void reportAlert('NETWORK_POLICY', 4, '内置浏览器尝试访问未授权页面');
       return;
     }
     state.contestPageLoaded = false;
-    void reportAlert('NETWORK_POLICY', 4, `内置浏览器尝试访问非考试范围页面：${url}`, true);
+    void reportAlert('NETWORK_POLICY', 4, `内置浏览器尝试访问非考试范围页面：${url}`);
     openContestHome();
   };
   const updateVisibleUrl = (event) => {
     if (event.isMainFrame === false) return;
-    const tab = view.tagName === 'WEBVIEW' ? state.browserTabs.find(item => item.view === view) : state.activeBrowserTab;
+    const tab = viewTab();
+    if (!tab && view !== $('ojView')) return;
     if (tab && (view.tagName === 'WEBVIEW' || !tab.loading)) updateBrowserTabLocation(tab, event.url);
     else if (!state.browserTabs.length) updateBrowserAddress(event.url);
     updateBrowserHistoryButtons();
@@ -3338,23 +3262,54 @@ function installWebviewGuards(view = $('ojView')) {
   view.addEventListener('will-frame-navigate', block);
   view.addEventListener('did-navigate', updateVisibleUrl);
   view.addEventListener('did-navigate-in-page', updateVisibleUrl);
+  view.addEventListener('did-finish-load', () => {
+    const tab = viewTab();
+    if (tab && !tab.loading && targetBrowserUrl(view)) tab.loaded = true;
+  });
   view.addEventListener('page-title-updated', event => {
     const tab = state.browserTabs.find(item => item.view === view);
     if (tab && event.title) updateBrowserTabLocation(tab, tab.url, event.title);
   });
   view.addEventListener('did-fail-load', (event) => {
     if (event.errorCode === -3 || event.isMainFrame === false) return;
-    if (state.browserTabs.length) return;
+    const tab = viewTab();
+    if (!tab && view !== $('ojView')) return;
+    if (state.browserTabs.length) {
+      if (tab && !tab.loading) {
+        tab.loaded = false;
+        if (tab === state.activeBrowserTab && browserTabsAvailable()) showError(new Error('标签页加载失败，请刷新重试'));
+      }
+      return;
+    }
     state.contestPageLoaded = false;
     // The loadURL promise owns the in-flight flag. Clearing it here can start
     // another remote login before that same failed navigation has settled.
     scheduleContestPageRetry();
     if (isBrowserExam() && !state.finishedScreenVisible) showBrowserLogin('failed');
   });
+  view.addEventListener('render-process-gone', (event) => {
+    if (event.details?.reason === 'clean-exit') return;
+    const tab = viewTab();
+    if (!tab) return;
+    tab.loaded = false;
+    tab.loading = null;
+    if (tab === state.activeBrowserTab && browserTabsAvailable()) {
+      updateBrowserHistoryButtons();
+      showError(new Error('标签页已停止运行，请刷新重试'));
+    }
+  });
   view.addEventListener('dom-ready', () => {
-    if (isBrowserExam() && state.session?.status === 'IN_EXAM') {
+    if (!view.isConnected) return;
+    const sessionId = state.session?.id;
+    const generation = state.contestLoadGeneration;
+    const tab = state.activeBrowserTab;
+    const page = targetBrowserUrl(view);
+    if (page && tab?.view === view && isBrowserExam() && !state.contestPageLoading && browserTabsAvailable()
+      && new URL(page).origin === new URL(contestWebsiteUrl()).origin && !isElectronHydroPdfStorage(view, page)) {
       void view.executeJavaScript("Boolean(document.querySelector('input[name=\"password\"]'))").then(needsLogin => {
-        if (!needsLogin || state.contestPageLoading || new URL(targetBrowserUrl(view, contestWebsiteUrl())).origin !== new URL(contestWebsiteUrl()).origin) return;
+        if (!needsLogin || !view.isConnected || state.session?.id !== sessionId
+          || generation !== state.contestLoadGeneration || state.activeBrowserTab !== tab
+          || targetBrowserUrl(view) !== page || !browserTabsAvailable()) return;
         resetBrowserLogin();
         resetBrowserTabs();
         openContestHome();
@@ -3540,17 +3495,15 @@ async function startHeartbeat(generation = state.monitoringGeneration) {
   window.proctorDesktopVoice?.start?.();
   clearInterval(state.heartbeatTimer);
   clearInterval(state.mediaStateTimer);
-  clearInterval(state.liveFrameTimer);
   clearInterval(state.reconnectTimer);
   state.reconnectTimer = 0;
   state.heartbeatRetryAt = 0;
   await window.proctorApi.setWindowMode(window.proctorWindowPolicy(state.session).mode);
   if (generation !== state.monitoringGeneration || state.finishedScreenVisible) return;
   startExamConnectionDisplay();
-  state.heartbeatTimer = window.setInterval(() => void heartbeatTick(), 5000);
-  ensureUploadFlushTimer();
+  state.heartbeatTimer = window.setInterval(() => void heartbeatTick(), staggeredClientInterval(5000));
+  ensureAlertFlushTimer();
   state.mediaStateTimer = window.setInterval(() => void refreshMediaState().catch(error => console.warn('[media-state]', errorMessage(error))), 8000);
-  state.liveFrameTimer = 0;
   // Component recovery is independent of the authenticated connection. A
   // damaged/slow capture driver must not prevent the first heartbeat forever.
   void permissionProbe('网络检测恢复', async () => {
@@ -3595,7 +3548,7 @@ async function readMediaState(context) {
     $('testStreamStatus').textContent = result ? result.channels.filter(item => item.channel !== 'MOBILE_CAMERA' || state.requirements?.requireSecondCamera).map(item => `${labels[item.channel]}：${item.ready ? '推流通过' : item.channel === 'DESKTOP_CAMERA' ? '未推流，不影响开考' : item.available ? '等待推流' : '检测暂不可用'}`).join(' · ') : '推流检测暂不可用';
   }
   updateLocalPreviews();
-  // The second device continues uploading its own audit stream, but the
+  // The second device continues publishing its own live stream, but the
   // desktop client deliberately never pulls or renders the MOBILE_CAMERA HLS
   // channel. Only the local screen and computer camera are shown here.
   const recoveryPairCode = state.mobileReconnectPairCode;
@@ -3780,20 +3733,20 @@ function recoverStoppedCaptures() {
   if (!screenCaptureLive() && !state.captureRecoveryBusy && !state.captureRecoveryTimer
     && performance.now() >= state.screenCaptureRetryAt) {
     state.captureRecoveryRetries = 0;
-    scheduleWindowModeCaptureRecovery();
+    scheduleWindowModeCaptureRecovery(1200, state.screenStream);
   }
-  if (state.requirements?.requireFrontCamera && !cameraCaptureLive()
+  if (state.requirements?.requireFrontCamera && !cameraCaptureLive() && !state.cameraRecoveryTimer
     && state.capturePending.camera?.generation !== state.monitoringGeneration) {
     void startOptionalCameraCapture();
   }
 }
 
 async function heartbeatTick() {
-  if (state.loginResetting || state.testDisconnecting || state.heartbeatBusy || !state.session || state.session.status === 'FINISHED' || state.finishedScreenVisible) return;
-  // Local capture and evidence must recover even while every network request
+  if (state.loginResetting || state.testDisconnecting || !state.session || state.session.status === 'FINISHED' || state.finishedScreenVisible) return;
+  // Local capture must recover even while every network request
   // is failing or waiting for its retry deadline.
   recoverStoppedCaptures();
-  if (performance.now() < state.heartbeatRetryAt) return;
+  if (state.heartbeatBusy || performance.now() < state.heartbeatRetryAt) return;
   state.heartbeatBusy = true;
   const generation = state.monitoringGeneration;
   try {
@@ -3803,16 +3756,15 @@ async function heartbeatTick() {
     void flushPendingAlerts();
     if (state.reconnectTimer || state.networkOfflineSince) {
       stopReconnectLoop();
-      warnCandidate('网络已恢复，正在补传断网期间录屏。');
+      warnCandidate('网络已恢复，正在恢复直播连接。');
       $('examStatus').textContent = state.session.startedAt ? '网络已恢复，考试继续进行中' : '网络已恢复，等待确认开始考试';
     }
-    void flushUploadQueue();
   } catch (error) {
     if (generation !== state.monitoringGeneration || state.finishedScreenVisible) return;
     state.reconnectAttempts += 1;
     const delay = Math.min(15_000, 1000 * 2 ** Math.min(state.reconnectAttempts - 1, 4));
     state.heartbeatRetryAt = performance.now() + delay * (0.75 + Math.random() * 0.5);
-    if (!state.networkOfflineSince) void reportAlert('CLIENT_OFFLINE', 4, '客户端网络连接中断', true);
+    if (!state.networkOfflineSince) void reportAlert('CLIENT_OFFLINE', 4, '客户端网络连接中断');
     setOfflineStatus(error);
     startReconnectLoop();
   } finally {
@@ -3838,7 +3790,7 @@ function observeLocalCondition(observed, key, active, severity, now) {
   }
   if (!entry.active) return false;
   // One empty process/DNS sample is commonly enumeration jitter. Heartbeats
-  // retain every current observation, while local offline evidence only opens
+  // retain every current observation, while a local offline alert only opens
   // a new episode after a sustained sequence of healthy scans.
   if (entry.lastHealthyAt === undefined || now < entry.lastHealthyAt || now - entry.lastHealthyAt > 15_000) entry.healthySince = now;
   entry.lastHealthyAt = now;
@@ -3863,10 +3815,10 @@ function observeSecuritySnapshot(snapshot, context) {
     const values = normalizedSecurityList(snapshot[field]);
     const active = values ? values.length > 0 : undefined;
     if (observeLocalCondition(observed, field, active, 4, now)) {
-      // Keep the durable offline alert/evidence path, but only on an actual
+      // Keep the durable offline alert path, but only on an actual
       // scan transition. Heartbeats carry the complete current set and the
       // server merges both paths into the same ongoing incident.
-      void reportAlert(type, 4, `${prefix}${values.join('、')}`, true, { transition: true }).catch(() => {});
+      void reportAlert(type, 4, `${prefix}${values.join('、')}`, { transition: true }).catch(() => {});
     }
   }
   const status = snapshot.networkDomainStatus;
@@ -3874,32 +3826,8 @@ function observeSecuritySnapshot(snapshot, context) {
   const severity = status?.state === 'unavailable' ? 4 : 2;
   if (observeLocalCondition(observed, 'networkMonitor', abnormal, severity, now)) {
     void reportAlert('NETWORK_POLICY', severity,
-      `整机域名检测状态：${status.message}`, false, { key: 'network-monitor', transition: true }).catch(() => {});
+      `整机域名检测状态：${status.message}`, { key: 'network-monitor', transition: true }).catch(() => {});
   }
-}
-
-function refreshReactionClock() {
-  const { id: sessionId } = state.session;
-  const { monitoringGeneration, serverUrl, sessionToken } = state;
-  const scope = `${serverUrl}:${sessionId}:${monitoringGeneration}`;
-  if (state.reactionClockRequest?.scope === scope && state.reactionClockRequest.sessionToken === sessionToken
-    || state.reactionClock?.scope === scope && performance.now() - state.reactionClock.checkedAt < 30_000) return;
-  const request = { scope, sessionToken };
-  state.reactionClockRequest = request;
-  const sent = Date.now();
-  const startedAt = performance.now();
-  void api('/api/client/time').then(clock => {
-    if (state.reactionClockRequest !== request || state.monitoringGeneration !== monitoringGeneration ||
-      state.serverUrl !== serverUrl || state.sessionToken !== sessionToken || state.session?.id !== sessionId ||
-      state.finishedScreenVisible || !state.requirements?.reactionEnabled) return;
-    const checkedAt = performance.now();
-    const elapsed = checkedAt - startedAt;
-    const clockOffsetMs = clock.serverTime - (sent + elapsed / 2);
-    if (Number.isFinite(clockOffsetMs) && elapsed < 2000 && Math.abs(Date.now() - sent - elapsed) < 100) {
-      state.reactionClock = { scope, checkedAt, clockOffsetMs, clockUncertaintyMs: elapsed / 2 };
-    }
-  }).catch(() => { /* Recording marks missing offsets explicitly. */ })
-    .finally(() => { if (state.reactionClockRequest === request) state.reactionClockRequest = null; });
 }
 
 function heartbeatBody(payload, events) {
@@ -4009,12 +3937,13 @@ async function sendHeartbeat() {
   const peripheralScanOk = awaitingPeripheral ? undefined
     : Boolean(peripheralFresh && peripheral.peripheralScanOk === true && peripheral.peripheralsFingerprint);
   if (generation !== state.monitoringGeneration || state.session?.id !== sessionId || state.finishedScreenVisible) return;
-  const screenCaptureOk = !!state.screenStream?.getVideoTracks().some((track) => track.readyState === 'live');
-  const cameraCaptureOk = !!state.cameraStream?.getVideoTracks().some((track) => track.readyState === 'live');
-  // 心跳不仅检查本地轨道，还检查对应 RTMP 管道是否已启动，避免“本地有预览但后台无流”仍显示正常。
-  const screenOk = screenCaptureOk && (state.whipStartingChannels.has('DESKTOP_SCREEN') || state.rtmpStreamingChannels.has('DESKTOP_SCREEN'));
-  const desktopCameraOk = cameraCaptureOk && (state.whipStartingChannels.has('DESKTOP_CAMERA') || state.rtmpStreamingChannels.has('DESKTOP_CAMERA'));
-  // The authenticated heartbeat owns peripheral decisions and recording events.
+  const screenCaptureOk = !!state.screenStream?.getVideoTracks().some((track) => track.readyState === 'live' && !track.muted);
+  const cameraCaptureOk = !!state.cameraStream?.getVideoTracks().some((track) => track.readyState === 'live' && !track.muted);
+  // A pending connection is unknown until WebRTC connects. In particular,
+  // negotiation after an outage must not acknowledge a capture-loss alert.
+  const screenOk = !screenCaptureOk ? false : state.whipStartingChannels.has('DESKTOP_SCREEN') ? undefined : state.rtmpStreamingChannels.has('DESKTOP_SCREEN');
+  const desktopCameraOk = !cameraCaptureOk ? false : state.whipStartingChannels.has('DESKTOP_CAMERA') ? undefined : state.rtmpStreamingChannels.has('DESKTOP_CAMERA');
+  // The authenticated heartbeat owns peripheral decisions.
   // A separate direct alert can race a fingerprint-format migration or a proctor
   // unlock and incorrectly lock the session after the server accepted its state.
 
@@ -4051,16 +3980,9 @@ async function sendHeartbeat() {
   }
   examConnection.connected();
   if (isNovaJudgeExam() && state.session.status !== 'FINISHED') void examNoticeInbox.poll({ serverUrl: state.serverUrl, sessionId });
-  void flushUploadQueue();
 
   if (result.requirements) {
     state.requirements = { ...state.requirements, ...result.requirements };
-    for (const entry of state.recordingBuffers.values()) if (entry.sessionId === sessionId && entry.serverUrl === state.serverUrl) {
-      entry.full = state.requirements.saveFullRecording === true || state.requirements.reactionEnabled === true;
-      const incidents = state.requirements.saveIncidentRecording === true;
-      if (entry.incidents !== incidents || !window.proctorRecordingEnabled(state.requirements)) entry.buffer.clear();
-      entry.incidents = incidents;
-    }
     if (!state.requirements.requireFrontCamera) {
       stopStream(state.cameraStream);
       state.cameraStream = null;
@@ -4069,7 +3991,6 @@ async function sendHeartbeat() {
     updateLocalPreviews();
   }
 
-  for (const event of result.recordingEvents || []) markRecordingEvent(event);
 
   // 掉线重登后心跳会返回新会话并可能签发新桌面端令牌，保存以便后续请求使用
   if (result.desktopSessionToken) {
@@ -4085,7 +4006,6 @@ async function sendHeartbeat() {
     await configureContestBrowser().catch(error => console.warn('[browser-policy]', errorMessage(error)));
     if (generation !== state.monitoringGeneration || state.session?.id !== sessionId || state.finishedScreenVisible) return;
   }
-  if (state.requirements?.reactionEnabled && state.session.status !== 'FINISHED') refreshReactionClock();
   if (accepted && state.session.peripheralsBaselineFingerprint) {
     // Also covers format migrations and an unlock that happened entirely between
     // two heartbeats, without requiring the renderer to observe the locked state.
@@ -4095,8 +4015,8 @@ async function sendHeartbeat() {
     state.testMobileOfflineAt = state.session.miniProgramOfflineAt;
     void ensureMobileReconnectQr(true);
   }
-  if (isBrowserExam() && result.ojLoginRetryId && result.ojLoginRetryId !== state.ojLoginRetryId) {
-    state.ojLoginRetryId = result.ojLoginRetryId;
+  if (isBrowserExam() && Object.hasOwn(result, 'ojLoginRetryId') && (result.ojLoginRetryId || '') !== state.ojLoginRetryId) {
+    state.ojLoginRetryId = result.ojLoginRetryId || '';
     resetBrowserLogin();
     resetBrowserTabs();
     openContestHome();
@@ -4104,15 +4024,9 @@ async function sendHeartbeat() {
   watchScreenControl();
   if (state.session.id !== previousSessionId) {
     state.rtmpStreamingChannels = new Set();
-    state.rtmpFps = {};
-    state.rtmpWriteFailures = {};
-    state.rtmpStreaming = false;
   }
   if (state.session.status !== 'FINISHED') {
     void window.proctorDesktopMicrophone?.acquire?.();
-    startSegmentRecorders();
-  }
-  if (state.session.status !== 'FINISHED') {
     void startRtmpStreams();
   }
   const windowPolicy = window.proctorWindowPolicy(state.session);
@@ -4128,7 +4042,7 @@ async function sendHeartbeat() {
     warnCandidate(state.session.lockdownReason);
   }
   const statusLabel = $('examStatus');
-  const statusText = state.session.status === 'IN_EXAM' ? '考试进行中，监控正常'
+  const statusText = state.session.status === 'IN_EXAM' ? (state.rtmpStreamingChannels.has('DESKTOP_SCREEN') ? '考试进行中，监控正常' : '考试进行中，正在恢复屏幕推流')
     : state.session.status === 'APPROVED' ? '审核通过，等待确认开始考试' : null;
   if (!locked && statusText && statusLabel.textContent !== statusText) statusLabel.textContent = statusText;
   if (state.session.status === 'FINISHED') {
@@ -4141,103 +4055,6 @@ async function sendHeartbeat() {
   if (wasLocked !== locked) {
     state.captureRecoveryRetries = 0;
     scheduleWindowModeCaptureRecovery();
-  }
-}
-
-function recordStream(stream, channel) {
-  if (!window.proctorRecordingEnabled(state.requirements)) return;
-  if (!stream?.active || !state.session?.id || state.finishedScreenVisible) return;
-  if (!window.MediaRecorder) {
-    warnCandidate('当前客户端无法启动录像，请联系监考老师。', 'recording-unavailable');
-    return;
-  }
-  const mimeType = window.proctorRecordingMimeTypes(state.desktopInfo?.os)
-    .find((type) => MediaRecorder.isTypeSupported(type));
-  const sessionId = state.session.id;
-  const key = `${state.serverUrl}:${sessionId}:${channel}`;
-  let entry = state.recordingBuffers.get(key);
-  for (const [previous, value] of state.recordingBuffers) if (value.sessionId !== sessionId || value.serverUrl !== state.serverUrl) { value.buffer.clear(); state.recordingBuffers.delete(previous); }
-  if (!entry) {
-    entry = { sessionId, serverUrl: state.serverUrl, channel, full: state.requirements?.saveFullRecording === true || state.requirements?.reactionEnabled === true, incidents: state.requirements?.saveIncidentRecording === true };
-    entry.buffer = window.createProctorRecordingBuffer({
-      saveFull: () => entry.full,
-      saveIncidents: () => entry.incidents,
-      onSave: async (clip, evidenceOnly) => {
-        await queueUpload(clip.blob, clip.filename, { ...clip.fields, evidenceOnly: String(evidenceOnly) }, clip.context.sessionToken, clip.context.serverUrl);
-        void flushUploadQueue();
-      }
-    });
-    state.recordingBuffers.set(key, entry);
-  }
-  const onError = (error) => {
-    console.error('[recording]', channel, error);
-    if (channel === 'DESKTOP_SCREEN') {
-      warnCandidate('录像保存出现异常，正在重试；请联系监考老师。', `recording-${channel}`);
-      void reportAlert('SCREEN_CAPTURE_LOST', 5, '监考录像编码或保存失败');
-    }
-  };
-  let recording;
-  try {
-    recording = window.createProctorRecordingStream(stream, {
-      width: channel === 'DESKTOP_SCREEN' ? 1920 : 1280, height: channel === 'DESKTOP_SCREEN' ? 1080 : 720,
-      frameRate: captureProfile.recordingFrameRate, onError,
-      reuseCaptureSurface: channel === 'DESKTOP_SCREEN' && captureProfile.nativeWindows7 && Boolean(window.chrome?.webview)
-    });
-  } catch (error) { onError(error); return; }
-  const controller = window.createProctorRecordingController({
-    stream: recording.stream, sourceStream: stream, channel, sessionId,
-    recorderOptions: {
-      ...(mimeType ? { mimeType } : {}),
-      videoBitsPerSecond: channel === 'DESKTOP_SCREEN' ? captureProfile.screenBitrate : captureProfile.cameraBitrate,
-      audioBitsPerSecond: captureProfile.audioBitrate
-    },
-    isActive: () => window.proctorRecordingEnabled(state.requirements) && !state.finishedScreenVisible && state.session?.id === sessionId &&
-      window.proctorCapturePolicy(state.session, state.requirements).channels.includes(channel) &&
-      stream === (channel === 'DESKTOP_SCREEN' ? state.screenStream : state.cameraStream),
-    getContext: () => {
-      const clock = state.reactionClock;
-      const scope = `${state.serverUrl}:${state.session?.id}:${state.monitoringGeneration}`;
-      const fresh = clock?.scope === scope && performance.now() - clock.checkedAt < 60_000;
-      return { sessionToken: state.sessionToken, serverUrl: state.serverUrl,
-        ...(fresh ? { clockOffsetMs: clock.clockOffsetMs, clockUncertaintyMs: clock.clockUncertaintyMs } : {}) };
-    },
-    onSave: async (blob, filename, fields, context) => {
-      await entry.buffer.add({ id: fields.uploadId, startedAt: fields.startedAt, endedAt: fields.endedAt, blob, filename, fields, context });
-    },
-    onError, onStopped: recording.stop
-  });
-  state.mediaRecorders.push(controller);
-}
-
-function markRecordingEvent(event) {
-  if (!state.session?.id || state.requirements?.isPublicTest || state.requirements?.saveIncidentRecording !== true) return;
-  for (const entry of state.recordingBuffers.values()) {
-    if (entry.sessionId === state.session.id && entry.serverUrl === state.serverUrl && entry.channel === event.channel) {
-      trackRecordingSave(entry.buffer.mark(event).catch(error => console.error('[recording-evidence]', error)));
-    }
-  }
-}
-
-function flushRecorders() {
-  state.mediaRecorders.forEach((controller) => controller.flush());
-}
-
-function startSegmentRecorders() {
-  if (!window.proctorRecordingEnabled(state.requirements)) {
-    for (const entry of state.recordingBuffers.values()) { entry.full = false; entry.incidents = false; entry.buffer.clear(); }
-    state.recordingBuffers.clear();
-    void stopRecorders(); return;
-  }
-  const desired = new Map(window.proctorCapturePolicy(state.session, state.requirements).channels.map((channel) => [
-    channel, channel === 'DESKTOP_SCREEN' ? state.screenStream : state.cameraStream
-  ]));
-  state.mediaRecorders = state.mediaRecorders.filter((controller) => {
-    if (!controller.stopped && controller.sessionId === state.session?.id && controller.stream.active && desired.get(controller.channel) === controller.stream) return true;
-    trackRecordingSave(controller.stop());
-    return false;
-  });
-  for (const [channel, stream] of desired) {
-    if (!state.mediaRecorders.some((controller) => controller.channel === channel)) recordStream(stream, channel);
   }
 }
 
@@ -4257,13 +4074,15 @@ function waitForWhipIce(peer, timeoutMs = 1000) {
   });
 }
 
-function waitForWhipConnection(peer, timeoutMs = 15000) {
+function waitForWhipConnection(peer, signal, timeoutMs = 15000) {
+  if (signal.aborted) return Promise.reject(new Error('推流已取消'));
   if (peer.connectionState === 'connected') return Promise.resolve();
   return new Promise((resolve, reject) => {
     const timer = window.setTimeout(() => done(new Error('WebRTC 媒体连接超时')), timeoutMs);
     function cleanup() {
       window.clearTimeout(timer);
       peer.removeEventListener('connectionstatechange', changed);
+      signal.removeEventListener('abort', cancelled);
     }
     function done(error) {
       cleanup();
@@ -4276,12 +4095,11 @@ function waitForWhipConnection(peer, timeoutMs = 15000) {
         done(new Error('WebRTC 媒体连接失败（' + peer.connectionState + '）'));
       }
     }
+    function cancelled() { done(new Error('推流已取消')); }
     peer.addEventListener('connectionstatechange', changed);
+    signal.addEventListener('abort', cancelled, { once: true });
+    changed();
   });
-}
-
-function preferWhipH264(transceiver) {
-  window.proctorPreferH264(transceiver);
 }
 
 function whipEncoding(channel) {
@@ -4313,7 +4131,7 @@ function whipEndpoint(sessionId, channel) {
   return apiUrl('/api/client/whip?sessionId=' + encodeURIComponent(sessionId) + '&channel=' + encodeURIComponent(channel));
 }
 
-async function publishDesktopWhip(channel, stream, attempt) {
+async function publishDesktopWhip(channel, stream, attempt, excludeH264 = false) {
   const peer = new RTCPeerConnection({
     iceServers: [],
     bundlePolicy: 'max-bundle'
@@ -4324,21 +4142,25 @@ async function publishDesktopWhip(channel, stream, attempt) {
     'x-proctor-client': 'desktop', 'x-proctor-session-token': token, authorization: 'Bearer ' + token
   };
   let resourceEndpoint = '';
-  let stopped = false;
-  const stop = async () => {
-    if (stopped) return;
-    stopped = true;
-    peer.close();
-    if (resourceEndpoint) {
+  let peerClosed = false;
+  let resourceClose = null;
+  const stop = () => {
+    if (!peerClosed) { peerClosed = true; peer.close(); }
+    if (!resourceEndpoint) return Promise.resolve();
+    if (!resourceClose) resourceClose = (async () => {
       const abort = new AbortController();
       const timer = window.setTimeout(() => abort.abort(), 5000);
       await fetch(resourceEndpoint, { method: 'DELETE', keepalive: true, headers, signal: abort.signal }).catch(() => {});
       window.clearTimeout(timer);
-    }
+    })();
+    return resourceClose;
   };
   const abort = () => { void stop(); };
   attempt.abort.signal.addEventListener('abort', abort, { once: true });
-  const timeout = window.setTimeout(() => attempt.abort.abort(), 20000);
+  const timeout = window.setTimeout(() => {
+    attempt.connectTimedOut = true;
+    attempt.abort.abort();
+  }, 20000);
   try {
   if (attempt.abort.signal.aborted) throw new Error('推流已取消');
   const track = stream?.getVideoTracks?.()[0];
@@ -4348,15 +4170,25 @@ async function publishDesktopWhip(channel, stream, attempt) {
     direction: 'sendonly', streams: [stream],
     sendEncodings: [whipEncoding(channel)]
   });
-  preferWhipH264(transceiver);
+  window.proctorPreferRecordableVideo(transceiver, excludeH264);
   await configureWhipSender(transceiver.sender, channel);
   for (const audio of stream.getAudioTracks?.() || []) {
     if (audio.readyState !== 'live') continue;
     peer.addTransceiver(audio, { direction: 'sendonly', streams: [stream], sendEncodings: [{ maxBitrate: captureProfile.audioBitrate }] });
   }
 
-  const offer = await peer.createOffer();
-  await peer.setLocalDescription(offer);
+  try {
+    const offer = await peer.createOffer();
+    await peer.setLocalDescription(offer);
+  } catch (error) {
+    if (!excludeH264 && !attempt.abort.signal.aborted && window.proctorHasRecordableFallback() &&
+        /(?:codec|local (?:offer|video) description|video description (?:recv|send) parameters)/i.test(error.message)) {
+      await stop();
+      window.clearTimeout(timeout);
+      return publishDesktopWhip(channel, stream, attempt, true);
+    }
+    throw error;
+  }
   await waitForWhipIce(peer);
   const localSdp = peer.localDescription?.sdp;
   if (!localSdp) {
@@ -4384,12 +4216,11 @@ async function publishDesktopWhip(channel, stream, attempt) {
   }
   const answer = await response.text();
   await peer.setRemoteDescription({ type: 'answer', sdp: answer });
-  await waitForWhipConnection(peer);
+  await waitForWhipConnection(peer, attempt.abort.signal);
   if (attempt.abort.signal.aborted) throw new Error('推流已取消');
   return { peer, stream, stop };
   } catch (error) {
     // Remove a late-created resource even if cancellation already closed the peer.
-    stopped = false;
     await stop();
     throw error;
   } finally {
@@ -4407,32 +4238,83 @@ function clearWhipReconnect(channel) {
 function scheduleWhipReconnect(channel) {
   const policy = window.proctorCapturePolicy(state.session, state.requirements);
   if (!policy.channels.includes(channel) || state.whipReconnectTimers.has(channel)) return;
+  const sessionId = state.session.id;
+  const generation = state.monitoringGeneration;
+  const attempts = state.whipReconnectAttempts.get(channel) || 0;
+  const delay = Math.min(20000, 4000 * 2 ** attempts);
+  state.whipReconnectAttempts.set(channel, Math.min(attempts + 1, 3));
   const timer = window.setTimeout(() => {
+    if (state.whipReconnectTimers.get(channel) !== timer) return;
     state.whipReconnectTimers.delete(channel);
-    void startRtmpStreams();
-  }, 2500);
+    if (state.session?.id === sessionId && state.rtmpStreamingSessionId === sessionId && state.monitoringGeneration === generation) void startRtmpStreams();
+  }, delay * (0.5 + Math.random() * 0.5));
   state.whipReconnectTimers.set(channel, timer);
 }
 
 function setWhipChannelStatus(channel, connected) {
-  if (connected) state.rtmpStreamingChannels.add(channel);
-  else state.rtmpStreamingChannels.delete(channel);
-  state.rtmpStreaming = state.rtmpStreamingChannels.size > 0;
-  const status = connected ? 'WebRTC 直播中 · 1080p/30fps' : 'WebRTC 正在重连';
-  setPreviewStatus(channel === 'DESKTOP_SCREEN' ? 'screenPreviewStatus' : 'cameraPreviewStatus', status);
+  if (connected) {
+    state.whipReconnectAttempts.delete(channel);
+    state.rtmpStreamingChannels.add(channel);
+  } else state.rtmpStreamingChannels.delete(channel);
+  updateCapturePreviewStatus(channel, channel === 'DESKTOP_SCREEN' ? screenCaptureLive() : cameraCaptureLive());
+}
+
+function clearWhipDisconnectTimer(publisher) {
+  if (publisher.disconnectTimer) window.clearTimeout(publisher.disconnectTimer);
+  publisher.disconnectTimer = 0;
 }
 
 async function stopWhipChannel(channel) {
+  const sessionId = state.rtmpStreamingSessionId;
+  const generation = state.monitoringGeneration;
   clearWhipReconnect(channel);
+  state.whipReconnectAttempts.delete(channel);
   const attempt = state.whipAttempts.get(channel);
   state.whipAttempts.delete(channel);
   state.whipStartingChannels.delete(channel);
   attempt?.abort.abort();
   const publisher = state.whipPublishers.get(channel);
   state.whipPublishers.delete(channel);
-  state.rtmpStreamingChannels.delete(channel);
-  state.rtmpStreaming = state.rtmpStreamingChannels.size > 0;
-  if (publisher) await publisher.stop().catch(() => {});
+  setWhipChannelStatus(channel, false);
+
+  const previous = state.whipRetirements.get(channel);
+  if (!publisher && !attempt?.done) return previous;
+  if (publisher) clearWhipDisconnectTimer(publisher);
+  const retirement = Promise.allSettled([previous, attempt?.done, publisher?.stop()]);
+  state.whipRetirements.set(channel, retirement);
+  await retirement;
+  if (state.whipRetirements.get(channel) !== retirement) return;
+  state.whipRetirements.delete(channel);
+  if (state.session?.id === sessionId && state.rtmpStreamingSessionId === sessionId && state.monitoringGeneration === generation) void startRtmpStreams();
+}
+
+function watchWhipConnection(channel, publisher) {
+  const reconnect = () => {
+    if (state.whipPublishers.get(channel) !== publisher) return;
+    void stopWhipChannel(channel);
+    scheduleWhipReconnect(channel);
+    setWhipChannelStatus(channel, false);
+  };
+  const changed = () => {
+    if (state.whipPublishers.get(channel) !== publisher) return;
+    const connectionState = publisher.peer.connectionState;
+    if (connectionState === 'connected') {
+      clearWhipDisconnectTimer(publisher);
+      setWhipChannelStatus(channel, true);
+    } else if (connectionState === 'failed' || connectionState === 'closed') {
+      reconnect();
+    } else if (!publisher.disconnectTimer) {
+      // Chrome can stay disconnected without progressing to failed. Give ICE
+      // a short chance to recover before replacing this WHIP session.
+      publisher.disconnectTimer = window.setTimeout(() => {
+        publisher.disconnectTimer = 0;
+        if (publisher.peer.connectionState !== 'connected') reconnect();
+      }, 4000);
+      setWhipChannelStatus(channel, false);
+    }
+  };
+  publisher.peer.addEventListener('connectionstatechange', changed);
+  changed();
 }
 
 async function startWhipChannel(channel, stream, attempt) {
@@ -4440,108 +4322,74 @@ async function startWhipChannel(channel, stream, attempt) {
   try {
     const publisher = await publishDesktopWhip(channel, stream, attempt);
     if (state.whipAttempts.get(channel) !== attempt || state.finishedScreenVisible || state.session?.id !== attempt.sessionId ||
+        state.monitoringGeneration !== attempt.generation ||
+        stream !== (channel === 'DESKTOP_SCREEN' ? state.screenStream : state.cameraStream) ||
         !window.proctorCapturePolicy(state.session, state.requirements).channels.includes(channel)) {
       await publisher.stop();
       return;
     }
     state.whipPublishers.set(channel, publisher);
-    setWhipChannelStatus(channel, true);
-    publisher.peer.addEventListener('connectionstatechange', () => {
-      if (state.whipPublishers.get(channel) !== publisher) return;
-      const connectionState = publisher.peer.connectionState;
-      if (connectionState === 'connected') {
-        setWhipChannelStatus(channel, true);
-      } else if (connectionState === 'failed' || connectionState === 'closed') {
-        state.whipPublishers.delete(channel);
-        void publisher.stop();
-        setWhipChannelStatus(channel, false);
-        scheduleWhipReconnect(channel);
-      }
-    });
+    watchWhipConnection(channel, publisher);
   } catch (error) {
-    if (state.whipAttempts.get(channel) !== attempt || attempt.abort.signal.aborted || state.finishedScreenVisible) return;
-    console.warn('[webrtc:' + channel + ']', errorMessage(error));
-    setWhipChannelStatus(channel, false);
+    if (state.whipAttempts.get(channel) !== attempt || state.session?.id !== attempt.sessionId || state.monitoringGeneration !== attempt.generation ||
+        (attempt.abort.signal.aborted && !attempt.connectTimedOut) || state.finishedScreenVisible) return;
+    console.warn('[webrtc:' + channel + ']', attempt.connectTimedOut ? 'WebRTC 媒体连接超时' : errorMessage(error));
     scheduleWhipReconnect(channel);
+    setWhipChannelStatus(channel, false);
   }
 }
 
 async function startRtmpStreams() {
-  if (!state.session?.id || state.session.status === 'FINISHED' || state.finishedScreenVisible || state.captureRecoveryBusy) return;
+  if (!state.session?.id || state.session.status === 'FINISHED' || state.finishedScreenVisible) return;
   if (state.rtmpStreamingSessionId !== state.session.id) {
     void stopWhipPublishers();
     state.rtmpStreamingSessionId = state.session.id;
   }
 
   const available = new Map([
-    ['DESKTOP_SCREEN', screenCaptureLive() ? state.screenStream : null],
-    ['DESKTOP_CAMERA', state.requirements?.requireFrontCamera && cameraCaptureLive() ? state.cameraStream : null]
+    ['DESKTOP_CAMERA', state.requirements?.requireFrontCamera ? state.cameraStream : null]
   ]);
-  for (const [channel, publisher] of state.whipPublishers) {
-    if (available.get(channel) !== publisher.stream) void stopWhipChannel(channel);
+  if (!state.captureRecoveryBusy) available.set('DESKTOP_SCREEN', state.screenStream);
+  for (const [channel, stream] of available) {
+    const existing = state.whipPublishers.get(channel) || state.whipAttempts.get(channel);
+    // Mute can be transient during fullscreen changes. Keep the existing
+    // connection until the recovery code has a verified replacement stream.
+    if (existing && stream !== existing.stream) void stopWhipChannel(channel);
   }
   const pending = [...available.entries()].filter(
-    ([channel, stream]) => stream && !state.whipPublishers.has(channel) && !state.whipStartingChannels.has(channel)
+    ([channel, stream]) => stream && (channel === 'DESKTOP_SCREEN' ? screenCaptureLive() : cameraCaptureLive())
+      && !state.whipPublishers.has(channel) && !state.whipStartingChannels.has(channel)
+      && !state.whipReconnectTimers.has(channel) && !state.whipRetirements.has(channel)
   );
   if (!pending.length) return;
 
   const sessionId = state.session.id;
+  const generation = state.monitoringGeneration;
   pending.forEach(([channel]) => state.whipStartingChannels.add(channel));
   await Promise.allSettled(
-    pending.map(async ([channel, stream]) => {
-      const attempt = { sessionId, sessionToken: state.sessionToken, abort: new AbortController() };
+    pending.map(([channel, stream]) => {
+      const attempt = { sessionId, generation, sessionToken: state.sessionToken, stream, abort: new AbortController(), done: null };
       state.whipAttempts.set(channel, attempt);
-      try {
-        await startWhipChannel(channel, stream, attempt);
-      } finally {
+      updateCapturePreviewStatus(channel, true);
+      attempt.done = startWhipChannel(channel, stream, attempt).finally(() => {
         if (state.whipAttempts.get(channel) === attempt) {
           state.whipAttempts.delete(channel);
           state.whipStartingChannels.delete(channel);
         }
-      }
+      });
+      return attempt.done;
     })
   );
 }
 
 async function stopWhipPublishers() {
-  state.whipReconnectTimers.forEach((timer) => window.clearTimeout(timer));
-  state.whipReconnectTimers.clear();
-  state.whipStartingChannels.clear();
-  state.whipAttempts.forEach((attempt) => attempt.abort.abort());
-  state.whipAttempts.clear();
-  const publishers = [...state.whipPublishers.values()];
-  state.whipPublishers.clear();
-  state.rtmpStreamingChannels = new Set();
-  state.rtmpStreaming = false;
-  await Promise.all(publishers.map((publisher) => publisher.stop().catch(() => {})));
+  await Promise.all(['DESKTOP_SCREEN', 'DESKTOP_CAMERA'].map(stopWhipChannel));
 }
 
 async function stopRtmpStreams() {
   const stopped = stopWhipPublishers();
   state.rtmpStreamingSessionId = '';
-  state.rtmpFps = {};
-  state.rtmpWriteFailures = {};
   await stopped;
-}
-
-function stopRecorders() {
-  const buffers = [...state.recordingBuffers.entries()];
-  const pending = state.mediaRecorders.map((controller) => trackRecordingSave(controller.stop()));
-  state.mediaRecorders = [];
-  return Promise.allSettled(pending).then(() => {
-    if (!state.session || state.session.status === 'FINISHED') {
-      for (const [key, entry] of buffers) if (state.recordingBuffers.get(key) === entry) {
-        entry.buffer.clear();
-        state.recordingBuffers.delete(key);
-      }
-    }
-  });
-}
-
-function trackRecordingSave(promise) {
-  state.recordingSaves.add(promise);
-  void promise.then(() => state.recordingSaves.delete(promise), () => state.recordingSaves.delete(promise));
-  return promise;
 }
 
 function stopMonitoringTimers() {
@@ -4550,19 +4398,18 @@ function stopMonitoringTimers() {
   stopExamConnectionDisplay();
   state.monitoringGeneration += 1;
   window.clearTimeout(state.captureRecoveryTimer);
+  window.clearTimeout(state.cameraRecoveryTimer);
   state.captureRecoveryTimer = 0;
+  state.cameraRecoveryTimer = 0;
   state.captureRecoveryRetries = 0;
-  evidenceFlushTimers.forEach((timer) => window.clearTimeout(timer));
-  evidenceFlushTimers.clear();
+  state.screenCaptureRetryAt = 0;
+  state.cameraCaptureRetryAt = 0;
   void window.proctorApi.stopNetworkDomainMonitor();
   clearInterval(state.heartbeatTimer);
   clearInterval(state.mediaStateTimer);
-  clearInterval(state.liveFrameTimer);
   state.heartbeatTimer = 0;
-  // Final chunks arrive asynchronously after stop(); keep draining saved evidence.
-  ensureUploadFlushTimer();
+  ensureAlertFlushTimer();
   state.mediaStateTimer = 0;
-  state.liveFrameTimer = 0;
   state.monitoringSessionId = '';
   state.monitoringStarting = false;
   resetMobileReconnectQr();
@@ -4577,8 +4424,6 @@ function stopMonitoringTimers() {
 
 window.addEventListener('online', () => {
   state.heartbeatRetryAt = 0;
-  state.uploadFlushRetryAt = 0;
-  void flushUploadQueue();
   void flushPendingAlerts();
   void heartbeatTick();
   if (!state.session && !state.loginResetting) void checkServerConnection().catch(() => {});
@@ -4593,25 +4438,13 @@ window.addEventListener('offline', () => {
 $('networkReconnectNow').addEventListener('click', () => { state.heartbeatRetryAt = 0; void heartbeatTick(); });
 $('networkWarningDismiss').addEventListener('click', () => examConnection.dismiss());
 
-window.addEventListener('beforeunload', (event) => {
-  if (state.mediaRecorders.some((controller) => !controller.stopped)) {
-    void stopRecorders();
-    stopMonitoringTimers();
-  }
-  if (!state.recordingSaves.size && !state.uploadFallback.size) return;
-  // Native close and macOS Quit must obey the same final-chunk rule as Exit.
-  event.preventDefault();
-  event.returnValue = false;
-  warnCandidate('最后的录像片段仍在保存，请稍候再退出客户端。', 'recording-close');
-});
-
 window.addEventListener('blur', async () => {
   if (permissionRefreshOnFocus && !state.session) permissionWindowBlurred = true;
   if (!state.session || state.session.status === 'FINISHED') return;
   // The main process intentionally focuses its broadcast window. That focus
   // change must not be reported as a candidate switching away from the exam.
   if (await window.proctorApi.isScreenControlDisplaying().catch(() => false)) return;
-  await reportAlert('SCREEN_SWITCH', 4, '客户端窗口失去焦点，疑似切屏', true);
+  await reportAlert('SCREEN_SWITCH', 4, '客户端窗口失去焦点，疑似切屏');
 });
 
 const performPermissionAction = window.createPermissionActions({
@@ -4725,12 +4558,23 @@ $('clientUpdateRetry').addEventListener('click', () => void ensureLatestClient('
 $('clientUpdateExit').addEventListener('click', () => void window.proctorApi.quitApp().catch(showError));
 document.addEventListener('dragover', (event) => event.preventDefault());
 document.addEventListener('drop', (event) => event.preventDefault());
-void (async () => {
+async function initializeDesktopRenderer(launch, reportReady) {
   window.proctorApi.onNovaJudgeSubmitStatus?.(renderNovaJudgeSubmit);
-  await window.proctorApi.getNovaJudgeSubmitStatus?.().then(renderNovaJudgeSubmit);
+  void window.proctorApi.getNovaJudgeSubmitStatus?.().then(renderNovaJudgeSubmit).catch(error => {
+    console.warn('[desktop-init] submission status unavailable', errorMessage(error));
+  });
   state.desktopInfo = await window.proctorApi.getDesktopInfo();
   configureCaptureProfile(state.desktopInfo.os);
   const saved = await window.proctorApi.getRendererRecovery?.();
+  if (saved) {
+    setOnly('waitingPanel');
+    $('waitingHint').textContent = '正在恢复考试，请稍等…';
+    $('app').inert = true;
+  }
+  // Local entry points and the correct initial panel are ready. A slow
+  // connection or version check must not be mistaken for a dead renderer.
+  await window.proctorApi.rendererReady?.(launch);
+  reportReady();
   if (saved) {
     const recoveryVersion = state.loginContextVersion;
     // Keep retrying the SAME backend/session during a temporary network outage.
@@ -4755,7 +4599,19 @@ void (async () => {
   window.proctorApi.onClientUpdate(renderClientUpdate);
   await ensureLatestClient('startup');
   await refreshPermissionStatus().then(() => updateSetupButtons()).catch(() => {});
-})();
+}
+
+function launchDesktopRenderer() {
+  const launch = new URLSearchParams(window.location?.search || '').get('launch') || '';
+  let ready = false;
+  void initializeDesktopRenderer(launch, () => { ready = true; }).catch(error => {
+    console.error('[desktop-init]', errorMessage(error));
+    if (!ready) void window.proctorApi?.rendererStartFailed?.(launch).catch(() => {});
+    else showError(error, '客户端初始化未完成，请重试连接或联系监考老师');
+  });
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', launchDesktopRenderer, { once: true });
+else queueMicrotask(launchDesktopRenderer);
 $('permissionBtn').addEventListener('click', () => void runWithButtonBusy('permissionBtn', '检测中...', detectMedia));
 $('submitCliRetry').addEventListener('click', () => void window.proctorApi.retryNovaJudgeSubmit());
 $('permissionStatusBtn').addEventListener('click', async () => {
@@ -4843,6 +4699,10 @@ $('monitorPreviewRestore').addEventListener('click', () => {
   restoreMonitorPreview();
 });
 $('browserRefreshBtn').addEventListener('click', refreshContestPage);
+$('browserSavePdfBtn').addEventListener('click', () => {
+  const guestId = activeExamBrowserGuestId();
+  if (guestId) void window.proctorApi.saveExamBrowserPdf?.(guestId).catch(showError);
+});
 $('examNoticeConfirm').addEventListener('click', () => void examNoticeInbox.confirm());
 $('browserBackBtn').addEventListener('click', () => navigateContestHistory('back'));
 $('browserForwardBtn').addEventListener('click', () => navigateContestHistory('forward'));
@@ -4873,11 +4733,8 @@ $('finishConfirmSubmit').addEventListener('click', () => void confirmFinishExam(
 }));
 $('exitExamBtn').addEventListener('click', async () => {
   $('exitExamBtn').disabled = true;
-  $('exitExamBtn').textContent = '正在保存录像…';
+  $('exitExamBtn').textContent = '正在退出…';
   try {
-    await stopRecorders();
-    await Promise.allSettled([...state.recordingSaves]);
-    if (state.uploadFallback.size) throw new Error('录像尚未保存到本地磁盘，请等待上传完成后再退出');
     await window.proctorApi.setWindowMode('exit');
   } catch (error) {
     $('exitExamBtn').disabled = false;
@@ -4899,7 +4756,6 @@ async function testDesktopDisconnect() {
   stopMonitoringTimers();
   try {
     const pair = await api('/api/client/test-disconnect', { method: 'POST', body: JSON.stringify({ sessionId: session.id, deviceId: state.desktopInfo.deviceId, side: 'DESKTOP' }) });
-    await stopRecorders();
     await stopRtmpStreams();
     await window.proctorApi.stopRtmpStreams().catch(() => {});
     await window.proctorApi.stopRtmpPipes().catch(() => {});

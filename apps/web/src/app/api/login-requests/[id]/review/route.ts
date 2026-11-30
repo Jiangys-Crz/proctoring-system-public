@@ -20,30 +20,30 @@ const ReviewSchema = z.object({
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
   try {
     const user = await requireUser(request);
+    const reviewedByName = user.realName || user.nickname || user.username || user.numberId || user.id;
     const { id } = await context.params;
     const input = await parseBody(request, ReviewSchema);
     const loginRequest = await prisma.loginRequest.findUnique({
-      where: { id },
-      include: {
-        candidate: true,
-        exam: true,
-        clientSessions: { orderBy: { createdAt: 'desc' }, take: 1 },
-        pairingSessions: { orderBy: { createdAt: 'desc' }, take: 1 }
-      }
+      where: { id }, select: { candidateId: true, examId: true, status: true },
     });
     if (!loginRequest) return fail('登录请求不存在', 404);
     if (!(await canAccessCandidate(user, loginRequest.candidateId))) return fail('无权审核该考生', 403);
+    if (loginRequest.status !== 'REQUESTING') return fail('登录请求已处理或客户端会话已注销，请重新登录', 409);
 
-    const boundSession = loginRequest.clientSessions[0];
+    const boundSession = await prisma.clientSession.findFirst({ where: { loginRequestId: id },
+      orderBy: { createdAt: 'desc' }, select: { id: true, isHistoricalCopy: true } });
     if (!boundSession) return fail('登录请求没有有效客户端会话，请重新登录', 409);
     const requirePending = async (tx: Prisma.TransactionClient) => {
-      await tx.$queryRaw`SELECT id FROM ClientSession WHERE id = ${boundSession.id} FOR UPDATE`;
+      // withSessionWrite already took the session row lock.
       await tx.$queryRaw`SELECT id FROM Candidate WHERE id = ${loginRequest.candidateId} FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM LoginRequest WHERE id = ${id} FOR UPDATE`;
-      const [current, session] = await Promise.all([
-        tx.loginRequest.findUnique({ where: { id } }), tx.clientSession.findUnique({ where: { id: boundSession.id }, include: { candidate: true, exam: true } })
-      ]);
-      if (!current || current.status !== 'REQUESTING' || !session || session.revokedAt || (session.status !== 'WAITING_REVIEW' && !(session.status === 'LOCKED' && session.lockdown && !session.approvedAt)) || session.candidate.status === 'FINISHED' || effectiveEnd(session.exam, session.candidate.startedAt || session.startedAt) <= new Date()) throw new LoginFlowError('登录请求已处理或客户端会话已注销，请重新登录', 409);
+      const current = await tx.loginRequest.findUnique({ where: { id }, select: { status: true } });
+      if (current?.status !== 'REQUESTING') throw new LoginFlowError('登录请求已处理或客户端会话已注销，请重新登录', 409);
+      const session = await tx.clientSession.findUnique({ where: { id: boundSession.id }, include: {
+        candidate: { select: { startedAt: true, status: true, abnormal: true } },
+        exam: { select: { startAt: true, latestStartAt: true, endAt: true, contestRule: true, durationMinutes: true, flexible: true } },
+      } });
+      if (!session || session.revokedAt || (session.status !== 'WAITING_REVIEW' && !(session.status === 'LOCKED' && session.lockdown && !session.approvedAt)) || session.candidate.status === 'FINISHED' || effectiveEnd(session.exam, session.candidate.startedAt || session.startedAt) <= new Date()) throw new LoginFlowError('登录请求已处理或客户端会话已注销，请重新登录', 409);
       return session;
     };
 
@@ -57,10 +57,12 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
             status: 'REJECTED',
             rejectReason: input.reason || '监考老师未通过登录审核',
             reviewedById: user.id,
+            reviewedByName,
+            reviewMode: 'MANUAL',
             reviewedAt: new Date()
           }
         });
-        await tx.candidate.update({
+        await tx.candidate.updateMany({
           where: { id: loginRequest.candidateId },
           data: { status: 'REJECTED' }
         });
@@ -69,40 +71,44 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
           data: { status: 'FINISHED', endedAt: new Date(), revokedAt: new Date(), desktopTokenHash: null, miniProgramTokenHash: null, lockdown: false, lockdownReason: null }
         });
         return { updated, sessionIds: linked.map(item => item.id) };
-      });
+      }, { signal: request.signal });
       await stopTerminalSessionMedia(rejected.sessionIds);
       return ok(rejected.updated);
     }
 
-    const pairing = loginRequest.pairingSessions[0];
-    if (!pairing && !boundSession.isHistoricalCopy) return fail('该登录请求没有绑定电脑客户端，请重新扫码提交', 400);
+    if (!boundSession.isHistoricalCopy && !await prisma.pairingSession.findFirst({ where: { loginRequestId: id }, select: { id: true } })) {
+      return fail('该登录请求没有绑定电脑客户端，请重新扫码提交', 400);
+    }
 
     const storage = await getStorageSettings();
     const verifiedFiles = await assertReviewMaterials(prisma, id, loginRequest.candidateId, loginRequest.examId, storage);
     const approved = await withSessionWrite(boundSession.id, async (tx) => {
       const pendingSession = await requirePending(tx);
       await assertReviewMaterials(tx, id, loginRequest.candidateId, loginRequest.examId, storage, verifiedFiles);
-      const firstStartedAt = pendingSession.candidate.startedAt || pendingSession.startedAt;
-      const sessionStatus = pendingSession.lockdown ? 'LOCKED' : firstStartedAt ? 'IN_EXAM' : 'APPROVED';
+      const { candidate, exam: _exam, ...session } = pendingSession;
+      const firstStartedAt = candidate.startedAt || session.startedAt;
+      const sessionStatus = session.lockdown ? 'LOCKED' : firstStartedAt ? 'IN_EXAM' : 'APPROVED';
+      const now = new Date();
       const updated = await tx.loginRequest.update({
         where: { id },
         data: {
           status: 'APPROVED',
           reviewedById: user.id,
-          reviewedAt: new Date()
+          reviewedByName,
+          reviewMode: 'MANUAL',
+          reviewedAt: now
         }
       });
       // Heartbeats/recovery may already have updated device bindings and USB
       // fingerprints while waiting for review. Approval must preserve them.
-      const session = await tx.clientSession.update({ where: { id: boundSession.id }, data: {
-        status: sessionStatus, approvedAt: new Date(), startedAt: firstStartedAt, endedAt: null
-      } });
-      await tx.candidate.update({
+      const data = { status: sessionStatus, approvedAt: now, startedAt: firstStartedAt, endedAt: null, updatedAt: now } as const;
+      await tx.clientSession.updateMany({ where: { id: boundSession.id }, data });
+      await tx.candidate.updateMany({
         where: { id: loginRequest.candidateId },
-        data: { status: pendingSession.lockdown || pendingSession.candidate.abnormal ? 'ONLINE_ABNORMAL' : firstStartedAt ? 'ONLINE_NORMAL' : 'APPROVED' }
+        data: { status: session.lockdown || candidate.abnormal ? 'ONLINE_ABNORMAL' : firstStartedAt ? 'ONLINE_NORMAL' : 'APPROVED' }
       });
-      return { updated, session };
-    });
+      return { updated, session: { ...session, ...data } };
+    }, { signal: request.signal });
 
     return ok({ updated: approved.updated, session: publicClientSession(approved.session) });
   } catch (error) {

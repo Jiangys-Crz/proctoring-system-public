@@ -40,7 +40,6 @@ const HydroBaseUrlSchema = z.string().trim().url().refine((value) => {
 export const HydroSettingsSchema = z.object({
   baseUrl: HydroBaseUrlSchema.default(process.env.HYDRO_PROCTOR_PUBLIC_URL || 'http://localhost'),
   apiKey: z.string().default(process.env.HYDRO_PROCTOR_API_KEY || ''),
-  problemDomainId: z.string().trim().min(1).max(100).regex(/^[^\s/\\?#\0]+$/, '题库域 ID 不能包含空白或路径字符').default(process.env.HYDRO_PROCTOR_PROBLEM_DOMAIN || 'Problems')
 });
 
 export type HydroSettings = z.infer<typeof HydroSettingsSchema>;
@@ -62,7 +61,6 @@ export const defaultExternalLoginSettings: ExternalLoginSettings = {
 export const defaultHydroSettings: HydroSettings = {
   baseUrl: process.env.HYDRO_PROCTOR_PUBLIC_URL || 'http://localhost',
   apiKey: process.env.HYDRO_PROCTOR_API_KEY || '',
-  problemDomainId: process.env.HYDRO_PROCTOR_PROBLEM_DOMAIN || 'Problems'
 };
 
 const storageCache = createSettingCache<StorageSettings>();

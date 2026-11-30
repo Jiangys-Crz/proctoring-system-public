@@ -10,6 +10,7 @@ import { MonitorAlertState, monitoredCondition } from '@/lib/monitor-alert-state
 import { withSessionWrite, SessionWriteQueueError } from '@/lib/session-write';
 import { revokedClientSessionResponse } from '@/lib/client-session-response';
 import { effectiveEnd } from '@/lib/contest-rules';
+import { liveAlertEvidencePath } from '@/lib/recording-policy';
 
 const InputSchema = AlertCreateSchema.extend({
   sessionId: z.string().min(1).max(191),
@@ -71,9 +72,9 @@ export async function POST(request: Request) {
         || occurredAt > endedAt || receivedAt >= endedAt && (!input.occurredAt || receivedAt.getTime() - endedAt.getTime() > 30 * 60_000)) {
         throw new AlertSessionError('考试会话已结束，不能继续上报告警', 409);
       }
-      if (input.evidencePath && !await tx.mediaSegment.findFirst({ where: { sessionId: current.id, deletedAt: null, objectPath: input.evidencePath }, select: { id: true } })) {
-        throw new AlertSessionError('录像证据不属于当前会话', 403);
-      }
+      const evidenceOptions = { sessionId: current.id, channel: preferredChannel, occurredAt, now: receivedAt } as const;
+      const evidencePath = input.evidencePath ? await liveAlertEvidencePath(tx, { ...evidenceOptions, objectPath: input.evidencePath }) : undefined;
+      if (input.evidencePath && !evidencePath) throw new AlertSessionError('录像证据不属于当前会话的直播录像', 403);
       const monitorState = new MonitorAlertState(current.monitoringAlertState);
       const condition = monitoredCondition(input.type, input.message);
       const id = `${mobileSide ? 'mobile' : 'desktop'}_alert_${createHash('sha256').update(`${session.id}:${input.type}:${input.eventId || randomUUID()}`).digest('hex')}`;
@@ -83,13 +84,9 @@ export async function POST(request: Request) {
         // Old desktop direct reports defaulted to 3 while the same heartbeat
         // condition used 4. Normalize that baseline, retaining real escalation.
         severity: condition ? Math.max(input.severity, input.type === 'VIRTUAL_MACHINE' ? 3 : 4) : input.severity,
-        message: input.message, evidencePath: input.evidencePath, createdAt: occurredAt
+        message: input.message, evidencePath, createdAt: occurredAt
       };
-      const evidence = async () => (await tx.mediaSegment.findFirst({
-        where: { sessionId: session.id, deletedAt: null, channel: preferredChannel,
-          startedAt: { gte: new Date(occurredAt.getTime() - 30_000), lte: occurredAt } },
-        orderBy: { startedAt: 'desc' }, select: { objectPath: true }
-      }))?.objectPath;
+      const evidence = () => liveAlertEvidencePath(tx, evidenceOptions);
       const result = condition
         ? await monitorState.report(tx, data, { now: receivedAt, ...(input.eventId ? { eventId: id } : {}),
             ...(input.occurredAt ? { occurredAt } : {}), evidence, returnDuplicate: true })

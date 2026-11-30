@@ -38,8 +38,15 @@ webrtcLocalTCPAddress: :8189
 pathDefaults:
   source: publisher
   overridePublisher: true
-  # Clients upload the sole evidence copy; live remuxing must not record again.
+  # The app enables the native recorder on authorized exam paths only.
   record: false
+  recordPath: /live-recordings/%path/000/%Y-%m-%d_%H-%M-%S-%f
+  recordFormat: fmp4
+  recordPartDuration: 1s
+  recordSegmentDuration: 10s
+  recordDeleteAfter: 0s
+  runOnRecordSegmentCreate: /bin/busybox sh /record-segment.sh create
+  runOnRecordSegmentComplete: /bin/busybox sh /record-segment.sh complete
 
 paths:
   '~^relay/[A-Za-z0-9_-]{1,64}$':

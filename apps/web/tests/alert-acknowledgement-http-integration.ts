@@ -25,7 +25,7 @@ try {
   cookie = `cwnupaa_proctor_session=${createSessionToken(user)}`;
   const now = new Date();
   examId = (await prisma.exam.create({ data: {
-    createdById: userId, examCode: String(randomInt(1_000_000_000, 10_000_000_000)), name: marker,
+    createdById: userId, administrators: { create: { userId } }, examCode: String(randomInt(1_000_000_000, 10_000_000_000)), name: marker,
     startAt: new Date(+now - 600_000), latestStartAt: now, endAt: new Date(+now + 3_600_000), durationMinutes: 60,
     platform: 'HYDRO', platformBaseUrl: 'http://127.0.0.1:1', platformContestId: marker,
     contestType: 'INDIVIDUAL', rules: 'QA only', requireFrontCamera: false, requireMiniProgram: false

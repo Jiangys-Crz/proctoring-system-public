@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { mkdtemp, readdir, rm, truncate } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,15 +33,29 @@ async function fixture(t: any, admin = true) {
   process.env.DESKTOP_RELEASE_DIR = root;
   t.after(async () => { if (oldRoot) process.env.DESKTOP_RELEASE_DIR = oldRoot; else delete process.env.DESKTOP_RELEASE_DIR; await rm(root, { recursive: true, force: true }); });
   const rows = new Map<string, any>();
+  const reservations = new Map<string, bigint>();
+  const queued: string[] = [];
+  function matches(key: string, where: any): boolean {
+    if (where.OR) return where.OR.some((condition: any) => matches(key, condition));
+    return where.key.in ? where.key.in.includes(key) : key.startsWith(where.key.startsWith);
+  }
   let queue = Promise.resolve();
   const settings = {
     create: async ({ data }: any) => { assert(!rows.has(data.key)); rows.set(data.key, data); return data; },
     upsert: async ({ where, create }: any) => { if (!rows.has(where.key)) rows.set(where.key, create); return rows.get(where.key); },
     update: async ({ where, data }: any) => { const row = { ...rows.get(where.key), ...data }; rows.set(where.key, row); return row; },
     findUnique: async ({ where }: any) => rows.get(where.key) || null,
-    findMany: async ({ where }: any) => [...rows.values()].filter(row => where.key.in ? where.key.in.includes(row.key) : row.key.startsWith(where.key.startsWith)),
+    findMany: async ({ where }: any) => [...rows.values()].filter(row => matches(row.key, where)),
+    deleteMany: async ({ where }: any) => {
+      const keys = [...rows.keys()].filter(key => matches(key, where));
+      for (const key of keys) rows.delete(key);
+      return { count: keys.length };
+    },
   };
-  const db: any = { systemSetting: settings, $queryRaw: async () => [], $transaction: (fn: any) => {
+  const db: any = { systemSetting: settings, $queryRaw: async () => [], uploadReservation: {
+    findUnique: async ({ where }: any) => reservations.has(where.id) ? { bytes: reservations.get(where.id) } : null,
+    deleteMany: async ({ where }: any) => ({ count: Number(reservations.delete(where.id)) }),
+  }, uploadBudget: { updateMany: async () => ({ count: 1 }) }, $transaction: (fn: any) => {
     const operation = queue.then(async () => { const snapshot = new Map(rows); try { return await fn(db); } catch (e) { rows.clear(); snapshot.forEach((value, key) => rows.set(key, value)); throw e; } });
     queue = operation.then(() => {}, () => {}); return operation;
   } };
@@ -49,10 +63,13 @@ async function fixture(t: any, admin = true) {
   class UploadSecurityError extends Error { constructor(message: string, public status = 400) { super(message); } }
   const quotas: number[] = [];
   const load = loader({ './db': { prisma: db }, '@/lib/auth': { AuthError, requireSuperAdmin: async () => { if (!admin) throw new AuthError('denied'); return { id: 'admin' }; } },
-    './upload-security': { UploadSecurityError, consumeRateLimit: async () => {}, reserveUploadBytes: async (_scope: string, bytes: number) => quotas.push(bytes) },
+    './upload-security': { UploadSecurityError, consumeRateLimit: async () => {}, reserveUploadBytes: async (_scope: string, bytes: number, _limit: number, id: string) => {
+      quotas.push(bytes); reservations.set(id, BigInt(bytes));
+    } },
     '@/lib/upload-security': { UploadSecurityError },
+    './file-deletion': { deletionStorage: (value: unknown) => value, queueFileDeletion: async (_db: unknown, job: { objectPath: string }) => { queued.push(job.objectPath); } },
   });
-  return { load, lib: load('lib/desktop-releases.ts'), root, rows, quotas };
+  return { load, lib: load('lib/desktop-releases.ts'), root, rows, quotas, reservations, settings, queued };
 }
 function executable() { const bytes = Buffer.alloc(2048, 7); bytes.write('MZ'); bytes.writeUInt32LE(128, 60); bytes.write('PE\0\0', 128); return bytes; }
 function uploadRequest(bytes: Buffer, target = 'windows', channel = 'public', version = '0.1.21', length = bytes.length, runtime?: string) {
@@ -78,12 +95,100 @@ test('raw streaming checks format, declared size, quota and hash; failed uploads
   for (const request of [uploadRequest(Buffer.alloc(2048)), uploadRequest(executable(), 'windows', 'public', '0.1.21', 1024), uploadRequest(executable(), 'windows', 'public', '0.1.21', 4096)]) {
     await assert.rejects(f.lib.uploadDesktopArtifact(request, 'admin')); assert.equal((await readdir(f.root)).length, 0);
   }
+  assert.equal(f.reservations.size, 0, 'uploads without a file must release their reserved bytes');
   const origin = uploadRequest(executable()); origin.headers.set('origin', 'https://evil.example');
   assert.equal((await f.load('app/api/settings/desktop-releases/upload/route.ts').POST(origin)).status, 403); assert.equal(origin.bodyUsed, false);
   const asset = await f.lib.uploadDesktopArtifact(uploadRequest(executable()), 'admin');
   assert.equal(asset.sha512, createHash('sha512').update(executable()).digest('base64'));
   assert.equal(f.quotas.at(-1), executable().length); assert.deepEqual(await readdir(f.root), [asset.id + '.exe']);
   assert.equal((await download(f, asset.id + '.exe')).status, 404); // Drafts remain private.
+});
+
+test('canceled installer releases its admission slot for a queued installer upload', async t => {
+  const f = await fixture(t);
+  function stalled() {
+    const disconnected = new AbortController();
+    let reading!: () => void;
+    const started = new Promise<void>(resolve => { reading = resolve; });
+    const body = new ReadableStream<Uint8Array>({ pull() { reading(); return new Promise<void>(() => {}); } }, { highWaterMark: 0 });
+    const input: RequestInit & { duplex: 'half' } = { method: 'POST', duplex: 'half', signal: disconnected.signal,
+      body, headers: { 'content-length': '2048' } };
+    const request = new Request(uploadRequest(executable()).url, input);
+    const upload = f.lib.uploadDesktopArtifact(request, 'admin');
+    return { upload, disconnected, started };
+  }
+  const first = stalled();
+  const second = stalled();
+  const firstResult = assert.rejects(first.upload, { status: 408 });
+  const secondResult = assert.rejects(second.upload, { status: 408 });
+  try {
+    await Promise.all([first.started, second.started]);
+    const queued = uploadRequest(executable());
+    const published = f.lib.uploadDesktopArtifact(queued, 'admin');
+    assert.equal(queued.bodyUsed, false);
+    first.disconnected.abort();
+    await firstResult;
+    const asset = await published;
+    assert.equal(f.reservations.size, 2, 'the canceled transfer freed its unused reservation');
+    assert.ok((await readdir(f.root)).includes(asset.id + '.exe'));
+  } finally {
+    first.disconnected.abort();
+    second.disconnected.abort();
+    await Promise.all([firstResult, secondResult]);
+  }
+  assert.equal(f.reservations.size, 1);
+});
+
+test('installer orphan audit queues aged UUID files and preserves drafts, active pointers, old downloads and fresh writes', async t => {
+  const f = await fixture(t);
+  const now = new Date('2026-11-30T09:00:00Z');
+  const old = new Date('2026-11-28T09:00:00Z');
+  async function put(name: string, time = old) {
+    const filename = resolve(f.root, name);
+    await writeFile(filename, 'bytes');
+    await utimes(filename, time, time);
+    return name;
+  }
+  const orphans = [await put(randomUUID() + '.partial'), await put(randomUUID() + '.exe')];
+  const draft = randomUUID(), released = randomUUID(), legacy = randomUUID();
+  await put(draft + '.dmg');
+  await put(released + '.exe');
+  await put(legacy + '.zip');
+  await put(randomUUID() + '.partial', now);
+  await put('operator-notes.txt');
+  await symlink(resolve(f.root, 'operator-notes.txt'), resolve(f.root, randomUUID() + '.exe'));
+  for (const [key, value] of [['desktop.asset.' + draft, {}], ['desktop.published.' + released, {}],
+    ['desktop.active.legacy.mac-arm64', { update: { id: legacy } }]] as const) f.rows.set(key, { key, value });
+  assert.deepEqual(await f.lib.auditDesktopReleaseOrphans({ now }), { count: 2, bytes: 10, queued: 0 });
+  assert.deepEqual(await f.lib.auditDesktopReleaseOrphans({ now, apply: true }), { count: 2, bytes: 10, queued: 2 });
+  assert.deepEqual([...f.queued].sort(), orphans.sort());
+});
+
+test('an installer file survives a lost metadata write response when the row committed', async t => {
+  const f = await fixture(t);
+  const create = f.settings.create;
+  f.settings.create = async (input: any) => { await create(input); throw new Error('database response lost'); };
+  await assert.rejects(f.lib.uploadDesktopArtifact(uploadRequest(executable()), 'admin'), /response lost/);
+  const [record] = f.rows.values();
+  assert.deepEqual(await readdir(f.root), [record.value.id + '.exe']);
+  assert.deepEqual(await f.lib.auditDesktopReleaseOrphans({ now: new Date(Date.now() + 3 * 86400_000), apply: true }),
+    { count: 0, bytes: 0, queued: 0 });
+});
+
+test('a legacy release can delete both artifact IDs and its shared pointer in one batch', async t => {
+  const f = await fixture(t);
+  const first = await f.lib.uploadDesktopArtifact(uploadRequest(executable(), 'windows', 'public', '0.1.9'), 'admin');
+  const alternate = { ...first, id: randomUUID(), kind: 'update' };
+  const alternateKey = 'desktop.asset.' + alternate.id;
+  f.rows.set(alternateKey, { key: alternateKey, value: alternate });
+  const current = await f.lib.uploadDesktopArtifact(uploadRequest(executable(), 'windows', 'public', '0.1.10'), 'admin');
+  const active = await f.lib.publishDesktopRelease(publish(current));
+  const oldKey = 'desktop.active.intranet.windows';
+  f.rows.set(oldKey, { key: oldKey, value: { ...active, version: first.version, installer: first, update: alternate } });
+  assert.deepEqual(await f.lib.deleteDesktopArtifacts([first.id, alternate.id], 'admin'), { removed: 2 });
+  assert.equal(f.rows.has(oldKey), false);
+  assert.deepEqual([...f.queued].sort(), [first.id + '.exe', alternate.id + '.exe'].sort());
+  assert.equal((await f.lib.getDesktopReleases())[0].version, current.version);
 });
 test('publication binds target and version in one stream, increments atomically and preserves historical downloads', async t => {
   const f = await fixture(t);

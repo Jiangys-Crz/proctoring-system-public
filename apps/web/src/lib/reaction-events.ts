@@ -1,19 +1,28 @@
-import type { Exam, Prisma, ReactionConfig } from '@prisma/client';
+import type { Exam, Prisma, Reaction, ReactionConfig } from '@prisma/client';
 import { prisma } from './db';
 import { eventHash, finalVerdict, reactionChannels, type CcsEvent } from './reaction-domain';
 import { hydroCcsRankContext, observedReactionRankContext, rankingEventTypes } from './reaction-ranking';
 import { resolveReactionTeamName } from './reaction-team-name';
 import { sameReactionSource, supportsReaction } from './reaction-source';
+import { isLiveRecordingObjectPath } from './storage';
 
 type ConfiguredExam = Exam & { reactionConfig: ReactionConfig | null };
 const asString = (v: unknown) => typeof v === 'string' || typeof v === 'number' ? String(v) : '';
 
-export async function pinReactionSegments(tx: Prisma.TransactionClient, reactionId: string) {
-  const r = await tx.reaction.findUniqueOrThrow({ where: { id: reactionId } });
+const pinningFields = { id: true, examId: true, candidateId: true, windowStart: true, windowEnd: true } as const;
+type ReactionWindow = Pick<Reaction, keyof typeof pinningFields>;
+
+export async function pinReactionSegments(tx: Prisma.TransactionClient, r: ReactionWindow) {
   if (!r.candidateId) return;
-  const segments = await tx.mediaSegment.findMany({ where: { examId:r.examId, candidateId:r.candidateId, deletedAt:null,
-    channel:{ in:[...reactionChannels] }, endedAt:{ gt:r.windowStart }, ...(r.windowEnd ? { startedAt:{ lt:r.windowEnd } } : {}) }, select:{id:true} });
-  if (segments.length) await tx.reactionSegment.createMany({ data:segments.map(s=>({reactionId,segmentId:s.id})),skipDuplicates:true });
+  const segments = await tx.mediaSegment.findMany({
+    where: { examId: r.examId, candidateId: r.candidateId, deletedAt: null, id: { startsWith: 'stream_' },
+      liveRecordingExpiresAt: { gt: new Date() }, channel: { in: [...reactionChannels] },
+      endedAt: { gt: r.windowStart }, ...(r.windowEnd ? { startedAt: { lt: r.windowEnd } } : {}),
+      reactionSegments: { none: { reactionId: r.id } } },
+    select: { id: true, objectPath: true },
+  });
+  const liveSegments = segments.filter(segment => isLiveRecordingObjectPath(segment.objectPath));
+  if (liveSegments.length) await tx.reactionSegment.createMany({ data: liveSegments.map(segment => ({ reactionId: r.id, segmentId: segment.id })), skipDuplicates: true });
 }
 
 /** Event checkpoint + business state + source references commit atomically under the same exam lock as deletion. */
@@ -73,11 +82,11 @@ export async function acceptReactionEvent(exam: ConfiguredExam, event: CcsEvent,
       const problem=await tx.reactionEvent.findUnique({where:{examId_type_remoteId:{examId:exam.id,type:'problems',remoteId:problemId}}});
       const problemLabel=problem?.payload && typeof problem.payload==='object' && !Array.isArray(problem.payload) ? asString(problem.payload.label) : '';
       const r=await tx.reaction.create({data:{examId:exam.id,contestId:exam.platformContestId,submissionId:remoteId,teamId,
-        candidateId:candidate?.id,teamName:resolveReactionTeamName({examId:exam.id,teamId,candidate,teamEvent}),schoolName:candidate?.school,collegeName:candidate?.college,
+        candidateId:candidate?.id,teamName:resolveReactionTeamName({examId:exam.id,teamId,contestType:current.contestType,candidate,teamEvent}),schoolName:candidate?.school,collegeName:candidate?.college,
         problemId,problemLabel:problemLabel||problemId,sourceSubmittedAt:source,submissionObservedAt:observedAt,eventOffsetMs:+observedAt-+source,
         windowStart:new Date(+source-config.beforeSeconds*1000),status:candidate?'PENDING':'UNMAPPED',error:candidate?null:'TEAM_USERNAME_NOT_MAPPED',
-        expiresAt:new Date(+observedAt+config.retentionDays*86400000)}});
-      await pinReactionSegments(tx,r.id);
+        expiresAt:new Date(+observedAt+config.retentionDays*86400000)}, select:pinningFields});
+      await pinReactionSegments(tx,r);
     } else {
       const submissionId=asString(data.submission_id);
       const r=submissionId ? await tx.reaction.findUnique({where:{examId_submissionId:{examId:exam.id,submissionId}}}) : await tx.reaction.findFirst({where:{examId:exam.id,judgementId:remoteId}});
@@ -114,10 +123,11 @@ export async function acceptReactionEvent(exam: ConfiguredExam, event: CcsEvent,
         judgementId:remoteId,verdict,observedAt:judgementObservedAt,previous:previous?{type:previous.type,remoteId:previous.remoteId,payload:previous.payload,observedAt:previous.observedAt}:null
       }));
       if(checkpointOnlyReplay && !r.rankContext) rankContext={...(rankContext as object),status:'UNAVAILABLE',beforeRank:null,afterRank:null,reason:'FINAL_JUDGEMENT_PRECEDED_SUBMISSION_OBSERVATION'};
+      const windowEnd = new Date(+judgementObservedAt + config.afterSeconds * 1000);
       await tx.reaction.update({where:{id:r.id},data:{...historyUpdate,verdict,originalVerdict:verdict,judgementId:remoteId,status:'TAIL',
         rankContext:rankContext as Prisma.InputJsonValue,
-        judgementObservedAt,sourceJudgementEndAt:Number.isFinite(+synthetic)?synthetic:null,windowEnd:new Date(+judgementObservedAt+config.afterSeconds*1000)}});
-      await pinReactionSegments(tx,r.id);
+        judgementObservedAt,sourceJudgementEndAt:Number.isFinite(+synthetic)?synthetic:null,windowEnd},select:{id:true}});
+      await pinReactionSegments(tx,{...r,windowEnd});
     }
     await tx.reactionConfig.update({where:{examId:exam.id},data:{lastEventAt:observedAt}});
   },{isolationLevel:'ReadCommitted',timeout:15000});

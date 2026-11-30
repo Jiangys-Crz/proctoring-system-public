@@ -5,7 +5,7 @@ const { test } = require('node:test');
 
 const source = fs.readFileSync(require.resolve('../src/renderer/renderer.js'), 'utf8');
 const start = source.indexOf('function contestWebsiteOrigin()');
-const end = source.indexOf('function mediaRtmpBase()', start);
+const end = source.indexOf('function isNovaJudgeExam()', start);
 
 function mobileApi({ server = 'http://localhost:4031', page = '', publicApi = '', student = '' } = {}) {
   const context = vm.createContext({

@@ -5,7 +5,8 @@ import { LoginFlowError } from './room-login-policy';
 type Db = Pick<Prisma.TransactionClient, 'exam' | 'examRoom' | 'systemSetting'>;
 type Exam = { id: string; ipLoginRestrictionEnabled: boolean };
 type Room = { id: string; name: string };
-const key = (examId: string, roomId: string) => `room-login-ip:${examId}:${roomId}`;
+const roomIpKeyPrefix = 'room-login-ip:';
+const key = (examId: string, roomId: string) => `${roomIpKeyPrefix}${examId}:${roomId}`;
 
 export async function roomLoginIpPolicies(db: Db, exam: Exam, rooms: readonly Room[]) {
   if (!rooms.length) return [];
@@ -32,15 +33,27 @@ export async function examRoomLoginIpPolicies(examId: string, db: Db = prisma) {
   return { defaultEnabled: exam.ipLoginRestrictionEnabled, rooms: await roomLoginIpPolicies(db, exam, rooms) };
 }
 
-export async function candidateLoginIpEnabled(db: Db, examId: string, candidateId: string) {
-  const [exam, rooms] = await Promise.all([
-    db.exam.findUnique({ where: { id: examId }, select: { id: true, ipLoginRestrictionEnabled: true } }),
-    db.examRoom.findMany({ where: { examId, candidates: { some: { candidateId } } }, select: { id: true, name: true } }),
-  ]);
-  if (!exam) throw new LoginFlowError('考试不存在', 404);
-  if (!rooms.length) return exam.ipLoginRestrictionEnabled;
-  // Invalid historical multi-room assignments must not bypass an enabled room.
-  return (await roomLoginIpPolicies(db, exam, rooms)).some(room => room.enabled);
+export async function candidateLoginIpEnabled(db: Pick<Prisma.TransactionClient, '$queryRaw'>, examId: string, candidateId: string) {
+  // MAX retains any enabled assignment. An unassigned candidate inherits the
+  // exam default, and an explicit false room override remains authoritative.
+  const [row] = await db.$queryRaw<Array<{ enabled: boolean | number | bigint }>>`
+    SELECT COALESCE(MAX(CASE
+      WHEN room.id IS NULL THEN NULL
+      WHEN JSON_TYPE(JSON_EXTRACT(setting.value, '$.enabled')) = 'BOOLEAN'
+        THEN JSON_UNQUOTE(JSON_EXTRACT(setting.value, '$.enabled')) = 'true'
+      ELSE exam.ipLoginRestrictionEnabled
+    END), MAX(exam.ipLoginRestrictionEnabled)) AS enabled
+    FROM Exam exam
+    LEFT JOIN ExamRoomCandidate rc ON rc.candidateId = ${candidateId}
+    LEFT JOIN ExamRoom room ON room.id = rc.roomId AND room.examId = exam.id
+    LEFT JOIN SystemSetting setting
+      ON setting.\`key\` = CONCAT(${roomIpKeyPrefix}, exam.id, ':', room.id)
+      AND CAST(setting.\`key\` AS BINARY) = CAST(CONCAT(${roomIpKeyPrefix}, exam.id, ':', room.id) AS BINARY)
+    WHERE exam.id = ${examId}
+    GROUP BY exam.id
+  `;
+  if (!row) throw new LoginFlowError('考试不存在', 404);
+  return Boolean(row.enabled);
 }
 
 export function restrictedCandidateWhere(examId: string, policy: { defaultEnabled: boolean; rooms: readonly { id: string; enabled: boolean }[] }): Prisma.CandidateWhereInput {

@@ -9,17 +9,18 @@ import styles from './ReactionAdmin.module.css';
 import { ReactionAppearancePreview } from './ReactionAppearancePreview';
 import { ReactionCcsSetupHelp } from './ReactionCcsSetupHelp';
 import { canGenerateReaction, reactionExportBlockReason, reactionSubmissionLabel } from './reaction-generation-ui';
+import { RECORDING_RETENTION_DAYS } from '@/lib/recording-retention-policy';
 
-const defaults: ReactionConfigView = { enabled: false, bufferSeconds: 60, beforeSeconds: 3, afterSeconds: 10, maxPendingSeconds: 1800, maxStorageBytes: 20 * 1024 ** 3, retentionDays: 30, autoGenerate: false, uploadGraceSeconds: 30, presentation: { version: 1, fontPreset: 'broadcast', teamLogos: [], schoolLogos: [] } };
+const defaults: ReactionConfigView = { enabled: false, bufferSeconds: 60, beforeSeconds: 3, afterSeconds: 10, maxPendingSeconds: 1800, maxStorageBytes: 20 * 1024 ** 3, retentionDays: RECORDING_RETENTION_DAYS, autoGenerate: false, uploadGraceSeconds: 30, presentation: { version: 1, fontPreset: 'broadcast', teamLogos: [], schoolLogos: [] } };
 const editableConfig = ({ credentialsConfigured: _configured, ...config }: ReactionAdminView['config']): ReactionConfigView => config;
 const statusNames: Record<string, string> = { PENDING: '等待判题', TAIL: '录制判题后画面', CAPTURING: '正在裁剪', UNMAPPED: '队伍未映射', RECORDING: '录制中', WAITING: '等待片段', FINALIZING: '正在裁剪', PROCESSING: '正在处理', COMPLETE: '完整保存', COMPLETED: '完整保存', PARTIAL: '录像不完整', MISSING: '缺失录像', FAILED: '失败', TIMEOUT: '判题超时', TIMED_OUT: '判题超时', DELETED: '提交已删除', CANCELLED: '已取消', EXPIRED: '已到保留期限' };
 const feedNames: Record<string, string> = { STOPPED: '已停止', CONNECTING: '连接中', INITIALIZING: '初始化历史记录', CONNECTED: '已连接', RECONNECTING: '正在重连', ERROR: '连接异常', DISCONNECTED: '已断开' };
-const generationNames: Record<string, string> = { IDLE: '未生成', QUEUED: '等待生成', RUNNING: '生成中', GENERATING: '生成中', COMPLETE: '已生成', COMPLETED: '已生成', FAILED: '生成失败' };
+const generationNames: Record<string, string> = { IDLE: '未生成', QUEUED: '等待生成', RUNNING: '生成中', GENERATING: '生成中', COMPLETE: '已生成', COMPLETED: '已生成', FAILED: '生成失败', CANCELLED: '已取消' };
 const reasonNames: Record<string, string> = {
   CAPTURE_FAILED_CHECK_MEDIA_INPUTS: '录像裁剪失败，请检查输入视频与媒体处理服务',
   CCS_DISCONNECTED_OR_INVALID_EVENT: 'CCS 连接中断或事件格式无效，正在重试',
   HYDRO_DISCONNECTED_OR_INVALID_RECORD: 'Hydro 提交来源中断或数据无效，请检查来源服务，正在重试',
-  REACTION_HYDRO_CONFIGURATION: '请检查 Hydro 评测地址、API-Key，或在本场考试填写目标站点的监考插件 API-Key',
+  REACTION_HYDRO_CONFIGURATION: '请检查本场 HydroOJ 浏览器考试的站点地址和监考插件 API-Key',
   REACTION_HYDRO_CCS_CONFIGURATION: '请检查独立 Hydro CCS 授权，HydroOJ 浏览器考试可在本场考试填写 EventFeed 密钥',
   HYDRO_HTTP_400: 'Hydro CCS 请求无效：仅支持固定起止时间的 XCPC（acm）比赛，请检查赛制和事件续传配置',
   HYDRO_HTTP_401: 'Hydro CCS 授权失败，请检查独立 CCS 的未封榜读取密钥',
@@ -161,7 +162,7 @@ export function ReactionAdminClient({ examId }: { examId: string }) {
       {error ? <div className="exam-editor-error" role="alert">{error}</div> : null}
       {message ? <div className={styles.message} role="status">{message}</div> : null}
       <section className="card grid">
-        <div className={styles.heading}><div><h2>自动保存提交 Reaction</h2><p className="muted">复用电脑摄像头和屏幕录像。提交后保留判题等待期间的画面，并在结果出现后继续录制。</p></div><button className="button secondary" onClick={() => setRefresh(value => value + 1)} disabled={busy}><RefreshCw size={17} />刷新状态</button></div>
+        <div className={styles.heading}><div><h2>自动保存提交 Reaction</h2><p className="muted">从电脑屏幕和摄像头的直播流保存录像，覆盖提交等待判题到结果出现后的画面。</p></div><button className="button secondary" onClick={() => setRefresh(value => value + 1)} disabled={busy}><RefreshCw size={17} />刷新状态</button></div>
         <form className="form" onSubmit={event => { event.preventDefault(); void save(); }}>
           <fieldset disabled={!data || busy} className="form" style={{ border: 0, margin: 0, padding: 0 }}>
             <label className={styles.check}><input type="checkbox" checked={draft.enabled} onChange={event => edit({ enabled: event.target.checked })} />开启本场考试 Reaction</label>
@@ -181,16 +182,12 @@ export function ReactionAdminClient({ examId }: { examId: string }) {
         {data?.exam.platform === 'NOVAJUDGE' ? <>
           {!data.config.credentialsConfigured ? <p className={styles.warning}>CCS 服务端授权尚未配置，或平台地址不匹配。请展开下方“CCS 授权在哪里填写”，由部署管理员完成配置。</p> : null}
           <ReactionCcsSetupHelp />
-        </> : data?.exam.reactionSource === 'HYDRO_CONTEST' || data?.exam.platform === 'HYDRO_BROWSER' ? <>
-          {!data.config.credentialsConfigured ? <p className={styles.warning}>{data.exam.platform === 'HYDRO_BROWSER'
-            ? '请在本场考试的「HydroOJ 接入」中填写 EventFeed 密钥，并核对站点地址和比赛 ID。'
-            : '独立 Hydro CCS 授权尚未配置或站点不匹配，请部署管理员按 docs/hydro-ccs.md 配置 Web 与 Recorder。'}</p> : null}
+        </> : data?.exam.platform === 'HYDRO_BROWSER' ? <>
+          {!data.config.credentialsConfigured ? <p className={styles.warning}>请在本场考试的「HydroOJ 接入」中填写 EventFeed 密钥，并核对站点地址和比赛 ID。</p> : null}
           <p className="muted">原生 XCPC 使用独立 hydro-ccs-api 插件。请将比赛加入 CCS 允许清单，配置未封榜读取密钥，并启动 Recorder。开赛前开启 Reaction，等待“已连接”；考号须与实际提交账号一致。</p>
           <p className="muted">Reaction 保存有依据的判题前后名次；首次接入的历史结果或证据不足时隐藏名次。直播使用单独的 Basic 账号并遵守封榜。</p>
         </> : data ? <>
-          {!data.config.credentialsConfigured ? <p className={styles.warning}>请先在系统设置中配置 Hydro 评测地址和 API-Key。</p> : null}
-          <p className="muted">Hydro 使用系统设置中的评测 API-Key。请启动独立 Recorder 并在开赛前开启 Reaction，等待事件来源显示“已连接”。考号须与提交账号一致。</p>
-          <p className="muted">本平台考试读取已同步的 Hydro 评测结果，目前不显示判题前后名次，无需 CCS 插件。</p>
+          <p className="muted">本平台考试读取独立判题机写入本平台的结果。请启动独立 Recorder，在开赛前开启 Reaction，并等待事件来源显示“已连接”。</p>
         </> : null}
       </section>
       <section className="card grid" aria-label="视频外观设置">

@@ -29,7 +29,7 @@ export async function POST(request: Request) {
     if (!(file instanceof File)) throw new UploadSecurityError('请选择一张徽章图片');
     if (replace !== null && replace !== 'true' && replace !== 'false') throw new UploadSecurityError('替换标志不正确');
     const input = { kind: form.get('kind'), ...(form.has('name') ? { name: form.get('name') } : {}), replace: replace === 'true', ...(form.has('existingName') ? { existingName: form.get('existingName') } : {}) };
-    return ok(await uploadReactionBranding(user, file, input), { headers });
+    return ok(await uploadReactionBranding(user, file, input, request.signal), { headers });
   } catch (error) { return brandingError(error); }
   finally { release?.(); }
 }

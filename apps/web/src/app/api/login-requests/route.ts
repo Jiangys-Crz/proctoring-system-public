@@ -1,9 +1,10 @@
-import { admittedLogin } from '@/lib/request-admission';
+import type { Prisma } from '@prisma/client';
+import { admittedLogin, settleReads } from '@/lib/request-admission';
 import { publicTestExamId } from '@/lib/public-test';
 import { LoginRequestCreateSchema } from '@cwnupaa/proctor-shared';
 import { prisma } from '@/lib/db';
 import { AuthError, requireUser } from '@/lib/auth';
-import { canAccessExam, candidateRoomScope, proctoredCandidateIds } from '@/lib/permissions';
+import { getExamAccess, monitorCandidateScope, monitorRoomScope } from '@/lib/permissions';
 import { verifyCandidateIdentity } from '@/lib/candidate-verify';
 import { createCandidateLoginRequest } from '@/lib/candidate-login';
 import { LoginFlowError } from '@/lib/room-login-policy';
@@ -16,17 +17,46 @@ export async function GET(request: Request) {
     const user = await requireUser();
     const { searchParams } = new URL(request.url);
     const examId = searchParams.get('examId') || undefined;
-    if (examId && !(await canAccessExam(user, examId))) return fail('无权查看该考试', 403);
-    const candidateScope = user.role === 'SUPER_ADMIN' ? undefined : examId
-      ? candidateRoomScope(examId, user.id)
-      : { id: { in: await proctoredCandidateIds(user.id) } };
+    const access = examId ? await getExamAccess(user, examId) : null;
+    if (access && !access.accessible) return fail('无权查看该考试', 403);
+    const candidateScope = await monitorCandidateScope(user, examId);
+    const testExamId = await publicTestExamId();
+
+    if (searchParams.get('view') === 'processed') {
+      if (!examId) return fail('请选择考试', 400);
+      if (examId === testExamId) return ok({ items: [], more: false });
+      const roomId = searchParams.get('roomId');
+      const before = searchParams.get('before');
+      if ((roomId && !/^[A-Za-z0-9_-]{1,191}$/.test(roomId)) || (before && !/^[A-Za-z0-9_-]{1,191}$/.test(before))) return fail('登录请求筛选参数不正确', 400);
+      const roomScope = !roomId ? {} : roomId === '__unassigned' ? { rooms: { none: {} } }
+        : { rooms: { some: { room: { id: roomId, ...monitorRoomScope(user, examId) } } } };
+      const where: Prisma.LoginRequestWhereInput = { examId, status: { in: ['APPROVED', 'REJECTED'] },
+        candidate: { AND: [candidateScope, roomScope] } };
+      const cursor = before ? await prisma.loginRequest.findFirst({ where: { ...where, id: before }, select: { id: true, createdAt: true } }) : null;
+      if (before && !cursor) return ok({ items: [], more: false });
+      const pageSize = 20;
+      const rows = await prisma.loginRequest.findMany({
+        where: { ...where, ...(cursor ? { OR: [{ createdAt: { lt: cursor.createdAt } }, { createdAt: cursor.createdAt, id: { lt: cursor.id } }] } : {}) },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: pageSize + 1,
+        select: { id: true, status: true, createdAt: true, reviewedAt: true, reviewMode: true, reviewedByName: true,
+          reviewedById: true, memberName: true, rejectReason: true,
+          candidate: { select: { id: true, name: true, teamName: true, examNumber: true } },
+          reviewedBy: { select: { realName: true, nickname: true, username: true, numberId: true } },
+        },
+      });
+      return ok({ items: rows.slice(0, pageSize).map(({ reviewedById, reviewedBy, reviewedByName, ...row }) => ({
+        ...row,
+        reviewMode: row.reviewMode ?? (reviewedById ? 'MANUAL' : row.status === 'APPROVED' && row.reviewedAt && row.reviewedAt <= row.createdAt ? 'AUTO' : null),
+        reviewer: reviewedByName || reviewedBy?.realName || reviewedBy?.nickname || reviewedBy?.username || reviewedBy?.numberId || null,
+      })), more: rows.length > pageSize });
+    }
 
     const loginRequests = await prisma.loginRequest.findMany({
       where: {
-        AND: [{ examId }, { examId: { not: await publicTestExamId() } }],
-        ...(candidateScope ? { candidate: candidateScope } : {}),
+        AND: [{ examId }, { examId: { not: testExamId } }],
+        candidate: candidateScope,
       },
-      include: { candidate: true, exam: true, reviewedBy: { select: PUBLIC_USER_SELECT } },
+      include: { candidate: true, exam: { select: { id: true, examCode: true, name: true } }, reviewedBy: { select: PUBLIC_USER_SELECT } },
       orderBy: { createdAt: 'desc' },
       take: 100
     });
@@ -45,7 +75,7 @@ async function handlePost(request: Request) {
   try {
     const input = await parseBody(request, LoginRequestCreateSchema, 16 * 1024);
     const now = new Date();
-    const [exam, pairing] = await Promise.all([
+    const [exam, pairing] = await settleReads([
       prisma.exam.findUnique({ where: { examCode: input.examCode } }),
       prisma.pairingSession.findUnique({ where: { pairCode: input.pairCode } })
     ]);
@@ -54,34 +84,14 @@ async function handlePost(request: Request) {
     if (input.examId && input.examId !== exam.id) return fail('考试编号与所选考试不匹配', 400);
     if (!pairing || pairing.expiresAt < now) return fail('电脑客户端二维码已过期，请刷新后重试', 400);
     if (!pairing.screenOk) return fail('电脑端屏幕采集未通过，请先在电脑客户端完成屏幕检测', 400);
-    const normalizedStudentId = input.studentId?.trim();
-
-    let candidate: { id: string } | null = null;
-    let memberIdentity: { memberStudentId: string | null; memberName: string | null } | null = null;
-
-      const result = await verifyCandidateIdentity({
-        examId: exam.id,
-        examCode: exam.examCode!,
-        examNumber: input.examNumber,
-        password: input.password,
-        studentId: normalizedStudentId,
-        name: input.name,
-        school: input.school,
-        college: input.college,
-        teamName: input.teamName
-      });
-      if (!result.ok) return fail(result.error || '信息不匹配', 400);
-      if (!result.candidate) return fail('考号或密码错误', 401);
-      candidate = { id: result.candidate.id };
-      memberIdentity =
-        result.memberIdentity ||
-        (result.candidate
-          ? { memberStudentId: result.candidate.studentId || null, memberName: result.candidate.name || null }
-          : null);
-    if (!candidate) return fail('考号或密码错误', 401);
+    const result = await verifyCandidateIdentity({ ...input, examId: exam.id }, exam);
+    if (!result.ok) return fail(result.error || '信息不匹配', 400);
+    const memberIdentity = result.memberIdentity || {
+      memberStudentId: result.candidate.studentId || null, memberName: result.candidate.name || null,
+    };
 
     const loginRequest = await createCandidateLoginRequest({
-      exam, pairing, candidateId: candidate.id, memberIdentity, materials: input, method: 'SECOND_CAMERA_QR', now, signal: request.signal
+      exam, pairing, candidate: result.loginContext.subject, memberIdentity, materials: input, method: 'SECOND_CAMERA_QR', now, signal: request.signal
     });
     return ok(loginRequest, { status: 201 });
   } catch (error) {

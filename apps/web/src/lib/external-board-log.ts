@@ -24,3 +24,7 @@ export function appendExternalBoardLog(data: LogInput) {
 export function readExternalBoardLogs(examId: string) {
   return (memory.externalBoardLogs?.get(examId) || []).map(log => ({ ...log }));
 }
+
+export function externalBoardLogVersion(examId: string) {
+  return memory.externalBoardLogs?.get(examId)?.[0]?.id ?? null;
+}

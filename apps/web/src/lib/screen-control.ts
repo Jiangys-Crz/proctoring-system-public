@@ -1,5 +1,7 @@
 import type { Prisma, ScreenControlDisplay, ScreenControlGroup, ScreenControlImage } from '@prisma/client';
 import { prisma } from './db';
+import { getStorageSettings } from './settings';
+import { queueUnpublishedMedia } from './unpublished-media';
 import { readScreenImageTemplate, unsupportedScreenFields, type ScreenImageTemplate } from './screen-control-template';
 import {
   effectiveScreenDisplay, SCREEN_CONTROL_INTERVAL_MS, SCREEN_CONTROL_MAX_GROUPS,
@@ -184,9 +186,16 @@ export async function updateScreenControlGroup(examId: string, groupId: string, 
 
 export async function deleteScreenControlGroup(examId: string, groupId: string) {
   return mutateScreenControl(examId, async (tx) => {
-    await editableScreenGroup(tx, examId, groupId, new Date());
-    // Keep past displays and their images available in the administrator's history.
-    await tx.screenControlGroup.update({ where: { id: groupId }, data: { deletedAt: new Date() } });
+    const group = await editableScreenGroup(tx, examId, groupId, new Date());
+    const display = await tx.screenControlDisplay.findFirst({ where: { examId, groupId }, select: { id: true } });
+    if (display) {
+      // Past displays still use their images in the administrator's history.
+      await tx.screenControlGroup.update({ where: { id: groupId }, data: { deletedAt: new Date() } });
+    } else {
+      await tx.screenControlGroup.delete({ where: { id: groupId } });
+      const paths = group.images.map(image => image.objectPath).filter(key => key.startsWith(`screen-control/${examId}/`));
+      if (paths.length) await queueUnpublishedMedia(tx, paths, await getStorageSettings(tx), examId, 'screen-control-group', true);
+    }
     return { id: groupId };
   });
 }

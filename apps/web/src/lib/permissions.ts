@@ -1,48 +1,44 @@
 import type { Prisma, User } from '@prisma/client';
 import { prisma } from './db';
 
-export async function canManageExam(user: User, examId: string) {
-  if (user.role === 'SUPER_ADMIN') return true;
-  return Boolean(await prisma.exam.findFirst({
-    where: { id: examId, OR: [{ createdById: user.id }, { administrators: { some: { userId: user.id } } }] },
-    select: { id: true }
+type ExamOperator = Pick<User, 'id' | 'role'>;
+
+export function examManagementScope(user: ExamOperator): Prisma.ExamWhereInput {
+  return user.role === 'SUPER_ADMIN' ? {} : { administrators: { some: { userId: user.id } } };
+}
+
+export function examAccessScope(user: ExamOperator): Prisma.ExamWhereInput {
+  return user.role === 'SUPER_ADMIN' ? {} : { OR: [
+    examManagementScope(user), { rooms: { some: { proctors: { some: { userId: user.id } } } } },
+  ] };
+}
+
+export async function canManageExam(user: ExamOperator, examId: string, db: Pick<Prisma.TransactionClient, 'examAdministrator'> = prisma) {
+  return user.role === 'SUPER_ADMIN' || Boolean(await db.examAdministrator.findUnique({
+    where: { examId_userId: { examId, userId: user.id } }, select: { examId: true },
   }));
 }
 
-export async function getExamAccess(user: User, examId: string) {
-  const manageable = await canManageExam(user, examId);
-  if (manageable) return { accessible: true, manageable };
-  const count = await prisma.examRoomProctor.count({
-    where: {
-      userId: user.id,
-      room: { examId }
-    }
-  });
-  return { accessible: count > 0, manageable };
+export async function getExamAccess(user: ExamOperator, examId: string) {
+  if (user.role === 'SUPER_ADMIN') return { accessible: true, manageable: true };
+  const exam = await prisma.exam.findFirst({ where: { id: examId, ...examAccessScope(user) },
+    select: { _count: { select: { administrators: { where: { userId: user.id } } } } } });
+  return { accessible: Boolean(exam), manageable: Boolean(exam?._count.administrators) };
 }
 
-export async function canAccessExam(user: User, examId: string) {
+export async function canAccessExam(user: ExamOperator, examId: string) {
   return (await getExamAccess(user, examId)).accessible;
 }
 
-export async function canAccessHydroProblem(user: User, hydroProblemId: string) {
+export async function canAccessHydroProblem(user: ExamOperator, hydroProblemId: string, examId?: string) {
   if (user.role === 'SUPER_ADMIN') return true;
+  if (!examId) return false;
   return Boolean(await prisma.examProblem.findFirst({
-    where: {
-      hydroProblemId,
-      exam: {
-        OR: [
-          { createdById: user.id },
-          { administrators: { some: { userId: user.id } } },
-          { rooms: { some: { proctors: { some: { userId: user.id } } } } }
-        ]
-      }
-    },
-    select: { id: true }
+    where: { examId, hydroProblemId, exam: examManagementScope(user) }, select: { id: true },
   }));
 }
 
-export async function canAccessCandidate(user: User, candidateId: string) {
+export async function canAccessCandidate(user: ExamOperator, candidateId: string) {
   if (user.role === 'SUPER_ADMIN') return true;
   const candidate = await prisma.candidate.findUnique({ where: { id: candidateId }, select: { examId: true } });
   if (!candidate) return false;
@@ -63,6 +59,18 @@ export async function canAccessCandidate(user: User, candidateId: string) {
 
 export function candidateRoomScope(examId: string, userId: string): Prisma.CandidateWhereInput {
   return { examId, rooms: { some: { room: { examId, proctors: { some: { userId } } } } } };
+}
+
+export async function monitorCandidateScope(user: ExamOperator, examId?: string): Promise<Prisma.CandidateWhereInput> {
+  if (user.role === 'SUPER_ADMIN') return examId ? { examId } : {};
+  const proctored = examId ? candidateRoomScope(examId, user.id) : { id: { in: await proctoredCandidateIds(user.id) } };
+  return { ...(examId ? { examId } : {}), OR: [{ exam: examManagementScope(user) }, proctored] };
+}
+
+export function monitorRoomScope(user: ExamOperator, examId?: string): Prisma.ExamRoomWhereInput {
+  return { ...(examId ? { examId } : {}), ...(user.role === 'SUPER_ADMIN' ? {} : { OR: [
+    { exam: examManagementScope(user) }, { proctors: { some: { userId: user.id } } },
+  ] }) };
 }
 
 export async function proctoredCandidateIds(userId: string) {

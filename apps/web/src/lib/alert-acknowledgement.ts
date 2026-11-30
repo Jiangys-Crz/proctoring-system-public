@@ -28,15 +28,18 @@ export async function refreshCandidateAlertStatus(tx: Prisma.TransactionClient, 
     exam: { select: { requireMiniProgram: true } },
     rooms: { select: { room: { select: { examId: true, requireSecondCamera: true } } } }
   } });
-  const [remainingAlerts, cheatingRecords, sessions] = await Promise.all([
+  const [remainingAlerts, cheatingRecords, active] = await Promise.all([
     tx.alert.count({ where: { candidateId, acknowledgedAt: null } }),
     tx.cheatingRecord.count({ where: { candidateId, canceledAt: null } }),
-    tx.clientSession.findMany({ where: { candidateId }, orderBy: { createdAt: 'desc' }, select: {
-      status: true, lockdown: true, revokedAt: true, approvedAt: true, startedAt: true,
-      lastDesktopSeenAt: true, lastMiniProgramSeenAt: true, desktopOfflineAt: true, miniProgramOfflineAt: true
-    } })
+    tx.clientSession.findMany({
+      where: { candidateId, status: { not: 'FINISHED' }, revokedAt: null },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        status: true, lockdown: true, approvedAt: true, startedAt: true,
+        lastDesktopSeenAt: true, lastMiniProgramSeenAt: true, desktopOfflineAt: true, miniProgramOfflineAt: true,
+      },
+    }),
   ]);
-  const active = sessions.filter(session => session.status !== 'FINISHED' && !session.revokedAt);
   const requireSecondCamera = candidate.rooms.find(({ room }) => room.examId === candidate.examId)?.room.requireSecondCamera
     ?? candidate.exam.requireMiniProgram;
   const cutoff = now.getTime() - 20_000;
@@ -57,7 +60,11 @@ export async function refreshCandidateAlertStatus(tx: Prisma.TransactionClient, 
       const current = active[0];
       status = current.status === 'WAITING_REVIEW' ? 'REQUESTING'
         : candidate.startedAt || current.startedAt || current.status === 'IN_EXAM' ? 'ONLINE_NORMAL' : 'APPROVED';
-    } else if (sessions[0]?.status === 'FINISHED') status = 'FINISHED';
+    } else {
+      // Only a candidate with no live session needs the latest historical status.
+      const latest = await tx.clientSession.findFirst({ where: { candidateId }, orderBy: { createdAt: 'desc' }, select: { status: true } });
+      if (latest?.status === 'FINISHED') status = 'FINISHED';
+    }
   }
   if (abnormal !== candidate.abnormal || status !== candidate.status) {
     await tx.candidate.update({ where: { id: candidateId }, data: { abnormal, status } });

@@ -15,15 +15,21 @@ app.on('child-process-gone', (_event, details) => {
   writeStartupDiagnostic(app, 'child-process-gone', `${details.type} ${details.reason} exit=${details.exitCode}`);
 });
 let reportingFailure = false;
-function reportStartupFailure(error: unknown) {
-  writeStartupDiagnostic(app, 'startup-failed', error instanceof Error ? error.stack || error.message : String(error));
+let mainLoaded = false;
+function reportFatalFailure(error: unknown) {
+  writeStartupDiagnostic(app, mainLoaded ? 'main-process-failed' : 'startup-failed', error instanceof Error ? error.stack || error.message : String(error));
   if (reportingFailure) return;
   reportingFailure = true;
-  dialog.showErrorBox('监考客户端启动失败', startupFailureDetail(app));
+  dialog.showErrorBox(mainLoaded ? '监考客户端运行异常' : '监考客户端启动失败', startupFailureDetail(app, mainLoaded));
   app.quit();
 }
-process.on('uncaughtException', reportStartupFailure);
-process.on('unhandledRejection', reportStartupFailure);
+process.on('uncaughtException', reportFatalFailure);
+process.on('unhandledRejection', error => {
+  if (!mainLoaded) { reportFatalFailure(error); return; }
+  // An asynchronous operation failure does not mean the Electron process or
+  // the current exam session is unusable. Keep the running client available.
+  writeStartupDiagnostic(app, 'main-operation-rejected', error instanceof Error ? error.name : typeof error);
+});
 
 void app.whenReady().then(async () => {
   // Release verification runs the actual packaged binary, without opening the
@@ -44,4 +50,5 @@ void app.whenReady().then(async () => {
   }
   if (process.platform === 'win32' && !await ensureWindowsAdministrator(app, dialog)) { app.quit(); return; }
   require('./main');
-}).catch(reportStartupFailure);
+  mainLoaded = true;
+}).catch(reportFatalFailure);

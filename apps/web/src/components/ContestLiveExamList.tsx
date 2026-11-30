@@ -24,7 +24,7 @@ export function ContestLiveExamList({ exams, mode }: { exams: Exam[]; mode: 'con
   const keyword = query.trim().toLowerCase();
   const visibleExams = exams.filter(exam => [exam.name, exam.examCode, platformLabel[exam.platform]].some(value => value.toLowerCase().includes(keyword)));
 
-  return <section className="grid management-page exam-publish-page" aria-label={mode === 'displays' ? '可管理大屏的考试' : '可直播的考试'}>
+  return <section className="grid management-page exam-publish-page" aria-label={mode === 'displays' ? '支持 XCPC 大屏的考试' : '支持 XCPC Live 的考试'}>
     <div className="card management-toolbar">
       <div className="management-search">
         <Search size={17} aria-hidden="true" />
@@ -47,7 +47,7 @@ export function ContestLiveExamList({ exams, mode }: { exams: Exam[]; mode: 'con
               <span><Users size={16} aria-hidden="true" />{exam._count.candidates} 位考生</span>
             </div>
           </div>
-          <span className="exam-publish-open">{mode === 'displays' ? '管理大屏' : '进入导播'} <ArrowRight size={17} aria-hidden="true" /></span>
+          <span className="exam-publish-open">{mode === 'displays' ? '管理 XCPC 大屏' : '进入 XCPC Live'} <ArrowRight size={17} aria-hidden="true" /></span>
         </Link>
       </article>)}
     </div>

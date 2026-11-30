@@ -15,7 +15,7 @@ function fixture(changes: Record<string, unknown> = {}) {
     desktopDeviceId: 'desktop-device', miniProgramDeviceId: 'mobile-device',
     desktopTokenHash: hashClientSessionToken(token), miniProgramTokenHash: hashClientSessionToken('mobile-token'),
     candidate: { id: 'candidate', status: 'ONLINE_NORMAL', startedAt: new Date(now - 60_000), abnormal: false },
-    exam: { startAt: new Date(now - 120_000), endAt: new Date(now + 3_600_000), latestStartAt: new Date(now + 60_000), durationMinutes: 60, contestRule: 'XCPC', requireFrontCamera: true, requireMiniProgram: true },
+    exam: { id: 'exam', updatedAt: new Date(now - 120_000), startAt: new Date(now - 120_000), endAt: new Date(now + 3_600_000), latestStartAt: new Date(now + 60_000), durationMinutes: 60, contestRule: 'XCPC', requireFrontCamera: true, requireMiniProgram: true },
     approvedAt: new Date(now - 90_000), startedAt: new Date(now - 60_000), endedAt: null,
     lastDesktopSeenAt: new Date(now - 10_000), lastMiniProgramSeenAt: new Date(now - 1_000), desktopOfflineAt: null, miniProgramOfflineAt: null,
     lockdown: false, lockdownReason: null, unlockNonce: null as string | null,
@@ -27,10 +27,23 @@ function fixture(changes: Record<string, unknown> = {}) {
 async function heartbeat(session: ReturnType<typeof fixture>, input: Record<string, unknown> = {}, requestToken = token, transactionError?: Error, savedAlerts = new Map<string, Record<string, unknown>>()) {
   const sessionWrites: Record<string, unknown>[] = [];
   const candidateWrites: Record<string, unknown>[] = [];
+  const usbBatchSizes: number[] = [];
   let preliminaryLookups = 0, evidenceLookups = 0, candidateLookups = 0;
   let locked = false;
+  const createAlert = (data: Record<string, unknown>) => {
+    const alert = { id: 'created-alert', ...data };
+    if (typeof alert.id === 'string') savedAlerts.set(alert.id, alert);
+    return alert;
+  };
   const tx = {
-    $queryRaw: async () => { locked = true; return [{ id: session.id }]; },
+    $queryRaw: async (query: TemplateStringsArray) => {
+      if (query.join('').includes('AS publicTest')) {
+        assert.equal(locked, true);
+        return [{ publicTest: 0n, requireFrontCamera: null, requireSecondCamera: null }];
+      }
+      locked = true;
+      return [{ id: session.id }];
+    },
     systemSetting: { findUnique: async () => null },
     clientSession: {
       findUnique: async () => { assert.equal(locked, true); return session; },
@@ -38,17 +51,23 @@ async function heartbeat(session: ReturnType<typeof fixture>, input: Record<stri
       updateMany: async ({ data }: { data: Record<string, unknown> }) => { sessionWrites.push(data); return { count: 1 }; }
     },
     candidate: { findUniqueOrThrow: async () => { candidateLookups++; return session.candidate; }, update: async ({ data }: { data: Record<string, unknown> }) => { candidateWrites.push(data); return session.candidate; } },
-    examRoom: { findFirst: async () => null },
     mediaSegment: { findFirst: async () => { evidenceLookups++; return null; } },
-    alert: { findFirst: async ({ where }: { where: { id?: string } }) => where.id ? savedAlerts.get(where.id) || null : null, create: async ({ data }: { data: Record<string, unknown> }) => { const alert = { id: 'created-alert', ...data }; if (typeof alert.id === 'string') savedAlerts.set(alert.id, alert); return alert; } }
+    alert: {
+      findFirst: async ({ where }: { where: { id?: string } }) => where.id ? savedAlerts.get(where.id) || null : null,
+      findMany: async ({ where }: { where: { id: { in: string[] } } }) => where.id.in.filter(id => savedAlerts.has(id)).map(id => ({ id })),
+      create: async ({ data }: { data: Record<string, unknown> }) => createAlert(data),
+      createMany: async ({ data }: { data: Record<string, unknown>[] }) => {
+        usbBatchSizes.push(data.length);
+        data.forEach(createAlert);
+        return { count: data.length };
+      }
+    }
   };
   const findUnique = prisma.clientSession.findUnique;
   const marker = prisma.systemSetting.findUnique;
-  const recordingEvents = prisma.alert.findMany;
   const transaction = prisma.$transaction;
   prisma.clientSession.findUnique = (async () => { preliminaryLookups++; return { id: session.id }; }) as unknown as typeof findUnique;
   prisma.systemSetting.findUnique = (async () => null) as typeof marker;
-  prisma.alert.findMany = (async () => []) as typeof recordingEvents;
   prisma.$transaction = (async (operation: (client: unknown) => Promise<unknown>) => {
     if (transactionError) throw transactionError;
     return operation(tx);
@@ -58,11 +77,10 @@ async function heartbeat(session: ReturnType<typeof fixture>, input: Record<stri
       method: 'POST', headers: { 'content-type': 'application/json', ...(requestToken ? { authorization: `Bearer ${requestToken}` } : {}) },
       body: JSON.stringify({ sessionId: session.id, deviceId: 'desktop-device', side: 'DESKTOP', ...input })
     }));
-    return { response, body: await response.json(), sessionWrites, candidateWrites, preliminaryLookups, evidenceLookups, candidateLookups };
+    return { response, body: await response.json(), sessionWrites, candidateWrites, preliminaryLookups, evidenceLookups, candidateLookups, usbBatchSizes };
   } finally {
     prisma.clientSession.findUnique = findUnique;
     prisma.systemSetting.findUnique = marker;
-    prisma.alert.findMany = recordingEvents;
     prisma.$transaction = transaction;
   }
 }
@@ -99,9 +117,12 @@ test('valid session tokens cannot heartbeat on behalf of a different bound devic
 });
 
 test('desktop heartbeat updates only its own clock and does not erase mobile reconnection state', async () => {
-  const result = await heartbeat(fixture());
+  const result = await heartbeat(fixture(), { system: { peripheralsFingerprint: 'baseline' } });
   assert.equal(result.response.status, 200);
   assert.ok(result.sessionWrites[0].lastDesktopSeenAt instanceof Date);
+  assert.equal('desktopOfflineAt' in result.sessionWrites[0], false, 'an already-online side does not need to clear its timestamp');
+  assert.equal('peripheralsBaselineFingerprint' in result.sessionWrites[0], false);
+  assert.equal('lastPeripheralsFingerprint' in result.sessionWrites[0], false);
   assert.equal('lastMiniProgramSeenAt' in result.sessionWrites[0], false);
   assert.equal('miniProgramOfflineAt' in result.sessionWrites[0], false);
   assert.equal(result.preliminaryLookups, 0, 'session lookup happens only after taking the row lock');
@@ -257,7 +278,7 @@ test('same-version changes, downgrades, cross-platform versions and malformed up
     });
     assert.equal(result.body.data.session.status, 'LOCKED', `${baseline} -> ${current}`);
     assert.equal(result.body.data.alertsCreated, 1);
-    assert.equal(result.sessionWrites[0].peripheralsBaselineFingerprint, baseline);
+    assert.equal(result.body.data.session.peripheralsBaselineFingerprint, baseline);
   }
 });
 
@@ -317,7 +338,7 @@ test('format migration neither clears an existing lock nor accepts an unapproved
         assert.equal(result.body.data.alertsCreated, 0);
         assert.equal('lastPeripheralsFingerprint' in result.sessionWrites[0], false);
       } else {
-        assert.equal(result.sessionWrites[0].peripheralsBaselineFingerprint, baseline);
+        assert.equal(result.body.data.session.peripheralsBaselineFingerprint, baseline);
       }
     }
   }
@@ -351,10 +372,12 @@ test('an event observed before unlock is recorded once without locking again', a
   await heartbeat(session, input, token, undefined, alerts);
   assert.equal(alerts.size, 1);
   const fresh = await heartbeat(session, { system: { peripheralUnlockNonce: unlockNonce, peripheralEvents: [
-    { ...events[0], id: '56acf7cc-ce81-40ac-82a8-214fc4af8bfe', unlockNonce }
+    { ...events[0], id: '56acf7cc-ce81-40ac-82a8-214fc4af8bfe', unlockNonce },
+    { ...events[0], id: '580130a4-ed9d-4a4c-a25d-9023df603d3d' },
   ] } });
   assert.equal(fresh.body.data.session.lockdown, true);
   assert.equal(fresh.body.data.alertsCreated, 1);
+  assert.deepEqual(fresh.usbBatchSizes, [2]);
 });
 
 test('a persistent watcher event supplies the fingerprint that the next unlock approves', async () => {

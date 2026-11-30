@@ -4,7 +4,7 @@ import { mobileRecoveryToken } from '@/lib/mobile-recovery-token';
 import { ClientReconnectSchema } from '@cwnupaa/proctor-shared';
 import { LoginFlowError } from '@/lib/room-login-policy';
 import { prisma } from '@/lib/db';
-import { isPublicTestExam } from '@/lib/public-test';
+import { readSessionRoomPolicy } from '@/lib/session-room-policy';
 import { publicClientSession, verifyClientTokenValueForSession } from '@/lib/client-auth';
 import { verifyPairSecret } from '@/lib/pairing-security';
 import { withSessionWrite, SessionWriteQueueError } from '@/lib/session-write';
@@ -27,17 +27,31 @@ async function handlePost(request: Request) {
     }
     if (!pairing || !['RECOVERY', 'TEST_DESKTOP_RECOVERY'].includes(pairing.purpose) || !pairing.recoverySessionId
       || !verifyPairSecret('RECOVERY', input.recoverySecret, pairing.recoveryTokenHash)) return fail('恢复二维码无效，请在已登录的电脑端重新生成', 403);
-    if (pairing.purpose === 'TEST_DESKTOP_RECOVERY' && !await isPublicTestExam((await prisma.clientSession.findUnique({ where: { id: pairing.recoverySessionId } }))?.examId || '')) return fail('恢复二维码无效', 403);
-    if (input.sessionId && input.sessionId !== pairing.recoverySessionId) return fail('恢复二维码不属于该考试会话', 403);
+    const testRecovery = pairing.purpose === 'TEST_DESKTOP_RECOVERY';
+    const wrongSession = Boolean(input.sessionId && input.sessionId !== pairing.recoverySessionId);
+    if (!testRecovery && wrongSession) return fail('恢复二维码不属于该考试会话', 403);
     const token = mobileRecoveryToken(pairing.id, pairing.recoverySessionId, input.deviceId, input.recoverySecret);
     const result = await withSessionWrite(pairing.recoverySessionId, async (tx) => {
-      const session = await tx.clientSession.findUnique({ where: { id: pairing.recoverySessionId! }, include: { exam: true, candidate: { select: { startedAt: true, status: true } } } });
+      const session = await tx.clientSession.findUnique({ where: { id: pairing.recoverySessionId! }, include: {
+        exam: { select: {
+          startAt: true, latestStartAt: true, endAt: true, flexible: true, contestRule: true, durationMinutes: true,
+          requireFrontCamera: true, requireMiniProgram: true,
+        } },
+        candidate: { select: { startedAt: true, status: true } },
+      } });
+      // Validate test-only recovery and derive the returned requirements from
+      // the same session and settings snapshot.
+      const testRoom = testRecovery && session ? await readSessionRoomPolicy(tx, session.examId, session.candidateId) : null;
+      if (testRecovery && !testRoom?.publicTest) return { error: 'INVALID_TEST' as const };
+      if (wrongSession) return { error: 'WRONG_SESSION' as const };
       if (!session || session.revokedAt) return { error: 'REVOKED' as const };
       const now = new Date();
       const firstStartedAt = session.candidate.startedAt || session.startedAt;
       if (session.status === 'FINISHED' || session.candidate.status === 'FINISHED' || effectiveEnd(session.exam, firstStartedAt) <= now) return { error: 'FINISHED' as const };
       if (session.desktopDeviceId !== pairing.desktopDeviceId) return { error: 'INVALID' as const };
-      const currentPair = await tx.pairingSession.findUnique({ where: { id: pairing.id } });
+      const currentPair = await tx.pairingSession.findUnique({ where: { id: pairing.id }, select: {
+        purpose: true, recoverySessionId: true, desktopDeviceId: true, expiresAt: true, recoveryTokenHash: true, claimedAt: true,
+      } });
       if (!currentPair || currentPair.purpose !== pairing.purpose || currentPair.recoverySessionId !== session.id
         || currentPair.desktopDeviceId !== session.desktopDeviceId || currentPair.expiresAt <= now
         || !verifyPairSecret('RECOVERY', input.recoverySecret, currentPair.recoveryTokenHash)) return { error: 'EXPIRED' as const };
@@ -45,8 +59,10 @@ async function handlePost(request: Request) {
       // phone. Replaying the same claim cannot rotate a later phone's token.
       if (currentPair.claimedAt && (session.miniProgramDeviceId !== input.deviceId
         || !verifyClientTokenValueForSession(token.token, session, 'MINIPROGRAM'))) return { error: 'EXPIRED' as const };
-      const room = await tx.examRoom.findFirst({ where: { examId: session.examId, candidates: { some: { candidateId: session.candidateId } } }, select: { requireFrontCamera: true, requireSecondCamera: true, loginMode: true } });
-      const requireSecondCamera = room?.requireSecondCamera ?? session.exam.requireMiniProgram;
+      const room = testRoom ?? await readSessionRoomPolicy(tx, session.examId, session.candidateId);
+      const requireSecondCamera = room.requireSecondCamera ?? session.exam.requireMiniProgram;
+      const { exam: _exam, candidate: _candidate, ...sessionRow } = session;
+      let refreshed = sessionRow;
       if (!currentPair.claimedAt) {
         const claimed = await tx.pairingSession.updateMany({
           where: { id: pairing.id, purpose: pairing.purpose, recoverySessionId: session.id,
@@ -54,21 +70,24 @@ async function handlePost(request: Request) {
           data: { claimedAt: now },
         });
         if (!claimed.count) return { error: 'EXPIRED' as const };
+        const data = {
+          miniProgramDeviceId: input.deviceId, miniProgramTokenHash: token.tokenHash,
+          ...(testRecovery ? { status: resumedSessionStatus(session, firstStartedAt), desktopOfflineAt: null, lastDesktopSeenAt: now } : {}),
+          lastMiniProgramSeenAt: now, miniProgramOfflineAt: null, updatedAt: now,
+        };
+        // The locked session snapshot already has the fields returned to the phone.
+        await tx.clientSession.updateMany({ where: { id: session.id }, data });
+        refreshed = { ...sessionRow, ...data };
       }
-      const { exam: _exam, candidate: _candidate, ...sessionRow } = session;
-      const refreshed = currentPair.claimedAt ? sessionRow : await tx.clientSession.update({ where: { id: session.id }, data: {
-        miniProgramDeviceId: input.deviceId, miniProgramTokenHash: token.tokenHash,
-        ...(pairing.purpose === 'TEST_DESKTOP_RECOVERY' ? { status: resumedSessionStatus(session, firstStartedAt), desktopOfflineAt: null, lastDesktopSeenAt: now } : {}),
-        lastMiniProgramSeenAt: now, miniProgramOfflineAt: null,
-      } });
       return { session: refreshed, requirements: {
-        saveFullRecording: session.exam.saveFullRecording, saveIncidentRecording: session.exam.saveIncidentRecording, reactionEnabled: session.exam.reactionEnabled,
-        requireFrontCamera: room?.requireFrontCamera ?? session.exam.requireFrontCamera,
-        requireSecondCamera, loginMode: room?.loginMode ?? 'CREDENTIALS', isPublicTest: await isPublicTestExam(session.examId, tx),
+        requireFrontCamera: room.requireFrontCamera ?? session.exam.requireFrontCamera,
+        requireSecondCamera, loginMode: room.loginMode ?? 'CREDENTIALS', isPublicTest: room.publicTest,
       } };
     }, { signal: request.signal });
     if ('error' in result) {
       if (result.error === 'REVOKED') return revokedClientSessionResponse();
+      if (result.error === 'INVALID_TEST') return fail('恢复二维码无效', 403);
+      if (result.error === 'WRONG_SESSION') return fail('恢复二维码不属于该考试会话', 403);
       return fail(result.error === 'EXPIRED' ? '恢复二维码已使用或过期，请在电脑端刷新' : '原考试会话不可恢复，请重新登录', result.error === 'EXPIRED' ? 410 : 409);
     }
     return ok({ sessionId: result.session.id, session: publicClientSession(result.session),

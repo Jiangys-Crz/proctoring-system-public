@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ExternalLink, Eye, EyeOff, LoaderCircle, Menu, RefreshCw } from 'lucide-react';
+import { ArrowLeft, ExternalLink, Eye, EyeOff, LoaderCircle, Menu, RefreshCw, Unlink } from 'lucide-react';
 import type { ContestLiveResponse, ContestLiveSettingsPatch } from '@/lib/contest-live-settings';
 import { api } from './api';
 import { AnalyticsPanel, LiveSettings, MediaPanel, ScenePresets, ScoreboardPanel, SourceStatus, SpotlightPanel, TeamViewPanel, TickerPanel, TitlesPanel, WidgetControls, sourceLabels } from './ContestLivePanels';
@@ -30,6 +30,7 @@ export function ContestLiveAdmin({ examId, examName }: { examId: string; examNam
   const scoreboardPreviewUrl = `${overlayUrl}?view=scoreboard&preview=1`;
   const [data, setData] = useState<ContestLiveResponse | null>(null);
   const [showPreview, setShowPreview] = useState(false);
+  const [unlinkRetryAt, setUnlinkRetryAt] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
@@ -113,17 +114,32 @@ export function ContestLiveAdmin({ examId, examName }: { examId: string; examNam
     if (!data) return false;
     const nameChanged = settings.teamNameTemplate !== undefined && settings.teamNameTemplate !== data.settings.teamNameTemplate;
     const message = settings.freeze?.revealed ? '已保存揭晓设置，正在同步榜单'
-      : nameChanged ? '已保存直播与大屏名称模板' : settings.visualConfig ? '已保存本场直播外观' : '已应用到直播';
+      : nameChanged ? '已保存 XCPC Live 和 XCPC 大屏的名称模板' : settings.visualConfig ? '已保存本场直播外观' : '已应用到直播';
     const saved = await perform(() => api<Pick<ContestLiveResponse, 'settings'>>(endpoint, { method: 'PATCH', body: JSON.stringify(settings) }), message);
     if (saved && (nameChanged || settings.freeze || settings.scoreboard?.version)) setReload(value => value + 1);
     return saved;
+  }
+
+  async function unlink() {
+    const expectedFreezeAt = data?.settings.freeze.at ?? unlinkRetryAt;
+    if (!expectedFreezeAt || busyRef.current) return;
+    if (hasFreeze && !window.confirm('解绑本场 XCPC Live？公开直播和 OBS 链接将停止访问，导播设置和预设会保留。')) return;
+    try {
+      const saved = await perform(() => api<Pick<ContestLiveResponse, 'settings'>>(endpoint, {
+        method: 'PATCH', body: JSON.stringify({ freeze: { at: null }, expectedFreezeAt }),
+      }), '已解绑 XCPC Live');
+      setUnlinkRetryAt(saved ? null : expectedFreezeAt);
+      if (saved) setShowPreview(false);
+    } finally {
+      setReload(value => value + 1);
+    }
   }
 
   return <div className={`grid management-page ${styles.liveWorkspace}`}>
     <header className={styles.header}>
       <div>
         <Link className={styles.back} href="/dashboard/live/contests"><ArrowLeft size={16} aria-hidden="true" />返回考试列表</Link>
-        <h1>{examName}</h1>
+        <h1>{examName} · XCPC Live</h1>
         {data && <p className={styles.status}>{sourceLabels[data.contest.exam.source]}{data.contest.exam.frozen ? ' · 已封榜' : ''}</p>}
       </div>
       <div className={styles.actions}>
@@ -135,13 +151,14 @@ export function ContestLiveAdmin({ examId, examName }: { examId: string; examNam
           disabled={busy || data.settings.freeze.revealed || Date.parse(data.settings.freeze.at) > Date.now()}
           onClick={() => patch({ freeze: { revealed: true } })}>揭晓直播榜单</button>}
         {hasFreeze ? <a className="button" href={previewUrl} target="_blank" rel="noreferrer"><ExternalLink size={16} aria-hidden="true" />打开直播预览</a> : <button type="button" className="button" disabled><ExternalLink size={16} aria-hidden="true" />打开直播预览</button>}
-        {hasFreeze ? <a className="button secondary" href={scoreboardPreviewUrl} target="_blank" rel="noreferrer"><ExternalLink size={16} aria-hidden="true" />打开榜单大屏</a> : <button type="button" className="button secondary" disabled><ExternalLink size={16} aria-hidden="true" />打开榜单大屏</button>}
+        {hasFreeze ? <a className="button secondary" href={scoreboardPreviewUrl} target="_blank" rel="noreferrer"><ExternalLink size={16} aria-hidden="true" />打开 XCPC 大屏</a> : <button type="button" className="button secondary" disabled><ExternalLink size={16} aria-hidden="true" />打开 XCPC 大屏</button>}
+        {(hasFreeze || unlinkRetryAt) && <button type="button" className="button secondary" disabled={busy} onClick={() => void unlink()}><Unlink size={16} aria-hidden="true" />{hasFreeze ? '解绑 XCPC Live' : '重试断开 XCPC Live 连接'}</button>}
       </div>
     </header>
-    <nav className={styles.tabs} aria-label="赛事直播" data-open={menuOpen || undefined}>
+    <nav className={styles.tabs} aria-label="XCPC Live" data-open={menuOpen || undefined}>
       <button className={styles.tabMenu} type="button" aria-controls="contest-live-navigation"
-        aria-expanded={menuOpen} aria-label="赛事直播导航" onClick={() => setMenuOpen(value => !value)}><Menu size={22} aria-hidden /></button>
-      <Link className={styles.liveBrand} href={adminUrl}>ICPC Live 3</Link>
+        aria-expanded={menuOpen} aria-label="XCPC Live 导航" onClick={() => setMenuOpen(value => !value)}><Menu size={22} aria-hidden /></button>
+      <Link className={styles.liveBrand} href={adminUrl}>XCPC Live</Link>
       <div className={styles.tabLinks} id="contest-live-navigation">
         {tabs.map(([slug, label]) => <Link key={slug} href={`${adminUrl}?tab=${slug}`} scroll={false}
           onClick={() => setMenuOpen(false)} aria-current={tab === slug ? 'page' : undefined}>{label}</Link>)}
@@ -149,11 +166,11 @@ export function ContestLiveAdmin({ examId, examName }: { examId: string; examNam
     </nav>
     {(loadError || actionError) && <div className="exam-editor-error" role="alert">{actionError || loadError}</div>}
     {data?.contest.sourceError && <div className="exam-editor-error" role="alert">数据源异常：{data.contest.sourceError}</div>}
-    <p className={styles.status} role="status">{busy ? '正在应用直播操作…'
+    <p className={styles.status} role="status">{busy ? '正在应用 XCPC Live 操作…'
       : status === '已保存揭晓设置，正在同步榜单' && data?.settings.freeze.revealed && !data.contest.exam.frozen && !data.contest.sourceError
         ? '已揭晓直播榜单' : status}</p>
     {hasFreeze && showPreview && <ContestLiveFloatingPreview examId={examId} src={previewUrl} close={() => setShowPreview(false)} />}
-    {!data && !loadError && <div className="card" role="status"><LoaderCircle size={17} aria-hidden="true" className="spin" /> 正在读取直播</div>}
+    {!data && !loadError && <div className="card" role="status"><LoaderCircle size={17} aria-hidden="true" className="spin" /> 正在读取 XCPC Live</div>}
     {data && <>
       {!hasFreeze && tab !== 'settings' && <div className={`card ${styles.panel}`}>
         <p>设置直播封榜时间后即可使用导播和直播预览。</p>

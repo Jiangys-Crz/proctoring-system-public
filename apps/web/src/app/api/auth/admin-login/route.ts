@@ -7,6 +7,7 @@ import { AuthError, requireTrustedMutation, setSessionCookie } from '@/lib/auth'
 import { digestPasswordForStorage, PASSWORD_DIGEST_ALGORITHM } from '@/lib/password-crypto';
 import { consumeAdministratorLoginAttempt, consumeAdministratorPasswordAttempt } from '@/lib/login-attempts';
 import { UploadSecurityError } from '@/lib/upload-security';
+import { admittedAdministratorLogin } from '@/lib/request-admission';
 
 const AdminLoginSchema = z.object({
   username: z.string().trim().min(1).max(191),
@@ -15,6 +16,10 @@ const AdminLoginSchema = z.object({
 }).refine(input => Boolean(input.password || input.passwordDigest), { message: '缺少密码', path: ['password'] });
 
 export async function POST(request: Request) {
+  return admittedAdministratorLogin(request, () => authenticate(request));
+}
+
+async function authenticate(request: Request) {
   try {
     requireTrustedMutation(request);
     const input = await parseBody(request, AdminLoginSchema, 16 * 1024);

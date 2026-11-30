@@ -3,15 +3,15 @@ const { readFileSync } = require('node:fs');
 const vm = require('node:vm');
 const { test } = require('node:test');
 const renderer = readFileSync(require.resolve('../src/renderer/renderer.js'), 'utf8');
-const source = renderer.slice(renderer.indexOf('async function checkServerConnection()'), renderer.indexOf('async function saveServerUrlFromInput()'));
+const source = renderer.slice(renderer.indexOf('function checkServerConnection()'), renderer.indexOf('async function saveServerUrlFromInput()'));
 function harness(api, probes) {
   const classes = new Set(), errors = [];
   const state = { serverUrl: 'https://old.test', serverCheckRequestId: 0 };
   const element = { parentElement: { classList: { add: value => classes.add(value), remove: (...values) => values.forEach(value => classes.delete(value)) } } };
   const context = vm.createContext({ state, api, $: () => element, allowCurrentServerHost: async () => {},
-    buildConnectionDiagnostics: async () => { state.networkAccessProbe = probes; },
+    probeServerAccess: async () => probes,
     networkAccessOk: () => !!state.networkAccessProbe?.some(probe => probe.ok), showError: error => errors.push(error),
-    setCheck() {}, ensureUploadFlushTimer() {}, flushUploadQueue() {}, flushPendingAlerts() {}, friendlyNetworkError: error => error.message,
+    setCheck() {}, ensureAlertFlushTimer() {}, flushPendingAlerts() {}, friendlyNetworkError: error => error.message,
   });
   vm.runInContext(source, context);
   return { context, state, element, classes, errors };

@@ -43,6 +43,20 @@
   Var proctorPrerequisitePreviousDirectory
 
   Function ProctorCheckWindowsPrerequisites
+    !ifdef APP_32
+      !ifdef APP_64
+        ${IfNot} ${RunningX64}
+      !endif
+      ${If} ${IsWin7}
+      ${AndIfNot} ${FileExists} "$SYSDIR\MFPlat.dll"
+        MessageBox MB_OK|MB_ICONSTOP "32 位 Win7 屏幕采集需要 Media Foundation。请管理员为 Win7 SP1 N/KN 安装微软 Media Feature Pack（KB968211），重启后再运行本安装包。现有客户端尚未被替换。" /SD IDOK
+        SetErrorLevel 3
+        Quit
+      ${EndIf}
+      !ifdef APP_64
+        ${EndIf}
+      !endif
+    !endif
     ${IfNot} ${IsWin7}
       !ifdef CWNUPAA_WINDOWS_REQUIRE_UCRT
         ${AndIfNot} ${IsWin8}

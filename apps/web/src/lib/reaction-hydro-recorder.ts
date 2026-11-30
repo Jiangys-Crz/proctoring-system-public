@@ -17,7 +17,10 @@ export async function createHydroReactionPollState(exam: ConfiguredExam): Promis
   const cutover = exam.reactionConfig?.initializedAt;
   if (!cutover) throw new Error('REACTION_HYDRO_NOT_INITIALIZED');
   const existing = await prisma.reaction.findMany({ where: { examId: exam.id, sourceSubmittedAt: { gte: cutover }, status: { not: 'DELETED' } }, select: { submissionId: true } });
-  return { cutover: +cutover, hashes: new Map(), known: new Set(existing.map(row => row.submissionId)) };
+  // Legacy exams may have saved Hydro ObjectIds. The local submission scan
+  // cannot verify those recordings, so leave them outside deletion reconciliation.
+  const known = existing.map(row => row.submissionId).filter(id => exam.platform !== 'HYDRO' || !/^[a-f\d]{24}$/i.test(id));
+  return { cutover: +cutover, hashes: new Map(), known: new Set(known) };
 }
 
 function problemLabel(order: number) {

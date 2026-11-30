@@ -1,9 +1,12 @@
+import type { Metadata } from 'next';
 import { notFound, redirect } from 'next/navigation';
 import { ContestLiveAdmin } from '@/components/ContestLiveAdmin';
 import { getCurrentUser } from '@/lib/auth';
 import { isContestLiveSupported } from '@/lib/contest-live-contract';
 import { prisma } from '@/lib/db';
 import { canManageExam } from '@/lib/permissions';
+
+export const metadata: Metadata = { title: 'XCPC Live' };
 
 export default async function ContestLiveAdminPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;

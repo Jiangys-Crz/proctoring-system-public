@@ -90,15 +90,24 @@ test('login JSON limits apply to both Content-Length and chunked streams', async
 });
 
 test('legacy/new administrator login and account aliases share the password attempt budget', async () => {
-  const originals = { lookup: prisma.user.findUnique, upsert: prisma.requestRateBucket.upsert, compare: bcrypt.compare };
+  const originals = {
+    lookup: prisma.user.findUnique, upsert: prisma.requestRateBucket.upsert,
+    transaction: prisma.$transaction, compare: bcrypt.compare,
+  };
   const counts = new Map<string, number>();
   let passwordChecks = 0;
   prisma.user.findUnique = (async () => ({ id: 'same-admin', passwordHash: 'fixture', status: 'ACTIVE', associationImported: false })) as never;
-  prisma.requestRateBucket.upsert = (async (input: { where: { id: string } }) => {
-    const count = (counts.get(input.where.id) || 0) + 1;
-    counts.set(input.where.id, count);
+  const upsert = async ({ where, create, update }: {
+    where: { id: string }; create: { count: number }; update: { count: { increment: number } };
+  }) => {
+    const previous = counts.get(where.id);
+    const count = previous === undefined ? create.count : previous + update.count.increment;
+    counts.set(where.id, count);
     return { count };
-  }) as never;
+  };
+  prisma.requestRateBucket.upsert = upsert as never;
+  prisma.$transaction = (async (run: (tx: { requestRateBucket: { upsert: typeof upsert } }) => unknown) =>
+    run({ requestRateBucket: { upsert } })) as never;
   bcrypt.compare = (async () => { passwordChecks++; return false; }) as typeof bcrypt.compare;
   try {
     for (let index = 0; index < 20; index++) {
@@ -110,7 +119,10 @@ test('legacy/new administrator login and account aliases share the password atte
     assert.equal((await login(request({ account: 'another-alias', password: 'guess' }))).status, 429);
     assert.equal(passwordChecks, 20, 'rate limits are checked before bcrypt');
   } finally {
-    prisma.user.findUnique = originals.lookup; prisma.requestRateBucket.upsert = originals.upsert; bcrypt.compare = originals.compare;
+    prisma.user.findUnique = originals.lookup;
+    prisma.requestRateBucket.upsert = originals.upsert;
+    prisma.$transaction = originals.transaction;
+    bcrypt.compare = originals.compare;
   }
 });
 

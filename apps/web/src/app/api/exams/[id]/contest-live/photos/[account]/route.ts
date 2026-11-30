@@ -4,7 +4,8 @@ import { AuthError } from '@/lib/auth';
 import { contestLiveHeaders, contestLiveViewer, contestLiveViewerUnchanged, normalizeContestLiveAccount, requireContestLiveManager } from '@/lib/contest-live-access';
 import { readContestLiveBody } from '@/lib/contest-live-body';
 import { contestLiveApiPath, contestLivePhotoAccountHash } from '@/lib/contest-live-broadcast';
-import { readContestLiveRoster } from '@/lib/contest-live-data';
+import { readContestLiveRoster, readSharedContestLiveRoster } from '@/lib/contest-live-data';
+import { readContestPhotoBytes, readContestPhotoMetadata } from '@/lib/contest-image-data';
 import { contestLiveActiveTeams } from '@/lib/contest-live-media';
 import { assertContestLivePhotoTarget } from '@/lib/contest-live-media-token';
 import { prisma } from '@/lib/db';
@@ -59,30 +60,29 @@ export async function GET(request: Request, { params }: Context) {
   try {
     const { id, account: photoId } = await params;
     const viewer = await contestLiveViewer(request, id);
-    if (!viewer.mediaAllowed) throw new AuthError('该赛事直播未公开队伍照片', 403);
+    if (!viewer.mediaAllowed) throw new AuthError('本场 XCPC Live 未公开队伍照片', 403);
     const query = new URL(request.url).searchParams;
     const teamId = query.get('teamId') || '';
     let accountHashes: string[] | undefined;
     if (!viewer.manage) {
       if (!viewer.access || !contestLiveActiveTeams(viewer.settings).has(teamId)) throw new AuthError('该队伍照片未在直播中展示', 403);
       assertContestLivePhotoTarget(query.get('target') || '', id, teamId, photoId, viewer.access);
-      const source = await readContestLiveRoster(id);
+      const source = await readSharedContestLiveRoster(id);
       const team = source?.roster.teams.find(team => team.id === teamId);
       if (!team) throw new AuthError('队伍照片不存在', 404);
       accountHashes = team.accounts.map(contestLivePhotoAccountHash);
     }
-    const photo = await prisma.contestLivePhoto.findUnique({
-      where: { id: photoId, examId: id, ...(accountHashes && { accountHash: { in: accountHashes } }) },
-      select: { image: true, accountHash: true },
-    });
-    if (!photo) return fail('队伍照片不存在', 404);
+    const photo = await readContestPhotoMetadata(id, photoId);
+    if (!photo || (accountHashes && !accountHashes.includes(photo.accountHash))) return fail('队伍照片不存在', 404);
+    const image = await readContestPhotoBytes(id, photo);
+    if (!image) return fail('队伍照片不存在', 404);
     const [latest, source] = await Promise.all([
-      contestLiveViewer(request, id), viewer.manage ? null : readContestLiveRoster(id),
+      contestLiveViewer(request, id), viewer.manage ? null : readSharedContestLiveRoster(id),
     ]);
     if (!contestLiveViewerUnchanged(viewer, latest)) throw new AuthError('队伍照片授权已失效', 403);
     if (!viewer.manage && !source?.roster.teams.some(team => team.id === teamId &&
       team.accounts.some(account => contestLivePhotoAccountHash(account) === photo.accountHash))) return fail('队伍照片不存在', 404);
-    return new Response(photo.image, { headers: { ...contestLiveHeaders, 'content-type': 'image/webp', 'content-length': String(photo.image.byteLength) } });
+    return new Response(image, { headers: { ...contestLiveHeaders, 'content-type': 'image/webp', 'content-length': String(image.byteLength) } });
   } catch (error) { return photoError(error); }
 }
 

@@ -56,7 +56,7 @@ export function admittedContestLiveRead(request: Request, work: () => Promise<Re
 }
 
 export function admittedContestDisplayRead(request: Request, work: () => Promise<Response>) {
-  return admittedRead(request, acquireContestDisplay, '大屏数据加载繁忙，请稍后重试', work);
+  return admittedRead(request, acquireContestDisplay, 'XCPC 大屏数据加载繁忙，请稍后重试', work);
 }
 
 export async function admittedContestDisplayConnection(request: Request, work: () => Promise<Response>) {
@@ -66,7 +66,7 @@ export async function admittedContestDisplayConnection(request: Request, work: (
     return await withReadSlot(acquireContestDisplay, work, request.signal);
   } catch (error) {
     if (!isRequestAdmissionError(error)) throw error;
-    const response = fail('大屏数据加载繁忙，请稍后重试', 503);
+    const response = fail('XCPC 大屏数据加载繁忙，请稍后重试', 503);
     response.headers.set('Retry-After', '2');
     return response;
   }

@@ -5,7 +5,7 @@ const vm = require('node:vm');
 
 const source = readFileSync(require.resolve('../src/renderer/renderer.js'), 'utf8');
 const alertSource = source.slice(source.indexOf('async function reportAlert('), source.indexOf('async function runWithButtonBusy('));
-const heartbeatSource = source.slice(source.indexOf('function normalizedSecurityList('), source.indexOf('function recordStream('));
+const heartbeatSource = source.slice(source.indexOf('function normalizedSecurityList('), source.indexOf('function waitForWhipIce('));
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
 function harness() {
@@ -15,19 +15,19 @@ function harness() {
     desktopInfo: { deviceId: 'desktop' }, requirements: {}, monitoringGeneration: 1,
     baselineFingerprint: 'baseline', heartbeatSnapshot: null, monitoringStarting: true,
     heartbeatSnapshotFreshness: { scope: 'https://api.test:session-1:1', observedAt: clock.now },
-    recordingBuffers: new Map(), rtmpStreamingChannels: new Set(), whipStartingChannels: new Set()
+    rtmpStreamingChannels: new Set(), whipStartingChannels: new Set()
   };
-  const saved = new Map(), pending = new Map(), requests = [], marks = [], heartbeats = [], scans = [];
+  const saved = new Map(), pending = new Map(), requests = [], heartbeats = [], scans = [];
   const transport = { online: true, snapshot: {}, scanFailure: false };
-  let eventId = 0, timer = 0, flushes = 0;
+  let eventId = 0, timer = 0;
   const context = vm.createContext({
     saveRendererRecovery: async () => {},
     state, console: { warn() {} }, AbortController, performance: { now: () => clock.now },
     Date: class extends Date { constructor(...args) { super(...(args.length ? args : [clock.now])); } static now() { return clock.now; } },
-    lastAlertReports: new Map(), pendingAlertReports: pending, alertRequests: new Set(), evidenceFlushTimers: new Set(),
+    lastAlertReports: new Map(), pendingAlertReports: pending, alertRequests: new Set(),
+    crypto: { randomUUID: () => `event-${++eventId}` },
     ALERT_COOLDOWN_MS: 5 * 60_000,
     window: {
-      proctorUploadId: () => `event-${++eventId}`, proctorEvidenceChannel: () => 'DESKTOP_SCREEN',
       setTimeout: () => ++timer, clearTimeout() {},
       proctorApi: { getSecuritySnapshot: async () => {
         scans.push(clock.now);
@@ -37,11 +37,10 @@ function harness() {
       }, getPeripheralSnapshot: async () => ({ peripheralScanOk: true, peripheralsFingerprint: transport.snapshot.peripheralsFingerprint || 'stable-usb' }), setWindowMode: async () => {} },
       proctorWindowPolicy: () => ({ mode: 'floating', cheating: false })
     },
-    withUploadStore: async (_mode, action) => action({
+    withAlertStore: async (_mode, action) => action({
       put: value => saved.set(value.id, structuredClone(value)), delete: key => saved.delete(key), getAll: () => [...saved.values()]
     }),
-    ensureUploadFlushTimer() {}, markRecordingEvent: event => marks.push(event),
-    flushRecorders: () => { flushes++; }, flushUploadQueue: async () => {},
+    ensureAlertFlushTimer() {},
     fetchJsonFromRenderer: async (_path, options) => {
       requests.push(JSON.parse(options.body));
       if (!transport.online) throw new Error('offline');
@@ -49,7 +48,7 @@ function harness() {
     },
     currentServerHosts: () => ['api.test'], errorMessage: error => error.message,
     api: async (_path, options) => { heartbeats.push(JSON.parse(options.body)); return { session: state.session }; },
-    examConnection: { connected() {} }, watchScreenControl() {}, startSegmentRecorders() {},
+    examConnection: { connected() {} }, watchScreenControl() {},
     startRtmpStreams: async () => {}, $: () => ({ classList: { toggle() {} } }), updateLocalPreviews() {}
   });
   vm.runInContext(source.slice(source.indexOf('function acceptSessionSnapshot('), source.indexOf('function clientAuthHeaders(')), context);
@@ -59,7 +58,7 @@ function harness() {
     context.observeSecuritySnapshot(snapshot, { generation: state.monitoringGeneration, sessionId: state.session.id, serverUrl: state.serverUrl });
     await settle();
   };
-  return { context, clock, state, transport, saved, pending, requests, marks, heartbeats, scans, observe, flushes: () => flushes };
+  return { context, clock, state, transport, saved, pending, requests, heartbeats, scans, observe };
 }
 
 test('continuous process/network anomalies do not repeat after cooldown or list reordering', async () => {
@@ -72,8 +71,6 @@ test('continuous process/network anomalies do not repeat after cooldown or list 
     await h.observe({ disallowedProcesses: ['a.exe', 'b.exe'], networkRemotes: ['a.test', 'b.test'] });
   }
   assert.equal(h.requests.length, 2);
-  assert.equal(h.marks.length, 2);
-  assert.equal(h.flushes(), 2);
 });
 
 test('new members remain in heartbeat details without restarting the ongoing direct-report episode', async () => {
@@ -101,10 +98,9 @@ test('real recovery allows a new incident within five minutes, but missing scans
   await h.observe({ disallowedProcesses: ['a.exe'] });
   assert.equal(h.requests.length, 2);
   assert.notEqual(h.requests[0].eventId, h.requests[1].eventId);
-  assert.equal(h.marks.length, 2);
 });
 
-test('separate offline incidents preserve both queued event IDs and evidence through retry', async () => {
+test('separate offline incidents preserve both queued event IDs and timestamps through retry', async () => {
   const h = harness(); h.transport.online = false;
   await h.observe({ disallowedProcesses: ['a.exe'] });
   for (let i = 0; i <= 6; i++) {
@@ -121,7 +117,6 @@ test('separate offline incidents preserve both queued event IDs and evidence thr
   assert.deepEqual(h.requests.slice(2).map(item => item.eventId), eventIds);
   assert.equal(h.saved.size, 0);
   assert.equal(h.pending.size, 0);
-  assert.equal(h.marks.length, 2, 'transport retries do not open duplicate recording windows');
 });
 
 test('network monitor diagnostics remain one episode through short recoveries or severity downgrades', async () => {
@@ -151,10 +146,10 @@ test('network monitor diagnostics remain one episode through short recoveries or
 
 test('ordinary instantaneous alerts retain their existing cooldown', async () => {
   const h = harness();
-  assert.equal(await h.context.reportAlert('SCREEN_SWITCH', 4, 'focus lost', true), true);
-  assert.equal(await h.context.reportAlert('SCREEN_SWITCH', 4, 'focus lost', true), false);
+  assert.equal(await h.context.reportAlert('SCREEN_SWITCH', 4, 'focus lost'), true);
+  assert.equal(await h.context.reportAlert('SCREEN_SWITCH', 4, 'focus lost'), false);
   h.clock.now += 5 * 60_000;
-  assert.equal(await h.context.reportAlert('SCREEN_SWITCH', 4, 'focus lost', true), true);
+  assert.equal(await h.context.reportAlert('SCREEN_SWITCH', 4, 'focus lost'), true);
   assert.equal(h.requests.length, 2);
 });
 
@@ -237,7 +232,6 @@ test('reusing an expired abnormal snapshot cannot create a direct alert or leak 
   await h.context.sendHeartbeat(); await settle();
   for (const field of ['processes', 'networkRemotes', 'vmSignals']) assert.equal(field in h.heartbeats.at(-1).system, false);
   assert.equal(h.requests.length, 0);
-  assert.equal(h.marks.length, 0);
   h.state.heartbeatSnapshotFreshness = { scope: 'https://api.test:session-1:1', observedAt: h.clock.now };
   h.state.monitoringGeneration = 2;
   await h.context.sendHeartbeat(); await settle();
@@ -280,7 +274,7 @@ test('short process recoveries and missing or widely separated healthy scans nev
     h.clock.now += 5000;
     await h.observe({ disallowedProcesses: ['a.exe'] });
   }
-  assert.equal(h.requests.length, 1, 'ten-second recovery flicker cannot create direct-report and recording storms');
+  assert.equal(h.requests.length, 1, 'ten-second recovery flicker cannot create direct-report storms');
   await h.observe({ disallowedProcesses: [] });
   h.clock.now += 60_000;
   await h.observe({ disallowedProcesses: [] });

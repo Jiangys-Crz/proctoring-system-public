@@ -128,7 +128,7 @@ export function SystemPageClient() {
       {message ? <div className="card" role={isError ? 'alert' : 'status'} style={{ color: isError ? '#b42318' : 'var(--accent-2)' }}>{message}</div> : null}
 
       <section className="card form" id="native-judge">
-        {panelHeader('native-judge', '判题机节点')}
+        {panelHeader('native-judge', '判题机管理')}
         {openPanel === 'native-judge' && <NativeJudgeNodesPanel />}
       </section>
 

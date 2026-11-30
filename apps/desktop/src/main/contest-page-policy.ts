@@ -1,11 +1,14 @@
 // Chromium creates a separate MIME-handler WebContents for a PDF stream.
 // The exam webview itself must never navigate to chrome:// or an extension.
 const pdfExtension = 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/';
+const pdfViewer = pdfExtension + 'index.html';
+
+export function isChromiumPdfViewerPage(url: string) { return url === pdfViewer; }
+
 export function chromiumPdfViewerResource(value: string, type: string, remoteDocument: string | undefined) {
-  const viewer = pdfExtension + 'index.html';
   if (remoteDocument === undefined) return false;
-  if (type === 'mainFrame') return value === viewer && (remoteDocument === '' || remoteDocument === viewer);
-  return remoteDocument === viewer && type !== 'subFrame'
+  if (type === 'mainFrame') return value === pdfViewer && (remoteDocument === '' || remoteDocument === pdfViewer);
+  return remoteDocument === pdfViewer && type !== 'subFrame'
     && (value.startsWith(pdfExtension) || value.startsWith('chrome://resources/'));
 }
 

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { validContestFreezeTime, type ContestLiveData, type ContestLiveFreeze, type ContestLiveTeam } from './contest-live-contract';
 import { contestTeamNameTemplateSchema, defaultContestTeamNameTemplate } from './contest-team-name';
 import { contestLiveVisualConfigSchema, type ContestLiveVisualConfig } from './contest-live-visual-config';
+import { contestLiveMedalPatchSchema, defaultContestLiveMedals, type ContestLiveMedals } from './contest-live-medals';
 
 const displayText = (length: number) => z.string().max(length);
 const identifier = z.string().min(1).max(255);
@@ -68,6 +69,7 @@ export const contestLiveTeamSlotCount = { single: 1, pvp: 2, split: 4 } as const
 export const contestLiveSettingsPatchSchema = z.object({
   teamNameTemplate: contestTeamNameTemplateSchema.optional(),
   visualConfig: contestLiveVisualConfigSchema.optional(),
+  medals: contestLiveMedalPatchSchema.optional(),
   freeze: z.object({ at: z.iso.datetime().nullable(), revealed: z.boolean() }).partial().strict().optional(),
   publicEnabled: z.boolean().optional(),
   publicMediaEnabled: z.boolean().optional(),
@@ -90,6 +92,7 @@ export type ContestLiveSettingsPatch = z.infer<typeof contestLiveSettingsPatchSc
 export type ContestLiveSettings = {
   teamNameTemplate: string;
   visualConfig: ContestLiveVisualConfig;
+  medals: ContestLiveMedals;
   freeze: ContestLiveFreeze;
   publicEnabled: boolean;
   publicMediaEnabled: boolean;
@@ -121,6 +124,7 @@ export type ContestLiveResponse = {
 export const defaultContestLiveSettings: ContestLiveSettings = {
   teamNameTemplate: defaultContestTeamNameTemplate,
   visualConfig: {},
+  medals: defaultContestLiveMedals,
   freeze: { at: null, revealed: false },
   publicEnabled: false,
   publicMediaEnabled: false,
@@ -149,6 +153,7 @@ export function mergeContestLiveSettings(base: ContestLiveSettings, input: Conte
     ...stored,
     ...patch,
     visualConfig: input.visualConfig ?? base.visualConfig,
+    medals: { ...base.medals, ...input.medals },
     freeze,
     ...(teamSlots && { teamSlots }),
     selectedTeamIds: Array.from(new Set(teamSlots ? teamSlots.flatMap(slot => slot ? [slot.teamId] : []) : input.selectedTeamIds ?? base.selectedTeamIds)),
@@ -173,6 +178,7 @@ export function mergeContestLiveSettings(base: ContestLiveSettings, input: Conte
 
 const storedContestLiveSettingsSchema = contestLiveSettingsPatchSchema.strip().extend({
   visualConfig: contestLiveVisualConfigSchema.catch({}).optional(),
+  medals: contestLiveMedalPatchSchema.catch({}).optional(),
 });
 
 export function readContestLiveSettings(value: unknown) {

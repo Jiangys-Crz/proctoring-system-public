@@ -29,14 +29,21 @@ function fixture(role = 'ADMIN') {
     alert: { groupBy: async () => { queryCount++; return [
       { candidateId: 'in-room', _count: { _all: 2 } }, { candidateId: 'unassigned', _count: { _all: 1 } }
     ]; } },
-    mediaSegment: { groupBy: async (query: any) => { queryCount++; aggregateQueries.push(query); return [{ examId: 'exam-1', _count: { _all: 7 }, _sum: { byteSize: 1234 } }]; } },
-    fileDeletionJob: { groupBy: async (query: any) => { queryCount++; aggregateQueries.push(query); return [{ examId: 'exam-2', _count: { _all: query.where.lastError ? 1 : 3 } }]; } }
+    mediaSegment: { groupBy: async (query: any) => { queryCount++; aggregateQueries.push(query); return [
+      { examId: 'exam-1', fullRecording: false, _count: { _all: 7 }, _sum: { byteSize: 1234 } },
+      { examId: 'exam-0', candidateId: 'without-alerts', fullRecording: true, _count: { _all: 5 }, _sum: { byteSize: 400 }, _min: { liveRecordingExpiresAt: new Date('2090-01-01T00:00:00Z') } },
+    ]; } },
+    fileDeletionJob: { groupBy: async (query: any) => { queryCount++; aggregateQueries.push(query); return [{ examId: 'exam-1', _count: { _all: 3, lastError: 1 } }]; } }
   };
   class AuthError extends Error {}
   const mocks: Record<string, unknown> = {
     '@/lib/db': { prisma: db }, '@/lib/auth': { AuthError, requireUser: async () => user },
     '@/lib/permissions': { canManageExam: () => assert.fail('per-exam permission queries must not run'), canAccessCandidate: () => true,
-      proctoredCandidateIds: async () => { queryCount++; return ['in-room', 'without-alerts']; } },
+      examAccessScope: () => ({}), monitorRoomScope: () => ({}), monitorCandidateScope: async () => {
+        if (role === 'SUPER_ADMIN') return {};
+        queryCount++;
+        return { OR: [{ exam: { administrators: { some: { userId: user.id } } } }, { id: { in: ['in-room', 'without-alerts'] } }] };
+      } },
     '@/lib/public-test': { publicTestExamId: async () => 'environment-test' },
     '@/lib/http': { ok: (data: unknown) => Response.json({ data }), fail: (message: string, status: number) => Response.json({ message }, { status }), toErrorMessage: String },
     '@/lib/recording-deletion': { RECORDING_CHANNELS: ['DESKTOP_SCREEN', 'DESKTOP_CAMERA', 'MOBILE_CAMERA', 'EVIDENCE_CLIP'] },
@@ -57,22 +64,26 @@ test('recording catalog keeps room scope, unassigned candidates and management p
   assert.equal(response.status, 200);
   const { data } = await response.json();
   assert.equal(data.length, 40);
-  assert.deepEqual(data.slice(0, 4).map((exam: any) => exam.canDelete), [true, true, false, false]);
+  assert.deepEqual(data.slice(0, 4).map((exam: any) => exam.canDelete), [false, true, false, false]);
   assert.equal(data[1].mediaCount, 7);
   assert.equal(data[1].bytes, 1234);
-  assert.equal(data[2].cleanupPending, 3);
-  assert.equal(data[2].cleanupFailed, 1);
+  assert.equal(data[1].cleanupPending, 3);
+  assert.equal(data[1].cleanupFailed, 1);
+  assert.equal(data[2].cleanupPending, 0);
   assert.equal(data[0].recordingCount, 3);
+  assert.equal(data[0].fullRecordingCount, 5);
+  assert.equal(data[0].fullRecordingNextExpiry, '2090-01-01T00:00:00.000Z');
   assert.deepEqual(data[0].rooms.map((room: any) => [room.id, room.candidates.map((candidate: any) => candidate.id)]), [
-    ['room-0', ['in-room']], ['__unassigned', ['unassigned']]
+    ['room-0', ['in-room', 'without-alerts']], ['__unassigned', ['unassigned']]
   ]);
   const queries = f.queries();
-  assert.equal(queries.count, 6, '40 exams require batched reads, not 40 additional management checks');
+  assert.equal(queries.count, 5, '40 exams require batched reads, not 40 additional management checks');
   assert.deepEqual(queries.exams.select.administrators.where, { userId: 'current-user' });
   const candidateScope = queries.exams.select.candidates.where;
-  assert.deepEqual(candidateScope.OR[2], { id: { in: ['in-room', 'without-alerts'] } });
+  assert.deepEqual(candidateScope.OR[1], { id: { in: ['in-room', 'without-alerts'] } });
   assert.deepEqual(queries.exams.select.rooms.select.candidates.where.candidate, candidateScope);
   assert.deepEqual(queries.aggregates[0].where.candidate, candidateScope);
+  assert.deepEqual(queries.aggregates[1].where.examId, { in: ['exam-1'] });
   assert.deepEqual(queries.exams.select.rooms.select.candidates.select, { candidateId: true }, 'reuse candidate identities without loading them once per room');
   assert.equal(queries.exams.select.candidates.select.password, undefined);
 });
@@ -83,5 +94,5 @@ test('super administrators may delete ended exams while active exams remain prot
   const { data } = await response.json();
   assert.deepEqual(data.slice(0, 4).map((exam: any) => exam.canDelete), [true, true, true, false]);
   assert.deepEqual(f.queries().exams.select.candidates.where, {});
-  assert.equal(f.queries().count, 5);
+  assert.equal(f.queries().count, 4);
 });

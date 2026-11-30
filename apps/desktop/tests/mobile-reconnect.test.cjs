@@ -4,12 +4,12 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 
 const renderer = fs.readFileSync(require.resolve('../src/renderer/renderer.js'), 'utf8');
-const start = renderer.indexOf('async function refreshMediaState()');
+const start = renderer.indexOf('function refreshMediaState()');
 const end = renderer.indexOf('\nfunction offlineDurationText()', start);
 const stopStart = renderer.indexOf('function stopMonitoringTimers()');
 const stopEnd = renderer.indexOf("\nwindow.addEventListener('online'", stopStart);
 const mobileUrlStart = renderer.indexOf('function mobileWebsiteUrl()');
-const mobileUrlEnd = renderer.indexOf('\nfunction mediaRtmpBase()', mobileUrlStart);
+const mobileUrlEnd = renderer.indexOf('\nfunction isNovaJudgeExam()', mobileUrlStart);
 const reconnectSource = renderer.slice(mobileUrlStart, mobileUrlEnd)
   + renderer.slice(start, end) + renderer.slice(stopStart, stopEnd);
 
@@ -56,7 +56,7 @@ function harness(options = {}) {
     serverNow: '2026-10-07T08:00:00Z', expiresAt: '2026-10-07T08:05:00Z'
   });
   const context = vm.createContext({
-    URL, URLSearchParams, Date: TestDate, performance: { now: () => clock.elapsed }, state, $: element,
+    URL, URLSearchParams, Date: TestDate, performance: { now: () => clock.elapsed }, examServerNow: () => clock.wall, state, $: element,
     api: async (path, request) => {
       requests.push({ path, input: request?.body ? JSON.parse(request.body) : null });
       if (options.api) return options.api(path, request);
@@ -83,7 +83,7 @@ function harness(options = {}) {
         }
       }
     },
-    clearInterval() {}, evidenceFlushTimers: new Set(), ensureUploadFlushTimer() {},
+    clearInterval() {}, ensureAlertFlushTimer() {},
     stopStream() {}, stopRtmpStreams() {}, stopReconnectLoop() {}, stopExamConnectionDisplay() {}
   });
   vm.runInContext(reconnectSource, context);
@@ -194,6 +194,8 @@ test('out-of-order media state responses cannot undo a newer disabled-camera res
   let requests = 0;
   const h = harness({ api: async () => ++requests === 1 ? oldResponse.promise : { session: { requireSecondCamera: false } } });
   const oldRun = h.context.refreshMediaState();
+  assert.equal(h.context.refreshMediaState(), oldRun);
+  h.state.monitoringGeneration++;
   await h.context.refreshMediaState();
   oldResponse.resolve({ session: { requireSecondCamera: true } });
   await oldRun;

@@ -99,7 +99,7 @@ export function toErrorMessage(error: unknown) {
       console.error('Database schema unavailable', error);
       return '系统正在准备中，请稍后再试';
     }
-    const message = error.message.replace(/\bHydro(?:OJ)?(?:\s+Judger)?\b/gi, '评测服务');
+    const message = error.message;
     if (/^P\d{4}$/.test(code || '') || message.length > 200 || !/[\u4e00-\u9fff]/.test(message)
       || /https?:\/\/|(?:\/Users\/|\/app\/|node_modules|DATABASE_URL|Prisma|SELECT |INSERT |password|api.?key|secret|token=)|\n\s*at\s/i.test(message)) {
       console.error('Request failed', error);

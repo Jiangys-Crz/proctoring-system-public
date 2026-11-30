@@ -34,14 +34,14 @@ export function contestLiveCredentialMatches(value: string, hashed: string | nul
 
 export async function requireContestLiveManager(examId: string, request?: Request) {
   const user = await requireUser(request);
-  if (!await canManageExam(user, examId)) throw new AuthError('无权管理该考试的赛事直播', 403);
+  if (!await canManageExam(user, examId)) throw new AuthError('无权管理该考试的 XCPC Live', 403);
   const exam = await prisma.exam.findUnique({ where: { id: examId }, select: { platform: true, contestRule: true } });
   assertContestLiveSupported(exam);
   return user;
 }
 
 export function assertContestLiveSupported(exam: { platform: string; contestRule: string } | null) {
-  if (!exam || !isContestLiveSupported(exam.platform, exam.contestRule)) throw new AuthError('该考试暂无赛事直播', 404);
+  if (!exam || !isContestLiveSupported(exam.platform, exam.contestRule)) throw new AuthError('该考试暂无 XCPC Live', 404);
 }
 
 export async function contestLiveViewer(request: Request, examId: string) {
@@ -55,15 +55,15 @@ export async function contestLiveViewer(request: Request, examId: string) {
   const manage = Boolean(user && await canManageExam(user, examId));
   const query = new URL(request.url).searchParams;
   if ((!manage || query.get('overlay') === '1') && !settings.freeze.at) {
-    throw new AuthError('请先在直播设置中手动设置封榜时间', 403);
+    throw new AuthError('请先在 XCPC Live 设置中手动设置封榜时间', 403);
   }
   if (manage) return { settings, manage, mediaAllowed: true, access: null, key: null, obsKeyActive: Boolean(obsKeyHash) };
   const key = query.get('key');
   if (key !== null) {
-    if (!contestLiveCredentialMatches(key, obsKeyHash)) throw new AuthError('赛事直播链接已失效', 403);
+    if (!contestLiveCredentialMatches(key, obsKeyHash)) throw new AuthError('XCPC Live 链接已失效', 403);
     return { settings, manage, mediaAllowed: true, access: obsKeyHash!, key, obsKeyActive: false };
   }
-  if (!settings.publicEnabled) throw new AuthError('该赛事直播尚未公开', user ? 403 : 401);
+  if (!settings.publicEnabled) throw new AuthError('本场 XCPC Live 尚未公开', user ? 403 : 401);
   return { settings, manage, mediaAllowed: settings.publicMediaEnabled, access: publicContestLiveAccess, key: null, obsKeyActive: false };
 }
 

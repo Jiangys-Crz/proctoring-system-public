@@ -4,7 +4,8 @@ import type { Prisma, User } from '@prisma/client';
 import { prisma } from './db';
 import { AuthError } from './auth';
 import { storeReactionAsset, reactionAssetFilename } from './reaction-presentation';
-import { deleteStoredObject } from './storage';
+import { getStorageSettings } from './settings';
+import { queueFailedMedia } from './unpublished-media';
 import { UploadSecurityError } from './upload-security';
 import { reactionLogoSelection } from './reaction-render-settings';
 import { defaultReactionBranding, normalizeReactionOrganizationName, REACTION_BRANDING_ORGANIZATION_LIMIT, REACTION_BUILTIN_BADGE_URL, type ReactionBrandingSettings, type ReactionBrandingView } from './reaction-branding-contract';
@@ -73,11 +74,12 @@ function checkReplacement(value: ReactionBrandingSettings, input: z.infer<typeof
   if (!existing && value.organizations.length >= REACTION_BRANDING_ORGANIZATION_LIMIT) throw new UploadSecurityError('组织徽章数量已达到上限', 409);
 }
 
-export async function uploadReactionBranding(user: Actor, file: File, rawInput: unknown) {
+export async function uploadReactionBranding(user: Actor, file: File, rawInput: unknown, signal?: AbortSignal) {
   requireActor(user);
   const input = ReactionBrandingUploadSchema.parse(rawInput);
   checkReplacement(await getReactionBranding(), input);
-  const stored = await storeReactionAsset('logo-library', file, 'logo');
+  const storage = await getStorageSettings();
+  const stored = await storeReactionAsset('logo-library', file, 'logo', { storage, signal });
   try {
     await mutateBranding(async (value, tx) => {
       checkReplacement(value, input);
@@ -95,7 +97,7 @@ export async function uploadReactionBranding(user: Actor, file: File, rawInput: 
       // binding changes; never delete another exam's or prior render's source.
     });
   } catch (error) {
-    await deleteStoredObject(stored.path).catch(() => {});
+    await queueFailedMedia([stored.path], storage, undefined, user.id);
     throw error;
   }
   return getReactionBrandingView();

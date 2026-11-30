@@ -42,9 +42,9 @@ test('lookup retains a long earlier clip and excludes intervals touching only th
   });
   const records = [
     create('long', -3_600_000, 100_000), create('old', -90_000, -80_000),
-    create('ends-at-start', -30_000, -20_000), create('legacy-ends-at-start', -30_000, null),
-    create('legacy-overlap', -29_999, null), create('inside', -10_000, 10_000),
-    create('starts-at-end', 20_000, 30_000)
+    create('ends-at-start', -40_000, -30_000), create('legacy-ends-at-start', -40_000, null),
+    create('legacy-overlap', -39_999, null), create('inside', -10_000, 10_000),
+    create('starts-at-end', 30_000, 40_000)
   ];
   const lookup = createEvidenceLookup(records);
   assert.deepEqual(lookup(alert).map(record => record.id), ['long', 'legacy-overlap', 'inside']);
@@ -68,7 +68,7 @@ test('many alerts inspect the recording index once instead of rescanning every o
       id: `desktop_alert_${index}`, sessionId: `session-${index % 30}`,
       type: types[index % types.length], createdAt: date(100_000 + index * 5000)
     };
-    assert.equal(evidenceWindow(alert, lookup(alert), date(0)).availableSeconds, 40);
+    assert.equal(evidenceWindow(alert, lookup(alert), date(0)).availableSeconds, 60);
   }
   const fullScanReads = records.length * 300;
   assert.ok(sessionReads < fullScanReads / 50, `${sessionReads} inspected session values, compared with ${fullScanReads} for repeated full scans`);

@@ -60,8 +60,11 @@ async function loadState(_request: Request, context: { params: Promise<{ id: str
       )
     ]);
 
+    const { id: examId, name, platform, contestType, teamAccountMode, contestRule, startAt, latestStartAt, endAt,
+      durationMinutes, published, requireFrontCamera, requireMiniProgram, allowPrint, printMode } = exam;
     return ok(publicDto({
-      exam: { ...exam, flexible: flexibleExam(exam) },
+      exam: { ...(manageable ? exam : { id: examId, name, platform, contestType, teamAccountMode, contestRule, startAt, latestStartAt, endAt,
+        durationMinutes, published, requireFrontCamera, requireMiniProgram, allowPrint, printMode, problems: [] }), flexible: flexibleExam(exam) },
       candidates,
       loginRequests: safeLoginRequests,
       sessions: sessions.map((session) => publicClientSession(session)),

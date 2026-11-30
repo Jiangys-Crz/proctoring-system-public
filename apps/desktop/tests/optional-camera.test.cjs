@@ -68,21 +68,20 @@ test('missing, denied and busy front cameras are skipped without a blocking erro
 test('an available camera is previewed and the optional startup publishes it', async () => {
   const stream = { getVideoTracks: () => [{ readyState: 'live' }] };
   const state = { session: { id: 's' }, requirements: { requireFrontCamera: true }, monitoringGeneration: 1 };
-  let previews = 0, recorders = 0, publishers = 0;
+  let previews = 0, publishers = 0;
   const context = {
     state, performance: { now: () => 100 }, cameraCaptureLive: () => false,
     stopStream() {}, updateLocalPreviews: () => previews++, captureProfile: {},
     tryScreenCapture: (_label, capture) => capture(),
     navigator: { mediaDevices: { getUserMedia: async () => stream } },
     setCheck() {}, errorMessage: String, console,
-    startSegmentRecorders: () => recorders++, startRtmpStreams: () => publishers++,
+    startRtmpStreams: () => publishers++,
   };
   vm.runInNewContext(between('async function startOptionalCameraCapture(', 'function setActionVisibility('), context);
   context.ensureCameraCapture = () => context.acquireCameraCapture(1);
   await context.startOptionalCameraCapture();
   assert.equal(state.cameraStream, stream);
   assert.equal(previews, 2);
-  assert.equal(recorders, 1);
   assert.equal(publishers, 1);
 });
 
@@ -92,7 +91,6 @@ test('a delayed optional capture cannot publish into a replaced session', async 
   const context = {
     state: { session: { id: 'old' }, monitoringGeneration: 1 },
     ensureCameraCapture: () => pending,
-    startSegmentRecorders() { assert.fail('stale recording'); },
     startRtmpStreams() { assert.fail('stale publisher'); }, console, errorMessage: String,
   };
   vm.runInNewContext(between('async function startOptionalCameraCapture(', 'async function acquireCameraCapture('), context);
@@ -111,14 +109,14 @@ test('opening an optional camera never holds up screen publishing or monitoring 
     saveRendererRecovery: async () => {}, watchScreenControl() {}, updateLocalPreviews() {},
     startHeartbeat: async () => calls.push('heartbeat'), ensureScreenCapture: async () => true,
     startOptionalCameraCapture: () => { calls.push('camera'); return new Promise(() => {}); },
-    startSegmentRecorders: () => calls.push('record'), startRtmpStreams: () => calls.push('publish'),
+    startRtmpStreams: () => calls.push('publish'),
     screenCaptureLive: () => true, cameraCaptureLive: () => false, setCheck() {},
   };
   vm.runInNewContext(between('async function startSubmittedMonitoring(', 'function resetWaitingLogin('), context);
   const completed = context.startSubmittedMonitoring(state.session, state.requirements);
   // Let the real startup complete while camera authorization remains pending.
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(calls, ['heartbeat', 'camera', 'record', 'publish']);
+  assert.deepEqual(calls, ['heartbeat', 'camera', 'publish']);
   assert.equal(state.monitoringStarting, false);
   await completed;
 });

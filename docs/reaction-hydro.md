@@ -6,9 +6,8 @@ Reaction 支持以下来源，默认关闭：
 
 | 考试方式 | 提交与判题来源 | 名次变化 |
 | --- | --- | --- |
-| 本平台考试，使用 Hydro 判题（HYDRO，比赛 ID 为 local） | 本地 ContestSubmission，由评测 worker 同步结果 | 暂不提供 |
+| 本平台考试（历史平台枚举为 HYDRO） | 本地 ContestSubmission，由独立判题机写入结果 | 暂不提供 |
 | HydroOJ（监考与浏览器）（HYDRO_BROWSER） | 独立 hydro-ccs-api 的原生 XCPC HTTP 事件流 | 可靠基线建立后保存判题前后名次 |
-| 旧版直接对接 Hydro 的考试（HYDRO，24 位比赛 ID） | 同上 | 同上 |
 
 原生 CCS 仅支持固定起止时间的 `acm`（XCPC）比赛。它同时提供榜单与面向直播的独立认证视图，见 [Hydro XCPC CCS API](hydro-ccs.md)。本平台提交使用 `sub_<UUID>`，兼容旧 CUID；原生提交使用 24 位 Record ObjectId。列表、单个下载和 ZIP 中的 `{submissionId}.mp4` 文件名均保留原始 ID（包括 `sub_` 前缀），详见[导出说明](reaction-export.md)。
 
@@ -16,8 +15,8 @@ Reaction 支持以下来源，默认关闭：
 
 1. 已有 Reaction 表的部署无需新增 MySQL 迁移。尚未安装 Reaction 的旧版先按 [README 升级流程](../README.md#novajudge-reaction-自动录像与-ccs-授权) 准备数据库、FFmpeg、Python 生成器和存储；Hydro 跳过 NovaJudge CCS 账号配置。
 2. 更新监考 Web 与独立 Recorder。考生使用已支持 Reaction 分段采集的桌面客户端。在 `apps/web` 下运行 `node --env-file=.env --import tsx scripts/reaction-recorder.ts`，生产配置为常驻服务。
-3. 原生比赛安装独立 **hydro-ccs-api 1.x**，监考插件升级至 **0.4.1**，按原方式重启 Hydro。本平台本地考试沿用现有评测同步接口，无需 CCS 插件。
-4. 在 Hydro“系统设置 → CCS 比赛数据接口”填写比赛允许清单与未封榜读取密钥。在 HydroOJ 浏览器考试的「HydroOJ 接入」中填写此 EventFeed 密钥，Web 和 Recorder 优先使用本场的站点、比赛 ID 和密钥。其他 Hydro 原生比赛可按 [独立 CCS 接入](hydro-ccs.md) 配置服务端授权。站点地址保留 `/d/域ID`。题库与本地评测使用系统评测地址和原有 API-Key；HydroOJ 浏览器监考优先使用本场考试单独填写的插件 API-Key，未填写时使用与评测服务同站点的 Key。
+3. HydroOJ 浏览器比赛安装独立 **hydro-ccs-api 1.x** 和最新版监考插件，按原方式重启 Hydro。本平台考试可直接开启 Reaction。
+4. 在 Hydro“系统设置 → CCS 比赛数据接口”填写比赛允许清单与未封榜读取密钥。在对应考试的「HydroOJ 接入」填写 EventFeed 密钥和监考插件 API-Key。域内比赛的站点地址保留 `/d/域ID`。Web 和 Recorder 使用本场的站点、比赛 ID 和密钥。
 5. 开赛前打开“考试详情 → Reaction 录像”，开启并保存，等待事件来源显示“已连接”。监考考号必须与实际提交者的 Hydro `uname` 完全一致；团队成员按本人用户名映射摄像头与屏幕，名次按所属原生队伍计算。不按姓名或显示名匹配。
 6. 使用监考客户端实际提交，检查“等待判题 → 录制判题后画面 → 完整保存/录像不完整”，再生成、预览和下载。缺失摄像头或屏幕时沿用 PARTIAL/MISSING 行为。
 
@@ -27,14 +26,14 @@ Reaction 支持以下来源，默认关闭：
 
 - 原生事件流每 2 秒观察比赛变化，事件与名次上下文先持久写入 Hydro MongoDB，再推送给 Recorder。游标按域、比赛和认证视图隔离，重启可续传；同一提交及同一事件重复到达不会重建录像。
 - 可靠基线之后的最终结果携带 `HYDRO_CCS_OBSERVED_ORDER`，按 Hydro 原生秒级 XCPC 规则保存前后名次。第一次接入的历史结果、打星队或 journal 顺序不足时，数字名次隐藏。它反映 CCS 观察顺序，不代表数据库事务的原始完成顺序，详见 [名次依据](reaction-ranking.md)。
-- 本地 Hydro 考试仍轮询轻量提交元数据，每轮完成后等待 2 秒；扫描失败不会把尚未读取的提交误判为删除。本地考试与旧版无证据的录像保持 `HYDRO_OBSERVED_RESULT / UNAVAILABLE`，不会套用 NovaJudge 计分补造名次。
+- 本平台考试轮询本地轻量提交元数据，每轮完成后等待 2 秒。对账保留旧版考试已保存的 Hydro 录像。本地考试与旧版无证据录像继续隐藏数字名次。
 - 开启时保存录制起点，起点前提交不创建录像；关闭再开启重设起点。Hydro ObjectId 只有秒级时间，开启当秒无法确认先后的提交会跳过，因此应提前开启。
 - 等待、编译和评测中不结束窗口；最终结果进入尾段。录制结束时间以 Recorder **观察到最终结果的时刻**为准，判题时间另存审计字段。Hydro 状态 10 是未知错误 `FAILED`，31 是格式错误 `FE`。
 - 重判更新最新 verdict 与历史，保留原片 verdict、名次及录制窗口。已生成的旧视频不会自动因升级获得历史名次。
 - 历史提交不触发新的本机录像。判题任务暂停或安排在赛后执行时，录制仍受最长待判时间约束。
 - 内部 Reaction 使用未封榜视图；直播 CCS 使用封榜视图。两边赛程应一致；原生比赛的视频经过时间优先使用 CCS `contest_time`，本地考试或缺少该字段时按监考考试开始时间计算。
 
-“已连接”表示成功读取提交来源；本地考试还要确认评测 worker 持续更新结果。“凭据已配置”只表示字段和地址校验通过。原生比赛 400 检查固定时间 XCPC；404 检查域、ID 与独立插件；401 检查 CCS 未封榜读取密钥；403 检查比赛允许清单和代理规则。`REACTION_HYDRO_CCS_CONFIGURATION` 表示未找到有效的 CCS 授权。浏览器考试请检查本场 HydroOJ 接入配置，其他原生比赛请检查 Web 与 Recorder 的服务端授权。
+“已连接”表示成功读取提交来源。本平台考试的判题状态在「系统设置 → 判题机管理」核对。HydroOJ 浏览器比赛收到 400 时检查固定时间 XCPC，404 时检查域、比赛 ID 和独立插件，401 时检查 CCS 未封榜读取密钥，403 时检查比赛允许清单和代理规则。`REACTION_HYDRO_CCS_CONFIGURATION` 表示需要核对本场 HydroOJ 接入中的 CCS 授权。
 
 ## 验证
 

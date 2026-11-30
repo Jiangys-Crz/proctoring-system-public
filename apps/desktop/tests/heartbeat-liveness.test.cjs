@@ -3,7 +3,7 @@ const { readFileSync } = require('node:fs');
 const vm = require('node:vm');
 const { test } = require('node:test');
 const source = readFileSync(require.resolve('../src/renderer/renderer.js'), 'utf8');
-const heartbeat = source.slice(source.indexOf('function normalizedSecurityList('), source.indexOf('function recordStream('));
+const heartbeat = source.slice(source.indexOf('function normalizedSecurityList('), source.indexOf('function waitForWhipIce('));
 const acceptSession = source.slice(source.indexOf('function acceptSessionSnapshot('), source.indexOf('function clientAuthHeaders('));
 function deferred() { let resolve, reject; const promise = new Promise((done, fail) => { resolve = done; reject = fail; }); return { promise, resolve, reject }; }
 function harness(snapshot) {
@@ -11,7 +11,7 @@ function harness(snapshot) {
     requirements: {}, monitoringGeneration: 1, baselineFingerprint: 'baseline', heartbeatSnapshot: snapshot,
     heartbeatSnapshotFreshness: { scope: 'https://api.test:s1:1', observedAt: performance.now() },
     peripheralSnapshot: snapshot ? { ...snapshot, peripheralScanOk: Boolean(snapshot.peripheralsFingerprint), scope: 'https://api.test:s1:1', observedAt: performance.now() } : null,
-    monitoringStarting: true, recordingBuffers: new Map(), rtmpStreamingChannels: new Set(), whipStartingChannels: new Set() };
+    monitoringStarting: true, rtmpStreamingChannels: new Set(), whipStartingChannels: new Set() };
   const scan = deferred(), peripherals = deferred(), alerts = deferred(), calls = [], reported = [];
   const responseSession = { current: null };
   const saveRendererRecovery = async () => {};
@@ -21,8 +21,8 @@ function harness(snapshot) {
     saveRendererRecovery, currentServerHosts: () => ['api.test'], errorMessage: error => error.message,
     reportAlert: (...args) => { reported.push(args); return alerts.promise; }, lastNetworkCaptureStatus: '',
     api: async (_path, options) => { calls.push(JSON.parse(options.body)); return { session: responseSession.current || state.session }; },
-    examConnection: { connected() {} }, flushUploadQueue: async () => {}, markRecordingEvent() {}, watchScreenControl() {},
-    startSegmentRecorders() {}, startRtmpStreams: async () => {}, $: () => element, updateLocalPreviews() {},
+    examConnection: { connected() {} }, watchScreenControl() {},
+    startRtmpStreams: async () => {}, $: () => element, updateLocalPreviews() {},
   };
   const context = vm.createContext(environment);
   vm.runInContext(acceptSession, context);
@@ -30,88 +30,6 @@ function harness(snapshot) {
   vm.runInContext(heartbeat, context);
   return { context, state, scan, peripherals, calls, reported, responseSession };
 }
-
-for (const invalidation of ['session', 'generation', 'finished', 'credentials']) {
-  for (const clockFails of [false, true]) {
-    test(`a ${clockFails ? 'failed' : 'successful'} delayed Reaction clock response cannot cross ${invalidation} changes`, async () => {
-      const h = harness(null), clock = deferred();
-      const lockedSession = { ...h.state.session, status: 'LOCKED', lockdown: true, lockdownReason: '检测到 USB 外设接入' };
-      h.state.requirements = { reactionEnabled: false, requireFrontCamera: false };
-      h.state.sessionToken = 'current-token';
-      let clockRequested = false, previews = 0, recorders = 0, evidenceEvents = 0;
-      h.context.api = async path => {
-        if (path === '/api/client/time') { clockRequested = true; return clock.promise; }
-        assert.equal(path, '/api/client/heartbeat');
-        return { session: lockedSession, requirements: { reactionEnabled: true, requireFrontCamera: true },
-          recordingEvents: [{ id: 'handled-event' }] };
-      };
-      h.context.updateLocalPreviews = () => previews++;
-      h.context.startSegmentRecorders = () => recorders++;
-      h.context.markRecordingEvent = () => evidenceEvents++;
-      const modes = [];
-      h.context.window.proctorApi.setWindowMode = async mode => modes.push(mode);
-      h.context.window.proctorWindowPolicy = session => ({ mode: session?.lockdown ? 'locked' : 'floating', cheating: false });
-      h.context.closeStartConfirmation = () => {};
-      h.context.scheduleWindowModeCaptureRecovery = () => {};
-      await h.context.sendHeartbeat();
-      await new Promise(resolve => setImmediate(resolve));
-      assert.equal(clockRequested, true);
-      assert.deepEqual(modes, ['locked'], 'clock request must not delay applying a lock');
-      assert.equal(h.state.session.status, 'LOCKED');
-      if (invalidation === 'session') h.state.session = { id: 's2', status: 'APPROVED' };
-      if (invalidation === 'generation') h.state.monitoringGeneration++;
-      if (invalidation === 'finished') h.state.finishedScreenVisible = true;
-      if (invalidation === 'credentials') h.state.sessionToken = 'replacement-token';
-      const expectedSession = h.state.session;
-      const requirements = h.state.requirements;
-      const expectedToken = h.state.sessionToken;
-      const nextClock = { clockOffsetMs: 25, clockUncertaintyMs: 10 };
-      h.state.reactionClock = nextClock;
-      if (clockFails) clock.reject(new Error('clock unavailable'));
-      else clock.resolve({ serverTime: Date.now() });
-      await new Promise(resolve => setImmediate(resolve));
-      assert.equal(h.state.session, expectedSession);
-      assert.equal(h.state.requirements, requirements, 'stale requirements cannot change recording policy');
-      assert.equal(h.state.reactionClock, nextClock, 'stale clock samples cannot replace the current session clock');
-      assert.equal(h.state.sessionToken, expectedToken);
-      assert.equal(previews, 1);
-      assert.equal(recorders, 1);
-      assert.equal(evidenceEvents, 1);
-    });
-  }
-}
-
-test('Reaction clock sampling retries after a local clock change and reuses a recent good sample', async () => {
-  const h = harness(null);
-  h.state.requirements = { reactionEnabled: true, requireFrontCamera: true };
-  let elapsed = 10_000, wall = 50_000, requests = 0;
-  let sample = deferred();
-  h.context.performance = { now: () => elapsed };
-  h.context.Date = class extends Date { static now() { return wall; } };
-  const send = h.context.api;
-  h.context.api = (path, options) => {
-    if (path !== '/api/client/time') return send(path, options);
-    requests++;
-    return sample.promise;
-  };
-  await h.context.sendHeartbeat();
-  elapsed += 100;
-  wall += 5_000;
-  sample.resolve({ serverTime: 50_500 });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(h.state.reactionClock, undefined);
-
-  sample = deferred();
-  await h.context.sendHeartbeat();
-  elapsed += 100;
-  wall += 100;
-  sample.resolve({ serverTime: 55_500 });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(h.state.reactionClock.clockOffsetMs, 450);
-  assert.equal(h.state.reactionClock.clockUncertaintyMs, 50);
-  await h.context.sendHeartbeat();
-  assert.equal(requests, 2);
-});
 
 test('large Unicode USB queues are drained in ordered batches without exceeding the heartbeat limit', async () => {
   const h = harness({ peripheralsFingerprint: 'stable' });

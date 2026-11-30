@@ -2,12 +2,6 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 require('../src/renderer/capture-policy.js');
 
-test('Windows 7 recording prefers VP8; other platforms retain their original codec order', () => {
-  assert.equal(proctorRecordingMimeTypes('win32 6.1.7601')[0], 'video/webm;codecs=vp8,opus');
-  assert.equal(proctorRecordingMimeTypes('win32 10.0.19045')[0], 'video/webm;codecs=vp9,opus');
-  assert.equal(proctorRecordingMimeTypes('darwin 25.6.0').at(-1), 'video/webm');
-});
-
 test('no capture or preview is active before a login session exists', () => {
   assert.deepEqual(proctorCapturePolicy(null, { requireFrontCamera: true }, { screen: true, camera: true }), {
     captureScreen: false, captureCamera: false, previewScreen: false, previewCamera: false, channels: []

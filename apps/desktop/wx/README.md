@@ -42,7 +42,7 @@ cmake --install out/proctor-wx-x64 --config Release --prefix tmp/proctor-wx-dist
 & .\tmp\proctor-wx-dist-109.0.1518.140\x64\proctor-desktop.exe
 ```
 
-构建 x86 时改用 `-A Win32`、独立构建目录和 `$runtime/x86`，将安装目录设为 `tmp/proctor-wx-dist-109.0.1518.140/x86`。可通过 `PROCTOR_FFMPEG` 指定同架构 FFmpeg 的绝对路径。默认频道为 `unified`，也可通过 `PROCTOR_BUILD_CHANNEL` 选择 `public` 或 `intranet`。本地调试使用 `-DPROCTOR_PACKAGED=OFF`，沿用开发版更新检查流程。
+构建 x86 时改用 `-A Win32`、独立构建目录和 `$runtime/x86`，将安装目录设为 `tmp/proctor-wx-dist-109.0.1518.140/x86`。可通过 `PROCTOR_FFMPEG` 指定同架构 FFmpeg 的绝对路径。正式安装包统一使用 `https://proctoring.example.org`。本地调试使用 `-DPROCTOR_PACKAGED=OFF`，沿用开发版更新检查流程。
 
 编译验证时可以省略 `PROCTOR_WEBVIEW2_RUNTIME`。启动所需目录结构如下。
 
@@ -96,7 +96,7 @@ webview2/
 
 ## NSIS 安装包
 
-将 x64、x86 和 ARM64 按同一个正式频道（`unified`、`public` 或 `intranet`）构建并安装到各自的输出目录，然后生成一个合并安装包。安装器沿用现有应用标识、安装向导、快捷方式和 Win7 离线依赖检查，自动按电脑的原生架构选择客户端和固定运行时。Windows 不再生成按架构分开的安装包。 [Windows 7 安装依赖](../WINDOWS7_PREREQUISITES.md)
+将 x64、x86 和 ARM64 的正式构建安装到各自的输出目录，然后生成一个合并安装包。安装器沿用现有应用标识、安装向导、快捷方式和 Win7 离线依赖检查，自动按电脑的原生架构选择客户端和固定运行时。Windows 不再生成按架构分开的安装包。 [Windows 7 安装依赖](../WINDOWS7_PREREQUISITES.md)
 
 ```powershell
 pnpm dist:desktop:win

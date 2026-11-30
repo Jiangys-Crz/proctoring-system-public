@@ -4,17 +4,43 @@ import { createEvidenceLookup, evidenceChannel, evidenceWindow, EVIDENCE_WINDOW_
 
 export async function evidenceForAlerts(alerts: (EvidenceAlert & { evidenceDeletedAt?: Date | null })[]) {
   const records = new Map<string, EvidenceSegment>();
-  const bound = alerts.filter((alert) => alert.sessionId && !alert.evidenceDeletedAt);
+  const streams = new Map<string, { sessionId: string; channel: ReturnType<typeof evidenceChannel>; times: number[] }>();
+  for (const alert of alerts) {
+    if (!alert.sessionId || alert.evidenceDeletedAt) continue;
+    const channel = evidenceChannel(alert.type, alert);
+    const key = `${alert.sessionId}\0${channel}`;
+    let stream = streams.get(key);
+    if (!stream) streams.set(key, stream = { sessionId: alert.sessionId, channel, times: [] });
+    stream.times.push(alert.createdAt.getTime());
+  }
+
+  // Repeated incidents in the same 60-second window used to generate nearly
+  // identical SQL OR clauses. Read their union, then match each alert below.
+  const intervals: Array<{ sessionId: string; channel: ReturnType<typeof evidenceChannel>; start: number; end: number }> = [];
+  for (const { sessionId, channel, times } of streams.values()) {
+    let previous: typeof intervals[number] | undefined;
+    for (const time of times.sort((a, b) => a - b)) {
+      const start = time - EVIDENCE_WINDOW_MS, end = time + EVIDENCE_WINDOW_MS;
+      if (previous && start <= previous.end) previous.end = end;
+      else { previous = { sessionId, channel, start, end }; intervals.push(previous); }
+    }
+  }
+
   // Query each event's time range; a global "latest N" limit can silently omit
   // old incidents in busy exams and associate evidence from a different login.
-  for (let offset = 0; offset < bound.length; offset += 100) {
+  const now = new Date();
+  for (let offset = 0; offset < intervals.length; offset += 100) {
     const segments = await prisma.mediaSegment.findMany({
-      where: { deletedAt: null, OR: bound.slice(offset, offset + 100).map((alert) => ({
-        sessionId: alert.sessionId!, channel: evidenceChannel(alert.type, alert),
-        startedAt: { lt: new Date(alert.createdAt.getTime() + EVIDENCE_WINDOW_MS) },
+      where: { deletedAt: null, AND: [
+        { OR: [{ liveRecordingExpiresAt: null }, { liveRecordingExpiresAt: { gt: now } }] },
+        { OR: [{ NOT: { id: { startsWith: 'stream_' } } }, { reactionCache: false }, { incidentRecording: true }] },
+      ],
+        OR: intervals.slice(offset, offset + 100).map(({ sessionId, channel, start, end }) => ({
+        sessionId, channel,
+        startedAt: { lt: new Date(end) },
         OR: [
-          { endedAt: { gt: new Date(alert.createdAt.getTime() - EVIDENCE_WINDOW_MS) } },
-          { endedAt: null, startedAt: { gt: new Date(alert.createdAt.getTime() - EVIDENCE_WINDOW_MS - LEGACY_SEGMENT_MS) } }
+          { endedAt: { gt: new Date(start) } },
+          { endedAt: null, startedAt: { gt: new Date(start - LEGACY_SEGMENT_MS) } }
         ]
       })) },
       select: { id: true, sessionId: true, channel: true, objectPath: true, startedAt: true, endedAt: true }
@@ -28,7 +54,7 @@ export async function evidenceForAlerts(alerts: (EvidenceAlert & { evidenceDelet
   };
   const findSegments = createEvidenceLookup([...records.values()]);
   return new Map(await Promise.all(alerts.map(async (alert) => {
-    const evidence = evidenceWindow(alert, alert.evidenceDeletedAt ? [] : findSegments(alert));
+    const evidence = evidenceWindow(alert, alert.evidenceDeletedAt ? [] : findSegments(alert), now);
     if (alert.evidenceDeletedAt) evidence.pending = false;
     return [alert.id, { ...evidence, segments: await Promise.all(evidence.segments.map(async (segment) => ({ ...segment, objectPath: await signed(segment.objectPath) || segment.objectPath }))) }] as const;
   })));

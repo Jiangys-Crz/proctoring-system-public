@@ -26,12 +26,12 @@ export class RendererRecoveryStore {
       serverUrl: origin, sessionServerOrigin: origin, sessionToken: input.sessionToken,
       session: { id: input.session.id, examId: input.session.examId, candidateId: input.session.candidateId, status: input.session.status,
         ...recoveryFields(input.session, ['approvedAt', 'startedAt', 'effectiveEndAt', 'endedAt', 'revokedAt', 'lockdown', 'lockdownReason',
-          'memberName', 'miniProgramOfflineAt', 'peripheralsBaselineFingerprint', 'lastPeripheralsFingerprint', 'updatedAt']) },
+          'memberName', 'miniProgramOfflineAt', 'unlockNonce', 'peripheralsBaselineFingerprint', 'lastPeripheralsFingerprint', 'updatedAt']) },
       candidate: { id: input.candidate.id, ...recoveryFields(input.candidate, ['name', 'examNumber', 'teamName', 'teamMembers', 'seatNo']) },
       exam: { id: input.exam.id, ...recoveryFields(input.exam, ['name', 'platform', 'platformBaseUrl', 'platformContestId',
         'rules', 'startAt', 'latestStartAt', 'endAt', 'durationMinutes', 'contestRule', 'flexible', 'updatedAt']) },
       requirements: input.requirements && recoveryFields(input.requirements, ['roomName', 'requireFrontCamera', 'requireSecondCamera',
-        'isPublicTest', 'saveFullRecording', 'saveIncidentRecording']), baselineFingerprint: input.baselineFingerprint,
+        'isPublicTest']), baselineFingerprint: input.baselineFingerprint,
       pairCode: input.pairCode, pairPollToken: input.pairPollToken
     }, (key, item) => /password|tokenHash|apiKey|cookie|secret/i.test(key) ? undefined : item);
     // Keep complete rules and lock reasons, including JSON escaping of TEXT

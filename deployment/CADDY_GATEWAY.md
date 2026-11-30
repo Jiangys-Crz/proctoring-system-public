@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | `proctoring.example.org` | 后台、下载、API 和媒体信令 | HTTPS / TCP 443 | `127.0.0.1:4031` |
 | `proctorstu.example.org` | 学生答题、手机第二机位登录 | HTTPS / TCP 443 | `127.0.0.1:4032` |
-| `proctorstream.example.org` | 原生手机 App 的 RTMPS | RTMPS / TCP 443 | 解密后转发到 `127.0.0.1:1935` |
+| `proctorstream.example.org` | RTMPS 兼容推流入口 | RTMPS / TCP 443 | 解密后转发到 `127.0.0.1:1935` |
 | `proctorrtc.example.org` | 桌面、手机网页、后台观看的 WebRTC 媒体 | ICE / TCP、UDP 443 | `127.0.0.1:8189` TCP、UDP |
 
 四个域名均直接解析到这台 Caddy 服务器的公网 IP。DNS 记录没有端口。媒体域名不能经过只支持 HTTP 的 CDN/代理；IPv6 记录也必须指向同一台可达网关。
@@ -48,7 +48,7 @@ sudo install -m 755 .cache/caddy-build/caddy /usr/local/bin/caddy-l4
 
 备份当前 Caddyfile。将 `deployment/Caddyfile.gateway` 开头的 `{ ... }` 全局配置放到现有 Caddyfile **最前面**，在 `(association_site)` 和所有站点块之前；若已有全局配置，应合并到同一个全局块。
 
-保留原有 `cwnupaa.com`、`www.example.org`、`contest`、`oj`、`xcpc`、`algospark`、`problems` 等站点。将文件末尾的 `proctoring`、`proctorstu`、`proctorstream` 三个站点块添加到现有 Caddyfile 的末尾；已有同名块时替换，不重复声明。
+保留原有 `example.org`、`www.example.org`、`contest`、`oj`、`xcpc`、`algospark`、`problems` 等站点。将文件末尾的 `proctoring`、`proctorstu`、`proctorstream` 三个站点块添加到现有 Caddyfile 的末尾；已有同名块时替换，不重复声明。
 
 `proctorstream` 的 HTTPS 404 站点用于触发 Caddy 自动申请、续期域名证书。RTMPS 连接由 Layer 4 接入并使用同一个证书缓存，MediaMTX 无需读取或挂载任何公网私钥。
 
@@ -103,6 +103,8 @@ MEDIA_AUTH_HTTP_ADDRESS=http://web:4031/api/media/auth
 
 从使用跨网同步的版本升级时，先备份数据库，执行 `deployment/migrations/20261129-preserve-room-login-policies.sql`、`deployment/migrations/20261129-native-problem-bank.sql` 和 `deployment/migrations/20261129-exam-browser-policy.sql`，然后使用新后台镜像按[题库迁移说明](../docs/problem-authoring.md#导入-hydrooj-题包)导入保留原题号的 HydroOJ 导出包。已有数据库若保留旧同步记录，在服务器 `.env` 设置 `PROCTOR_DB_PUSH_ON_START=0` 后再启动新版后台，避免 Prisma 尝试删除历史数据。全新安装使用默认值，由后台首次启动创建表。
 
+已有 MySQL 8.4 数据库可在选中项目数据库的单一维护会话中执行 [并发索引迁移](migrations/20261129-concurrency-indexes.sql)，包括设置了 `PROCTOR_DB_PUSH_ON_START=0` 的部署。脚本只新增二级索引，已存在的同名索引会跳过。建索引期间允许业务读写，开始和提交阶段仍可能等待表元数据锁，每次等待上限为 10 秒。
+
 ```bash
 git pull --ff-only
 bash scripts/deploy-caddy.sh
@@ -121,7 +123,7 @@ docker compose -f docker-compose.caddy.yml logs -f mysql
 MySQL 显示 `ready for connections` 后按 Ctrl+C 退出日志查看，再启动应用：
 
 ```bash
-docker compose -f docker-compose.caddy.yml up -d --no-build mysql media uploads-init
+docker compose -f docker-compose.caddy.yml up -d --no-build mysql uploads-init
 bash scripts/deploy-caddy.sh
 docker compose -f docker-compose.caddy.yml ps -a
 docker compose -f docker-compose.caddy.yml logs --tail=100 web client-web media
@@ -135,6 +137,8 @@ MySQL 首次初始化需要一段时间。Compose 用应用数据库账号通过
 已有 Compose 部署在同一个仓库目录、相同项目名下切换此文件，会继续使用原命名卷。若之前使用了 `-p` 或 `COMPOSE_PROJECT_NAME`，必须继续使用同一值。不要运行 `down -v`，避免删除数据库和上传数据。未来更新仍使用此 Compose 文件。
 
 MediaMTX 在容器内用 443 监听 ICE，Docker 仅将其映射到宿主机回环 8189；它签发的 ICE candidate 端口是公网 **443**，从而让客户端连接 Caddy。只修改 Caddyfile 而继续使用原媒体配置，会使客户端仍连接 8189。
+
+默认部署脚本会构建媒体镜像并初始化 `live-recordings` 卷。MediaMTX 将直播录像切片暂存在这个卷，由后台归档。升级服务端直播录像时，同时更新 `web` 和 `media`，使归档后台和媒体切片钩子使用同一套配置。
 
 ### 后台镜像停在 Debian 系统依赖下载
 

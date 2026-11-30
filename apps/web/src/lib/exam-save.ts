@@ -1,6 +1,7 @@
 import { ContestRuleSchema, isBrowserExam } from '@cwnupaa/proctor-shared';
-import type { ReactionLogoMatchBy } from '@prisma/client';
-import { nativeExamProblem, NativeProblemError } from './native-problems';
+import type { ReactionLogoMatchBy, User } from '@prisma/client';
+import { lockNativeProblems, nativeExamProblem, NativeProblemError } from './native-problems';
+import { pruneDeletedProblemRevisions } from './native-problem-deletion';
 import { nextExamCode } from './exam-code';
 import { prisma } from './db';
 import { getHydroSettings } from './settings';
@@ -9,8 +10,10 @@ import { enableHydroBrowserContest, hydroBrowserConnection } from './hydro-brows
 import { revokeInvalidContestLiveSchedule } from './contest-live-config';
 import { removeContestLiveConnections } from './contest-live-media';
 import { candidateLoginOpensAt } from './contest-rules';
+import { canManageExam } from './permissions';
 
-export async function saveExam(input: ExamSettingsInput & { reactionLogoMatchBy?: ReactionLogoMatchBy }, userId: string, examId?: string, suppliedNovaJudgeKey?: string | null, suppliedHydroBrowserKey?: string | null, suppliedHydroBrowserEventFeedKey?: string | null, expectedUpdatedAt?: Date) {
+export async function saveExam(input: ExamSettingsInput & { reactionLogoMatchBy?: ReactionLogoMatchBy }, actor: string | Pick<User, 'id' | 'role'>, examId?: string, suppliedNovaJudgeKey?: string | null, suppliedHydroBrowserKey?: string | null, suppliedHydroBrowserEventFeedKey?: string | null, expectedUpdatedAt?: Date) {
+  const userId = typeof actor === 'string' ? actor : actor.id;
   const { administratorIds, problemIds, scoreboardFrozenAt: _frozen, ...fields } = input;
   const nativeRule = ContestRuleSchema.safeParse(input.contestRule).success;
   if (!examId && !nativeRule) throw new ExamSettingsError('新考试仅支持 OI、IOI、GPLT 和 XCPC 赛制');
@@ -38,9 +41,17 @@ export async function saveExam(input: ExamSettingsInput & { reactionLogoMatchBy?
     }
   })) : undefined;
   const { exam, staleLiveConnections } = await prisma.$transaction(async tx => {
+    try { await lockNativeProblems(tx, problems?.flatMap(problem => problem.data ? [problem.data.hydroProblemId] : []) ?? []); }
+    catch (error) {
+      if (error instanceof NativeProblemError) throw new ExamSettingsError(error.message, error.status);
+      throw error;
+    }
     let enableHydro = !examId && input.platform === 'HYDRO_BROWSER';
     if (examId) {
       await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${examId} FOR UPDATE`;
+      if (typeof actor !== 'string' && !await canManageExam(actor, examId, tx)) {
+        throw new ExamSettingsError('无权编辑该考试', 403);
+      }
       if (!nativeRule) {
         const { contestRule } = await tx.exam.findUniqueOrThrow({ where: { id: examId }, select: { contestRule: true } });
         if (contestRule !== input.contestRule) throw new ExamSettingsError('历史赛制仅适用于原有考试');
@@ -96,7 +107,8 @@ export async function saveExam(input: ExamSettingsInput & { reactionLogoMatchBy?
       if (admins.length) await tx.examAdministrator.createMany({ data: admins.map(id => ({ examId: exam.id, userId: id })) });
     }
     if (problems) {
-      const removed = currentProblems.filter(p => !selected!.includes(p.hydroProblemId)).map(p => p.id);
+      const removedProblems = currentProblems.filter(p => !selected!.includes(p.hydroProblemId));
+      const removed = removedProblems.map(p => p.id);
       if (removed.length && await tx.contestSubmission.count({ where: { problemId: { in: removed } } })) {
         throw new ExamSettingsError('已有提交记录的题目不能从考试中移除');
       }
@@ -109,6 +121,7 @@ export async function saveExam(input: ExamSettingsInput & { reactionLogoMatchBy?
         if (problem.existing) await tx.examProblem.update({ where: { id: problem.existing.id }, data: { order: problem.order } });
         else await tx.examProblem.create({ data: { ...problem.data!, examId: exam.id, order: problem.order } });
       }
+      await pruneDeletedProblemRevisions(tx, removedProblems.flatMap(problem => problem.nativeRevisionId ?? []));
     }
     if (enableHydro) {
       try { await enableHydroBrowserContest(exam, hydro!); }
@@ -116,7 +129,7 @@ export async function saveExam(input: ExamSettingsInput & { reactionLogoMatchBy?
     }
     const staleLiveConnections = examId ? await revokeInvalidContestLiveSchedule(tx, exam) : [];
     return { exam, staleLiveConnections };
-  }, { timeout: 15_000 });
+  }, { isolationLevel: 'ReadCommitted', timeout: 15_000 });
   await removeContestLiveConnections(staleLiveConnections, '考试已保存，部分直播观看连接暂未断开，请重试');
   return exam;
 }

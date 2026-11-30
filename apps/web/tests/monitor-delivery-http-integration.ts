@@ -9,7 +9,7 @@ const base='http://127.0.0.1:43319',marker='delivery-'+randomUUID();let examId='
 try{
  const owner=await prisma.user.create({data:{username:marker,role:'ADMIN'}});ownerId=owner.id;
  const outsider=await prisma.user.create({data:{username:marker+'-other',role:'ADMIN'}});outsiderId=outsider.id;
- const now=Date.now();const exam=await prisma.exam.create({data:{name:marker,examCode:String(randomInt(1_000_000_000,10_000_000_000)),createdById:owner.id,platform:'NOVAJUDGE',platformBaseUrl:'https://judge.invalid',platformContestId:'local',contestType:'INDIVIDUAL',contestRule:'XCPC',published:true,rules:'',startAt:new Date(now-60000),endAt:new Date(now+3600000),latestStartAt:new Date(now+60000),durationMinutes:60,requireMiniProgram:false,requireFrontCamera:false}});examId=exam.id;
+ const now=Date.now();const exam=await prisma.exam.create({data:{name:marker,examCode:String(randomInt(1_000_000_000,10_000_000_000)),createdById:owner.id,administrators:{create:{userId:owner.id}},platform:'NOVAJUDGE',platformBaseUrl:'https://judge.invalid',platformContestId:'local',contestType:'INDIVIDUAL',contestRule:'XCPC',published:true,rules:'',startAt:new Date(now-60000),endAt:new Date(now+3600000),latestStartAt:new Date(now+60000),durationMinutes:60,requireMiniProgram:false,requireFrontCamera:false}});examId=exam.id;
  const identities=[];
  for(let i=0;i<2;i++){
   const candidate=await prisma.candidate.create({data:{examId,examNumber:String(i+1),seatNo:String(i+1),name:'隔离测试考生'+i,password:'isolated-only',status:'ONLINE_NORMAL',startedAt:new Date(now-1000)}});

@@ -41,7 +41,7 @@ try {
     return prisma.mediaSegment.create({ data: { examId: ended.id, candidateId: candidate.id, sessionId: session.id, channel,
       objectPath: stored.objectPath, byteSize: 36, startedAt: new Date(now - 180_000 + offset), endedAt: new Date(now - 177_000 + offset) } });
   }
-  const shared = await clip(0), sole = await clip(-19000), quiet = await clip(-100000, 'DESKTOP_CAMERA');
+  const shared = await clip(0), sole = await clip(-29000), quiet = await clip(-100000, 'DESKTOP_CAMERA');
   const identity = await clip(0, 'IDENTITY_PHOTO'), room = await clip(0, 'ROOM_VIDEO');
   const a = await prisma.alert.create({ data: { examId: ended.id, candidateId: candidate.id, sessionId: session.id, type: 'PROCESS_POLICY', message: marker, createdAt: new Date(now - 180_000) } });
   const b = await prisma.alert.create({ data: { examId: ended.id, candidateId: candidate.id, sessionId: session.id, type: 'PROCESS_POLICY', message: marker, createdAt: new Date(now - 170_000) } });

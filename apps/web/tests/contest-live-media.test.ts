@@ -81,11 +81,12 @@ test('media callback rechecks a live grant after asynchronous roster and camera 
   const key = 'original-obs-grant';
   let obsKeyHash = key;
   const original = { findSettings: prisma.contestLiveSettings.findUnique, findSession: prisma.clientSession.findFirst,
-    findExam: prisma.exam.findUnique, findRoom: prisma.examRoom.findFirst };
+    findRoom: prisma.examRoom.findFirst };
   prisma.contestLiveSettings.findUnique = (async () => ({ exam, obsKeyHash,
     settings: { selectedTeamIds: ['team'], freeze: { at: freezeAt } } })) as never;
-  prisma.clientSession.findFirst = (async () => ({ examId: exam.id, candidateId: 'team', status: 'IN_EXAM', revokedAt: null })) as never;
-  prisma.exam.findUnique = (async () => exam) as never;
+  prisma.clientSession.findFirst = (async () => ({ exam, examId: exam.id, candidateId: 'team', status: 'IN_EXAM', revokedAt: null,
+    candidate: { ...exam.candidates[0], examId: exam.id },
+  })) as never;
   prisma.examRoom.findFirst = (async () => {
     obsKeyHash = 'rotated-grant';
     return { requireFrontCamera: true, candidates: [], exam: { ...exam, endAt: new Date(Date.now() + 60_000) } };
@@ -97,7 +98,6 @@ test('media callback rechecks a live grant after asynchronous roster and camera 
   } finally {
     prisma.contestLiveSettings.findUnique = original.findSettings;
     prisma.clientSession.findFirst = original.findSession;
-    prisma.exam.findUnique = original.findExam;
     prisma.examRoom.findFirst = original.findRoom;
   }
 });
@@ -114,7 +114,7 @@ test('snapshot validation detects roster, organization mode and template edits e
   prisma.exam.findUnique = (async () => ({ ...exam, candidates, reactionLogoMatchBy, contestLiveSettings: { settings } })) as never;
   prisma.examProblem.findMany = (async () => []) as never;
   prisma.contestSubmission.findMany = (async () => []) as never;
-  prisma.$transaction = (async (queries: Array<Promise<unknown>>) => Promise.all(queries)) as never;
+  prisma.$transaction = (async (work: (db: typeof prisma) => Promise<unknown>) => work(prisma)) as never;
   try {
     const content = await readContestLiveData(exam.id);
     assert.ok(content);
@@ -147,11 +147,14 @@ test('screen and camera sessions must still belong to the requested roster team'
   let currentTeam = 'Team A';
   let roomReads = 0;
   const db = {
-    exam: { findUnique: async () => ({
-      id: 'exam', platform: 'HYDRO_BROWSER', contestRule: 'XCPC', contestType: 'TEAM',
-      candidates: [leader, another, { ...candidate, teamName: currentTeam }],
+    // Case-insensitive SQL can return a similarly named roster team.
+    candidate: { findMany: async () => [leader, another, { ...candidate, teamName: currentTeam },
+      { ...leader, id: 'different-team', teamName: 'team a', memberOrder: 0 }] },
+    clientSession: { findFirst: async () => ({
+      examId: 'exam', candidateId: candidate.id, status: 'IN_EXAM', revokedAt: null,
+      exam: { platform: 'HYDRO_BROWSER', contestRule: 'XCPC', contestType: 'TEAM' },
+      candidate: { ...candidate, examId: 'exam', teamName: currentTeam },
     }) },
-    clientSession: { findFirst: async () => ({ examId: 'exam', candidateId: candidate.id, status: 'IN_EXAM', revokedAt: null }) },
     examRoom: { findFirst: async () => {
       roomReads++;
       return { requireFrontCamera: false, candidates: [], exam: { contestRule: 'XCPC', endAt: new Date(Date.now() + 60_000) } };
@@ -192,9 +195,9 @@ test('roster edits close old viewing connections without disconnecting the curre
   const disconnected: string[] = [];
   const deleted: string[] = [];
   prisma.contestLiveConnection.findMany = (async () => connections) as never;
-  prisma.contestLiveConnection.deleteMany = (async ({ where }: { where: { id: string } }) => {
-    deleted.push(where.id);
-    return { count: 1 };
+  prisma.contestLiveConnection.deleteMany = (async ({ where }: { where: { id: { in: string[] } } }) => {
+    deleted.push(...where.id.in);
+    return { count: where.id.in.length };
   }) as never;
   prisma.exam.findUnique = (async () => ({ id: 'exam', platform: 'HYDRO_BROWSER', contestRule: 'XCPC', contestType: 'INDIVIDUAL',
     candidates: [{ id: 'current-team', examNumber: 'entry-a' }] })) as never;

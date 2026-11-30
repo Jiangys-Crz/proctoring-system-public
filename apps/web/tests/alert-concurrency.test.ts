@@ -31,13 +31,20 @@ async function withStore(operation: (rows: Row[], session: Row) => Promise<void>
     desktopDeviceId: 'desktop-device', miniProgramDeviceId: 'mobile-device',
     desktopTokenHash: hashClientSessionToken('desktop-token'), miniProgramTokenHash: hashClientSessionToken('mobile-token'),
     candidate: { startedAt: new Date(now - 3_000_000), status: 'ONLINE_NORMAL', abnormal: false },
-    exam: { endAt: new Date(now + 3_600_000), contestRule: 'XCPC', requireFrontCamera: true, requireMiniProgram: true },
+    exam: { id: 'exam', updatedAt: new Date(now - 3_600_000), startAt: new Date(now - 3_600_000), latestStartAt: new Date(now - 2_400_000), endAt: new Date(now + 3_600_000), contestRule: 'XCPC', requireFrontCamera: true, requireMiniProgram: true },
     startedAt: new Date(now - 3_000_000), endedAt: null, lockdown: false,
     lastDesktopSeenAt: new Date(now), lastMiniProgramSeenAt: new Date(now), revokedAt: null,
   };
   let locked = false;
   const tx = {
-    $queryRaw: async () => { locked = true; return [{ id: session.id }]; },
+    $queryRaw: async (query: TemplateStringsArray) => {
+      if (query.join('').includes('AS publicTest')) {
+        assert.equal(locked, true);
+        return [{ publicTest: 0n, requireFrontCamera: null, requireSecondCamera: null }];
+      }
+      locked = true;
+      return [{ id: session.id }];
+    },
     systemSetting: { findUnique: async () => null },
     clientSession: { findUnique: async () => session, findUniqueOrThrow: async () => session, findMany: async () => [session], count: async () => 0,
       update: async ({ data }: Row) => Object.assign(session, data),
@@ -60,12 +67,11 @@ async function withStore(operation: (rows: Row[], session: Row) => Promise<void>
     }
   };
   const originals = { session: prisma.clientSession.findUnique, media: prisma.mediaSegment.findFirst, transaction: prisma.$transaction,
-    marker: prisma.systemSetting.findUnique, recordingEvents: prisma.alert.findMany };
+    marker: prisma.systemSetting.findUnique };
   let queue = Promise.resolve<unknown>(null);
   prisma.clientSession.findUnique = (async () => session) as unknown as typeof originals.session;
   prisma.mediaSegment.findFirst = (async () => null) as unknown as typeof originals.media;
   prisma.systemSetting.findUnique = (async () => null) as typeof originals.marker;
-  prisma.alert.findMany = (async ({ where }: Row) => rows.filter(row => matches(row, where))) as unknown as typeof originals.recordingEvents;
   prisma.$transaction = (async (callback: (client: unknown) => Promise<unknown>) => {
     const result = queue.then(async () => { locked = false; return callback(tx); });
     queue = result.catch(() => {});
@@ -77,7 +83,6 @@ async function withStore(operation: (rows: Row[], session: Row) => Promise<void>
     prisma.mediaSegment.findFirst = originals.media;
     prisma.$transaction = originals.transaction;
     prisma.systemSetting.findUnique = originals.marker;
-    prisma.alert.findMany = originals.recordingEvents;
   }
 }
 
@@ -172,7 +177,7 @@ test('legacy direct USB reports cannot race a format migration into a false lock
   });
 });
 
-test('a real USB change after migration still locks once and returns a recording event', async () => {
+test('a real USB change after migration locks once and persists the alert for server-side recording', async () => {
   await withStore(async (rows, session) => {
     const baseline = `usb-v3:${'a'.repeat(64)}`, current = `usb-v3:${'b'.repeat(64)}`;
     Object.assign(session, { peripheralsBaselineFingerprint: baseline, lastPeripheralsFingerprint: baseline });
@@ -191,7 +196,8 @@ test('a real USB change after migration still locks once and returns a recording
     assert.equal(session.status, 'LOCKED');
     assert.equal(session.peripheralsBaselineFingerprint, baseline);
     const data = (await responses[0].json()).data;
-    assert.deepEqual(data.recordingEvents, [{ id: rows[0].id, occurredAt: rows[0].createdAt.toISOString(), channel: 'DESKTOP_SCREEN' }]);
+    assert.equal(data.requirements.saveIncidentRecording, false);
+    assert.equal(data.recordingEvents, undefined);
   });
 });
 

@@ -45,8 +45,15 @@ test('ICE candidates arriving before and after the answer are sent without delay
     await tick();
     assert.equal(f.requests[1].method, 'PATCH'); assert.match(f.requests[1].body!, /candidate:early/);
     assert.match(f.requests[1].body!, /a=ice-ufrag:qa\r\na=ice-pwd:qa-password/);
-    f.peers[0].candidate('candidate:late 1 tcp 1 127.0.0.1 443 typ host'); await tick();
-    assert.equal(f.requests[2].method, 'PATCH'); assert.match(f.requests[2].body!, /candidate:late/);
+    f.peers[0].candidate('candidate:late 1 tcp 1 127.0.0.1 443 typ host');
+    f.peers[0].candidate('candidate:later 1 udp 1 127.0.0.1 44820 typ host');
+    assert.equal(f.requests.length, 2, 'late candidates wait for the batch');
+    f.peers[0].onicecandidate({ candidate: null });
+    await tick();
+    assert.equal(f.requests.length, 3);
+    assert.equal(f.requests[2].method, 'PATCH');
+    assert.match(f.requests[2].body!, /candidate:late /);
+    assert.match(f.requests[2].body!, /candidate:later /);
   } finally { f.reader.close(); }
   await tick(); assert.equal(f.requests.at(-1)!.method, 'DELETE'); assert.equal(f.peers[0].connectionState, 'closed');
 });

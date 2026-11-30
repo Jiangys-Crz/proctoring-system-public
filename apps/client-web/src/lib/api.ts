@@ -190,13 +190,7 @@ export class ClientApi {
     const form = new FormData();
     form.append('file', file, filename);
     Object.entries(fields).forEach(([key, value]) => form.append(key, value));
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 60_000);
-    try {
-      return await this.request<T>(path, { method: 'POST', body: form, signal: controller.signal, headers });
-    } finally {
-      clearTimeout(timeout);
-    }
+    return this.request<T>(path, { method: 'POST', body: form, headers });
   }
 
   async download(path: string, init: RequestInit = {}) {

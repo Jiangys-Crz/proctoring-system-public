@@ -27,7 +27,13 @@ test('bidirectional QR recovery retains the exam session and expires only when b
     const item = target as Record<string, unknown>, before = item[key]; item[key] = implementation;
     t.after(() => { item[key] = before; });
   };
-  replace(prisma, '$queryRaw', async (query: TemplateStringsArray) => { if (query.join('').includes('ClientSession')) sessionLocks++; return []; });
+  replace(prisma, '$queryRaw', async (query: TemplateStringsArray) => {
+    const sql = query.join('');
+    if (sql.includes('AS enabled')) return [{ enabled: Number(session.exam.ipLoginRestrictionEnabled) }];
+    if (sql.includes('AS publicTest')) return [{ ...room, publicTest: 0n }];
+    if (sql.includes('ClientSession')) sessionLocks++;
+    return [];
+  });
   replace(prisma, '$transaction', async (callback: any) => callback(prisma));
   replace(prisma.systemSetting, 'findUnique', async ({ where }: any) => settings.get(where.key) || null);
   replace(prisma.systemSetting, 'upsert', async ({ where, create, update }: any) => {
@@ -39,6 +45,11 @@ test('bidirectional QR recovery retains the exam session and expires only when b
   replace(prisma.examRoom, 'findFirst', async () => room);
   replace(prisma.clientSession, 'findUnique', async ({ where }: any) => where.id === session.id ? session : null);
   replace(prisma.clientSession, 'update', async ({ data }: any) => { session = { ...session, ...data }; return session; });
+  replace(prisma.clientSession, 'updateMany', async ({ where, data }: any) => {
+    if (where.id !== session.id) return { count: 0 };
+    session = { ...session, ...data };
+    return { count: 1 };
+  });
   replace(prisma.clientSession, 'count', async () => 0);
   replace(prisma.candidate, 'update', async () => ({}));
   replace(prisma.loginRequest, 'updateMany', async () => ({ count: 0 }));

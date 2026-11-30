@@ -1,17 +1,37 @@
 type ReactionTeamNameInput = {
   examId: string;
   teamId: string;
-  candidate?: { examId: string; examNumber: string; teamName: string | null } | null;
+  contestType?: 'INDIVIDUAL' | 'TEAM' | null;
+  candidate?: { examId: string; examNumber: string; name?: string | null; teamName: string | null } | null;
   teamEvent?: { examId: string; type: string; remoteId: string; payload: unknown } | null;
 };
 
-export type ReactionTeamIdentity = { teamName: string; source: 'CANDIDATE_TEAM_NAME' | 'CCS_TEAM_NAME' | 'TEAM_ID' };
+export type ReactionTeamIdentity = {
+  teamName: string;
+  source: 'CANDIDATE_NAME' | 'CANDIDATE_TEAM_NAME' | 'CCS_TEAM_NAME' | 'TEAM_ID';
+};
 
-/** Personal candidate names and old Reaction snapshots are never team-name fallbacks. */
-export function resolveReactionTeamIdentity({ examId, teamId, candidate, teamEvent }: ReactionTeamNameInput): ReactionTeamIdentity {
+/**
+ * Resolve the Reaction display name strictly from the matching exam/account:
+ * - INDIVIDUAL contests display the candidate's personal name (falling back to CCS name, then account).
+ * - TEAM contests display the configured team name (falling back to CCS team name, then account; never a personal name).
+ * Old Reaction snapshots are never trusted as fallbacks.
+ */
+export function resolveReactionTeamIdentity({
+  examId,
+  teamId,
+  contestType,
+  candidate,
+  teamEvent,
+}: ReactionTeamNameInput): ReactionTeamIdentity {
   if (candidate?.examId === examId && candidate.examNumber === teamId) {
-    const configuredName = candidate.teamName?.trim();
-    if (configuredName) return { teamName: configuredName, source: 'CANDIDATE_TEAM_NAME' };
+    if (contestType === 'INDIVIDUAL') {
+      const candidateName = candidate.name?.trim();
+      if (candidateName) return { teamName: candidateName, source: 'CANDIDATE_NAME' };
+    } else {
+      const configuredName = candidate.teamName?.trim();
+      if (configuredName) return { teamName: configuredName, source: 'CANDIDATE_TEAM_NAME' };
+    }
   }
   if (teamEvent?.examId === examId && teamEvent.type === 'teams' && teamEvent.remoteId === teamId) {
     const payload = teamEvent.payload;

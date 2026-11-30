@@ -8,6 +8,8 @@ import { prisma } from '@/lib/db';
 import { fail, toErrorMessage } from '@/lib/http';
 import { deleteLiveWebRtcResource, liveWebRtcResource } from '@/lib/live-webrtc';
 import { mediaStreamPath } from '@/lib/media-read-token';
+import { acquireMediaBroadcastOffer } from '@/lib/media-signaling-admission';
+import { isRequestAdmissionError } from '@/lib/request-admission';
 
 export const runtime = 'nodejs';
 
@@ -16,6 +18,7 @@ const resourcePattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 async function handle(request: Request, { params }: Context) {
   let created: { id: string; sessionId: string; channel: ContestLiveChannel } | undefined;
+  let release: (() => void) | undefined;
   try {
     requireTrustedMutation(request);
     const { id: examId } = await params;
@@ -24,11 +27,18 @@ async function handle(request: Request, { params }: Context) {
     const channel = url.searchParams.get('channel') as ContestLiveChannel;
     const teamId = url.searchParams.get('teamId') || '';
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId) || !contestLiveChannels.includes(channel) || !teamId || teamId.length > 255) {
-      throw new AuthError('赛事直播画面参数无效', 400);
+      throw new AuthError('XCPC Live 画面参数无效', 400);
+    }
+    let offer: string | undefined;
+    if (request.method === 'POST') {
+      if (!request.headers.get('content-type')?.startsWith('application/sdp')) throw new AuthError('直播协商必须使用 application/sdp', 415);
+      offer = (await readContestLiveBody(request, 65536)).toString('utf8');
+      if (!offer.trim().startsWith('v=0')) throw new AuthError('无效的直播协商数据', 400);
+      release = await acquireMediaBroadcastOffer(request.signal);
     }
     const viewer = await contestLiveViewer(request, examId);
     const access = viewer.access;
-    if (!access || !viewer.mediaAllowed || !contestLiveActiveTeams(viewer.settings).has(teamId)) throw new AuthError('赛事直播画面未开放', 403);
+    if (!access || !viewer.mediaAllowed || !contestLiveActiveTeams(viewer.settings).has(teamId)) throw new AuthError('XCPC Live 画面未开放', 403);
     assertContestLiveTarget(url.searchParams.get('target') || '', examId, teamId, sessionId, channel, access);
     if (request.method !== 'DELETE' && !contestLiveTeamChannelAllowed(viewer.settings, teamId, channel)) {
       throw new AuthError('该队伍机位未开放', 403);
@@ -36,16 +46,13 @@ async function handle(request: Request, { params }: Context) {
 
     const base = (process.env.MEDIA_WHIP_INTERNAL_BASE || 'http://127.0.0.1:8889').replace(/\/+$/, '');
     const stream = mediaStreamPath(sessionId, channel);
-    if (request.method === 'POST') {
-      if (!request.headers.get('content-type')?.startsWith('application/sdp')) throw new AuthError('直播协商必须使用 application/sdp', 415);
-      const body = (await readContestLiveBody(request, 65536)).toString('utf8');
-      if (!body.trim().startsWith('v=0')) throw new AuthError('无效的直播协商数据', 400);
+    if (offer !== undefined) {
       if (!await allowContestLiveMediaSession(examId, teamId, sessionId, channel)) throw new AuthError('该机位暂无可用画面', 404);
       if (!await allowContestLiveMediaGrant(examId, access, teamId, channel)) throw new AuthError('观看授权已失效', 403);
       const upstream = await fetch(`${base}${stream}/whep`, {
         method: 'POST',
         headers: { authorization: `Bearer ${createContestLiveMediaToken({ examId, teamId, sessionId, channel, access })}`, 'content-type': 'application/sdp' },
-        body, cache: 'no-store', redirect: 'error', signal: AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]),
+        body: offer, cache: 'no-store', redirect: 'error', signal: AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]),
       });
       if (!upstream.ok) {
         await upstream.body?.cancel();
@@ -69,7 +76,9 @@ async function handle(request: Request, { params }: Context) {
     }
     const resource = url.searchParams.get('resource') || '';
     if (!resourcePattern.test(resource)) throw new AuthError('无效的直播连接', 400);
-    const row = await prisma.contestLiveConnection.findUnique({ where: { id: resource, examId, sessionId, channel, teamId, access } });
+    const row = await prisma.contestLiveConnection.findUnique({
+      where: { id: resource, examId, sessionId, channel, teamId, access }, select: { id: true },
+    });
     if (!row) throw new AuthError('直播连接已失效', 404);
     if (request.method === 'DELETE') {
       await deleteLiveWebRtcResource(resource, sessionId, channel);
@@ -91,9 +100,14 @@ async function handle(request: Request, { params }: Context) {
       await deleteLiveWebRtcResource(created.id, created.sessionId, created.channel).catch(() => {});
       await prisma.contestLiveConnection.deleteMany({ where: { id: created.id } }).catch(() => {});
     }
+    if (isRequestAdmissionError(error)) {
+      return Response.json({ ok: false, message: 'XCPC Live 连接繁忙，请稍后重试' }, {
+        status: 503, headers: { ...contestLiveHeaders, 'Retry-After': '2' }
+      });
+    }
     if (error instanceof AuthError) return fail(error.message, error.status);
     return fail(toErrorMessage(error), 502);
-  }
+  } finally { release?.(); }
 }
 
 export { handle as POST, handle as PATCH, handle as DELETE };

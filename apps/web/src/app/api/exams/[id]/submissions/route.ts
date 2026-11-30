@@ -10,11 +10,10 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
     const user = await requireUser();
     const { id } = await context.params;
     if (!(await canManageExam(user, id))) return fail('无权查看该考试的递交记录', 403);
-    const exam = await prisma.exam.findUnique({ where: { id }, select: { id: true, platformBaseUrl: true, contestRule: true } });
+    const exam = await prisma.exam.findUnique({ where: { id }, select: { id: true, contestRule: true } });
     if (!exam) return fail('考试不存在', 404);
 
-    // The judge worker refreshes pending records independently. List polling
-    // must stay available when Hydro is slow and must not reread all code twice.
+    // Independent judge nodes write results asynchronously while the list reads local records.
     const submissions = await prisma.contestSubmission.findMany({
       where: { examId: id },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -38,8 +37,9 @@ export async function POST(_request: Request, context: { params: Promise<{ id: s
     const user = await requireUser(_request);
     const { id } = await context.params;
     if (!(await canManageExam(user, id))) return fail('无权重测该考试的递交记录', 403);
-    const exam = await prisma.exam.findUnique({ where: { id }, select: { id: true, platformBaseUrl: true } });
+    const exam = await prisma.exam.findUnique({ where: { id }, select: { platform: true } });
     if (!exam) return fail('考试不存在', 404);
+    if (exam.platform !== 'HYDRO') return fail('请在浏览器考试的原站点发起重判', 409);
     const queued = await queueContestRejudge(id);
     return ok({ total: queued, queued, completed: 0, failed: 0, results: [] });
   } catch (error) {

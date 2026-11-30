@@ -1,4 +1,4 @@
-import { allowedProblemLanguages, examLanguageName, type HydroLanguage } from './exam-languages';
+import { allowedProblemLanguages, examLanguageName, type JudgeLanguage } from './exam-languages';
 import { submissionVisibility } from './submission-visibility';
 import { problemLimits } from './problem-limits';
 import type { ContestRule, Exam, ExamProblem, Candidate, ContestSubmission, Prisma } from '@prisma/client';
@@ -12,7 +12,7 @@ export type LocalContestSession = {
   teamMemberNames?: string[];
   session: { id: string; status: string; startedAt: Date | null; lockdown: boolean; lockdownReason: string | null; latestStartAt: Date; flexible?: boolean; effectiveEndAt?: string };
   submissions: ContestSubmission[];
-  languages: HydroLanguage[];
+  languages: JudgeLanguage[];
 };
 
 export type ClientContestData = {
@@ -114,10 +114,12 @@ export const submissionSummarySelect = {
 } satisfies Prisma.ContestSubmissionSelect;
 
 export const submissionDetailSelect = {
-  ...submissionSummarySelect, code: true, testCases: true, subtasks: true,
+  ...submissionSummarySelect, code: true, testCases: true, subtasks: true, answerFile: { select: { name: true } },
 } satisfies Prisma.ContestSubmissionSelect;
 
-type SubmissionDetails = Omit<Prisma.ContestSubmissionGetPayload<{ select: typeof submissionDetailSelect }>, 'updatedAt'> & { updatedAt?: Date };
+type SubmissionDetails = Omit<Prisma.ContestSubmissionGetPayload<{ select: typeof submissionDetailSelect }>, 'updatedAt' | 'answerFile'> & {
+  updatedAt?: Date; answerFile?: { name: string } | null;
+};
 type SubmissionProblem = Pick<ExamProblem, 'id' | 'order' | 'title' | 'scorePercent' | 'hydroScore' | 'score' | 'problemType'> & { label?: string | null };
 type SubmissionExam = Pick<Exam, 'contestRule' | 'endAt' | 'scoreboardFrozenAt' | 'showTestCaseCount' | 'showObjectiveScore'> & { problems: SubmissionProblem[] };
 
@@ -152,6 +154,7 @@ function serializeSubmission(submission: SubmissionDetails, problem: SubmissionP
     memory: visibility.result ? submission.memory : 0,
     lang: submission.lang,
     code: submission.code,
+    ...(submission.answerFile ? { answerFileName: submission.answerFile.name } : {}),
     testCases: visibleTestCases,
     subtasks: visibility.details && exam.contestRule !== 'KS' && submission.subtasks && typeof submission.subtasks === 'object' ? submission.subtasks as Record<string, unknown> : {},
     createdAt: submission.createdAt.toISOString(),
@@ -221,7 +224,7 @@ export function serializeLocalContest(input: LocalContestSession): ClientContest
         html: started ? problem.html : false,
         problemType: problem.problemType,
         // Judge configuration may contain objective answers; it is never public.
-        config: { type: problem.problemType },
+        config: { type: problem.problemType, ...(problem.problemType === 'submit_answer' && config.subType === 'multi' ? { subType: 'multi' } : {}) },
         timeLimit: started ? problem.timeLimitMs || limits.timeLimitMs || undefined : undefined,
         memoryLimit: started ? problem.memoryLimitMb || limits.memoryLimitMb || undefined : undefined,
         languages: langs,

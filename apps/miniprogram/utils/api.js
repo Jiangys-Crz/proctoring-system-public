@@ -41,7 +41,7 @@ function accept(body, statusCode, origin) {
     throw error;
   }
   if (statusCode >= 200 && statusCode < 300 && body.ok) return body.data;
-  throw new Error(body.message || `请求失败：${statusCode}`);
+  throw Object.assign(new Error(body.message || `请求失败：${statusCode}`), { status: statusCode });
 }
 function endpoint(origin, path) {
   if (!/^\/(?!\/)/.test(path)) throw new Error('接口地址无效');

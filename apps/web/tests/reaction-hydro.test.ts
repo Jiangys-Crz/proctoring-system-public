@@ -69,7 +69,8 @@ test('HydroOJ browser exams use their saved EventFeed key and target before depl
 test('Hydro sources use the existing API key and preserve domain identity', () => {
   assert.equal(reactionSource(nativeExam), 'HYDRO_CONTEST');
   assert.equal(reactionSource({ platform: 'HYDRO', platformContestId: 'local' }), 'LOCAL_HYDRO');
-  assert.equal(reactionSource({ platform: 'HYDRO', platformContestId: tid }), 'HYDRO_CONTEST');
+  assert.equal(reactionSource({ platform: 'HYDRO', platformContestId: tid }), 'LOCAL_HYDRO');
+  assert.throws(() => hydroReactionConnection({ ...nativeExam, platform: 'HYDRO' }, connection), /CONFIGURATION/);
   assert.equal(hydroReactionConnection(nativeExam, connection).base, nativeExam.platformBaseUrl);
   assert.throws(() => hydroReactionConnection(nativeExam, { ...connection, apiKey: '' }), /CONFIGURATION/);
   assert.throws(() => hydroReactionConnection({ ...nativeExam, platformBaseUrl: 'https://elsewhere.example' }, connection), /CONFIGURATION/);
@@ -118,6 +119,7 @@ function models(t: TestContext, platform = 'HYDRO_BROWSER') {
   const current = { ...exam, reactionConfig: { ...exam.reactionConfig } };
   const reactions = new Map<string, any>(), events = new Map<string, any>();
   const pins: string[] = [];
+  const liveSegmentId = 'stream_' + 'a'.repeat(64);
   const key = (where: any) => `${where.type}:${where.remoteId}`;
   const tx: any = {
     $queryRaw: async () => [],
@@ -137,7 +139,7 @@ function models(t: TestContext, platform = 'HYDRO_BROWSER') {
       update: async ({ where, data }: any) => { const row = [...reactions.values()].find(row => row.id === where.id); Object.assign(row, data); return row; },
       updateMany: async ({ where, data }: any) => { for (const row of reactions.values()) if (row.problemId === where.problemId) Object.assign(row, data); return { count: 0 }; },
     },
-    mediaSegment: { findMany: async () => [{ id: 'segment' }] },
+    mediaSegment: { findMany: async () => [{ id: liveSegmentId, objectPath: `${exam.id}/candidate-1/${liveSegmentId}.mp4` }] },
     reactionSegment: { createMany: async ({ data }: any) => { pins.push(...data.map((item: any) => item.reactionId)); } },
   };
   const transaction = replace(t, prisma, '$transaction', async (callback: any) => callback(tx));
@@ -225,6 +227,17 @@ test('local Hydro polling handles over 200 submissions, late results, restart an
   fail = false;
   await pollHydroReactions(exam, signal, restarted);
   assert.equal(reactions.get(firstId).status, 'DELETED');
+});
+
+test('converted historical exams preserve Reaction recordings from the previous Hydro source', async t => {
+  const { exam, reactions } = models(t, 'HYDRO');
+  exam.platformContestId = tid;
+  const id = record().id;
+  reactions.set(id, { submissionId: id, status: 'COMPLETE' });
+  replace(t, prisma.contestSubmission, 'findMany', async () => []);
+  const state = await createHydroReactionPollState(exam);
+  await pollHydroReactions(exam, new AbortController().signal, state);
+  assert.equal(reactions.get(id).status, 'COMPLETE');
 });
 
 test('native Hydro polling follows every page and records a later final result', async t => {

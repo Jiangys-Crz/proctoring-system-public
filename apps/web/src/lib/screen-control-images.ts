@@ -1,9 +1,5 @@
 import sharp from 'sharp';
-import path from 'node:path';
-import { realpath, unlink } from 'node:fs/promises';
-import { DeleteObjectCommand } from '@aws-sdk/client-s3';
-import { getStorageSettings } from './settings';
-import { withS3Client } from './s3-client-pool';
+import { deleteStoredObject } from './storage';
 import { readStoredImage, StoredImageReadError } from './stored-image-read';
 import { processMedia } from './media-processing';
 import {
@@ -12,11 +8,11 @@ import {
 
 const ACCEPTED_FORMATS = new Set(['png', 'jpeg', 'webp', 'gif']);
 
-export async function normalizeScreenControlImage(buffer: Buffer) {
+export async function normalizeScreenControlImage(buffer: Buffer, signal?: AbortSignal) {
   if (!buffer.length || buffer.length > SCREEN_CONTROL_MAX_IMAGE_BYTES) throw new ScreenControlError('每张图片必须有效且不超过 10MB', 413);
   // Acquire once here: callers must not nest image normalization in processMedia.
   // Keep admission outside the decoder catch so saturation remains a retryable 429.
-  return processMedia(() => decodeScreenControlImage(buffer));
+  return processMedia(() => decodeScreenControlImage(buffer), signal);
 }
 
 async function decodeScreenControlImage(buffer: Buffer) {
@@ -61,16 +57,7 @@ export async function readScreenControlImage(objectPath: string) {
   }
 }
 
-/** Uploads that fail before their DB transaction commits must not leave orphaned files. */
 export async function removeScreenControlImage(objectPath: string) {
   validateImageObjectPath(objectPath);
-  const settings = await getStorageSettings();
-  if (settings.provider === 'S3') {
-    await withS3Client(settings, client => client.send(new DeleteObjectCommand({ Bucket: settings.s3.bucket, Key: objectPath }), { abortSignal: AbortSignal.timeout(10_000) }));
-  } else {
-    const root = path.resolve(/* turbopackIgnore: true */ process.cwd(), settings.localUploadDir || './uploads');
-    const [realRoot, fullPath] = await Promise.all([realpath(root), realpath(path.join(root, objectPath))]);
-    if (!fullPath.startsWith(`${realRoot}${path.sep}`)) throw new ScreenControlError('图片存储路径无效', 403);
-    await unlink(fullPath);
-  }
+  await deleteStoredObject(objectPath);
 }

@@ -12,7 +12,7 @@ export default async function ExamRecordingsPage({ params }: { params: Promise<{
   if (!await canAccessExam(user, id)) redirect('/dashboard/exams');
   const exam = await prisma.exam.findUnique({ where: { id }, select: { name: true } });
   if (!exam) notFound();
-  return <ExamHistoryFrame examId={id} current="recordings" canViewProctorRecords={user.role === 'SUPER_ADMIN'}>
+  return <ExamHistoryFrame examId={id} current="recordings" canViewProctorRecords>
     <RecordingsPageClient key={id} examId={id} />
   </ExamHistoryFrame>;
 }

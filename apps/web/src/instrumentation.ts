@@ -8,12 +8,16 @@ export async function register() {
     startPublicTestCleanup();
     const { startMaterialCleanup } = await import('./lib/material-cleanup');
     startMaterialCleanup();
+    const { startQaImageCleanup } = await import('./lib/qa-image-assets');
+    startQaImageCleanup();
     const { startRateLimitCleanup } = await import('./lib/rate-limit-cleanup');
     startRateLimitCleanup();
     const { startPairingCleanup } = await import('./lib/pairing-cleanup');
     startPairingCleanup();
     const { startFileDeletionWorker } = await import('./lib/file-deletion');
     startFileDeletionWorker();
+    const { startLiveRecordingWorker } = await import('./lib/live-recording-worker');
+    startLiveRecordingWorker();
     const { startDeferredJudgeWorker } = await import('./lib/deferred-judge');
     const { startSessionHealthWorker } = await import('./lib/session-health');
     startDeferredJudgeWorker();

@@ -73,7 +73,7 @@ const fields = {
 } as const;
 type EntityType = keyof typeof fields;
 type FeedEntity = { id: string } & Record<string, unknown>;
-type FeedState = { entities: Record<EntityType, Map<string, FeedEntity>>; token: string | null };
+type FeedState = { entities: Record<EntityType, Map<string, FeedEntity>>; token: string | null; nextRunAt?: number };
 const maxEntitiesPerType = 250_000;
 
 function copyFeed(previous?: FeedState): FeedState {
@@ -145,6 +145,7 @@ function snapshotOf(connection: FeedConnection, state: FeedState, accounts: Read
   for (const judgement of entities.judgements.values()) bySubmission.set(string(judgement.submission_id), judgement);
   const completedTests = pendingTestCounts(entities);
   const runs: LiveRun[] = [];
+  state.nextRunAt = undefined;
   for (const submission of entities.submissions.values()) {
     const account = hydro ? string(submission.x_hydro_username) : string(submission.team_id);
     if (!account || (!hydro && !entities.teams.has(account))) continue;
@@ -152,7 +153,11 @@ function snapshotOf(connection: FeedConnection, state: FeedState, accounts: Read
     if (!candidateId) continue;
     const judgement = bySubmission.get(submission.id);
     const run = makeRun(submission, judgement, candidateId, connection.platform);
-    if (!run || run.createdAt > capturedAt) continue;
+    if (!run) continue;
+    if (run.createdAt > capturedAt) {
+      state.nextRunAt = Math.min(state.nextRunAt ?? Infinity, +run.createdAt);
+      continue;
+    }
     const total = entities.problems.get(run.problemId)?.test_data_count;
     if (judgement && !string(judgement.judgement_type_id) && typeof total === 'number' && Number.isSafeInteger(total) && total > 0) {
       run.testedPart = Math.min(completedTests.get(judgement.id) ?? 0, total) / total;
@@ -170,7 +175,7 @@ function snapshotOf(connection: FeedConnection, state: FeedState, accounts: Read
 }
 
 export async function readContestEventFeed(connection: FeedConnection, accounts: ReadonlyMap<string, string>, capturedAt: Date,
-  signal: AbortSignal, previous?: FeedState) {
+  signal: AbortSignal, previous?: FeedState, previousSnapshot?: LiveSnapshot | null) {
   const hydro = connection.platform === 'hydro';
   const label = hydro ? 'HydroOJ' : 'NovaJudge';
   const query = new URLSearchParams({ stream: 'false' });
@@ -192,16 +197,19 @@ export async function readContestEventFeed(connection: FeedConnection, accounts:
     throw new ContestEventFeedError(`${label} CCS Event Feed 读取失败（HTTP ${response.status}），请检查比赛、授权及接口配置`);
   }
   // Commit the cursor and object maps only after the complete response has been read.
-  const next = copyFeed(query.has('since_token') ? previous : undefined);
+  const base = query.has('since_token') ? previous : undefined;
+  let next: FeedState | undefined;
+  let token = base?.token ?? null;
   for await (const event of readNdjson(response.body)) {
     signal.throwIfAborted();
     if (!event || typeof event.type !== 'string') throw new Error('Invalid CCS event');
     if (hydro) {
       if (typeof event.token !== 'string' || !/^[a-f\d]{24}\.[1-9]\d*\.\d+$/.test(event.token)) throw new Error('Invalid Hydro CCS token');
-      next.token = event.token;
+      token = event.token;
     }
     const type = event.type === 'contest' ? 'contests' : event.type;
     if (!Object.hasOwn(fields, type) || (hydro && type === 'teams')) continue;
+    next ??= copyFeed(base);
     const data = event.data;
     // Hydro state is a singleton. Its outer event ID may be null.
     const singleton = type === 'contests' || type === 'state';
@@ -234,5 +242,10 @@ export async function readContestEventFeed(connection: FeedConnection, accounts:
       if (collection.size > maxEntitiesPerType) throw new Error('CCS feed exceeded the entity limit');
     }
   }
+  if (!next && base && previousSnapshot && (base.nextRunAt ?? Infinity) > +capturedAt) {
+    return { snapshot: { ...previousSnapshot, capturedAt }, hydroState: { ...base, token } };
+  }
+  next ??= copyFeed(base);
+  next.token = token;
   return { snapshot: snapshotOf(connection, next, accounts, capturedAt), hydroState: hydro ? next : undefined };
 }

@@ -17,7 +17,7 @@ export async function relayConnectionAllowed(row: Pick<LiveRelayWebRtcConnection
   if (!stream || stream.id !== row.streamId || !key?.enabled) return false;
   if (row.adminId) {
     const admin = await prisma.user.findUnique({ where: { id: row.adminId }, select: { status: true, role: true } });
-    if (admin?.status !== 'ACTIVE' || admin.role !== 'SUPER_ADMIN') return false;
+    if (admin?.status !== 'ACTIVE' || !['ADMIN', 'SUPER_ADMIN'].includes(admin.role)) return false;
   }
   return true;
 }
@@ -91,7 +91,7 @@ export async function reconcileRelayConnections() {
   const queries = await Promise.allSettled([
     prisma.liveRelayStream.findMany({ where: { id: { in: rows.map(r => r.streamId) }, enabled: true, archived: false }, select: { id: true } }),
     prisma.liveApiKey.findMany({ where: { id: { in: rows.map(r => r.keyId) }, enabled: true }, select: { id: true } }),
-    prisma.user.findMany({ where: { id: { in: rows.flatMap(r => r.adminId ? [r.adminId] : []) }, status: 'ACTIVE', role: 'SUPER_ADMIN' }, select: { id: true } }),
+    prisma.user.findMany({ where: { id: { in: rows.flatMap(r => r.adminId ? [r.adminId] : []) }, status: 'ACTIVE', role: { in: ['ADMIN', 'SUPER_ADMIN'] } }, select: { id: true } }),
   ]);
   if (queries.some(r => r.status === 'rejected')) throw new AuthError('暂时无法核对直播连接权限', 503);
   const [streams, keys, admins] = queries.map(r => new Set((r as PromiseFulfilledResult<{ id: string }[]>).value.map(v => v.id)));

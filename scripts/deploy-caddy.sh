@@ -3,13 +3,15 @@
 set -euo pipefail
 services=("$@")
 if [[ ${#services[@]} -eq 0 ]]; then
-  services=(web client-web)
+  services=(web client-web media)
 fi
+update_media=0
 for service in "${services[@]}"; do
   case "$service" in
     web|client-web) ;;
+    media) update_media=1 ;;
     *)
-      echo "Unsupported service: $service. Usage: bash scripts/deploy-caddy.sh [web] [client-web]" >&2
+      echo "Unsupported service: $service. Usage: bash scripts/deploy-caddy.sh [web] [client-web] [media]" >&2
       exit 2
       ;;
   esac
@@ -119,6 +121,10 @@ for service in "${build_targets[@]}"; do
     --set "${service}.tags=${project}-${service}")
   "${bake[@]}" "$service"
 done
+if (( update_media )); then
+  # The deployment below skips dependencies to avoid restarting other services.
+  "${compose[@]}" run --rm --no-deps -T live-recordings-init
+fi
 if (( update_judge )); then
   "${compose[@]}" up -d --no-build --wait --wait-timeout 60 native-judge
 fi

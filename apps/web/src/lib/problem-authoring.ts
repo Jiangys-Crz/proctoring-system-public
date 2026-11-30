@@ -7,6 +7,8 @@ export type ProblemDraft = { kind: 'objective'; title: string; questions: Author
     | { kind: 'programming'; title: string; content: string; timeMs: number; memoryMb: number; tests: AuthoringTest[] };
 export type AuthoringIssue = { path: string; message: string };
 export const AUTHORING_LIMITS = { items: 200, options: 26, score: 100, total: 100000, text: 200000, optionText: 20000, testText: 1024 * 1024 } as const;
+export const PROBLEM_IMAGE_LIMITS = { count: 12, perImage: 3 * 1024 * 1024, total: 6 * 1024 * 1024 } as const;
+export type ProblemAuthoringImage = { name: string; data: string };
 export const questionKindLabel = { single: '单选题', multiple: '多选题', boolean: '判断题', fill: '填空题' };
 export const programmingStatementTemplate = '## 题目描述\n\n\n## 输入格式\n\n\n## 输出格式\n\n\n## 输入输出样例\n\n```input1\n\n```\n\n```output1\n\n```\n\n## 说明与提示\n\n';
 const record = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -134,7 +136,7 @@ export function compileProblemDraft(draft: ProblemDraft) {
         config = { type: 'objective', answers };
     } else {
         content = draft.content; // Preserve every input/output byte; never trim test data.
-        config = { type: 'default', time: `${draft.timeMs}ms`, memory: `${draft.memoryMb}m`, checker_type: 'default',
+        config = { type: 'default', time: `${draft.timeMs}ms`, memory: `${draft.memoryMb}m`,
             subtasks: draft.tests.map((t, i) => {
                 total += t.score;
                 files.push({ name: `${i + 1}.in`, content: t.input }, { name: `${i + 1}.out`, content: t.output });

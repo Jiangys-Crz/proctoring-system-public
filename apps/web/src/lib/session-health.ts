@@ -9,19 +9,9 @@ import { reconcileTerminalSessionMedia, stopTerminalSessionMedia } from './sessi
 
 const OFFLINE_GRACE_MS = 20_000;
 const HEALTH_CHECK_INTERVAL_MS = 5_000;
-// Scan only the state needed to decide whether to take a write lock. In
-// particular, do not load candidate credentials or exam statements per tick.
-const healthSessionSelect = {
-  id: true, examId: true, createdAt: true, approvedAt: true, startedAt: true,
-  lastDesktopSeenAt: true, lastMiniProgramSeenAt: true,
-  desktopOfflineAt: true, miniProgramOfflineAt: true,
-  candidate: { select: { startedAt: true, rooms: { select: { room: { select: { examId: true, requireSecondCamera: true } } } } } },
-  exam: { select: { startAt: true, latestStartAt: true, endAt: true, durationMinutes: true, contestRule: true, flexible: true, requireMiniProgram: true } }
-} satisfies Prisma.ClientSessionSelect;
-
 const healthSessionInclude = {
-  candidate: { select: { startedAt: true, status: true, rooms: healthSessionSelect.candidate.select.rooms } },
-  exam: healthSessionSelect.exam,
+  candidate: { select: { startedAt: true, status: true, rooms: { select: { room: { select: { examId: true, requireSecondCamera: true } } } } } },
+  exam: { select: { startAt: true, latestStartAt: true, endAt: true, durationMinutes: true, contestRule: true, flexible: true, requireMiniProgram: true } },
 } satisfies Prisma.ClientSessionInclude;
 const healthWorker = globalThis as typeof globalThis & {
   sessionHealthTimer?: ReturnType<typeof setTimeout>;
@@ -31,16 +21,11 @@ const healthWorker = globalThis as typeof globalThis & {
 };
 const healthChecks = healthWorker.sessionHealthChecks ??= new Map<string, Promise<number>>();
 
-async function* healthSnapshots(examId: string | undefined, now: Date) {
+async function* healthCandidates(examId: string | undefined, now: Date) {
   let afterId: string | undefined;
   for (;;) {
     const ids = await healthSessionIds(examId, now, afterId);
-    if (!ids.length) return;
-    const sessions = await prisma.clientSession.findMany({
-      where: { isHistoricalCopy: false, id: { in: ids.map(row => row.id) }, status: { in: [...ACTIVE_CLIENT_SESSION_STATUSES] } },
-      select: healthSessionSelect,
-    });
-    for (const session of sessions) yield session;
+    for (const { id } of ids) yield id;
     if (ids.length < HEALTH_SCAN_PAGE_SIZE) return;
     afterId = ids[ids.length - 1].id;
   }
@@ -70,24 +55,18 @@ async function checkStaleSessionsOffline(examId?: string) {
   let alertsCreated = 0;
   const ended: string[] = [];
   try {
-    for await (const observed of healthSnapshots(examId, now)) {
-      const room = observed.candidate.rooms.find(({ room }) => room.examId === observed.examId)?.room;
-      const requireSecondCamera = room?.requireSecondCamera ?? observed.exam.requireMiniProgram;
-      const stale = staleHeartbeatSides(observed, requireSecondCamera, cutoff);
-      const needsUpdate = (stale.desktop && !observed.desktopOfflineAt)
-        || (stale.secondCamera && !observed.miniProgramOfflineAt)
-        || (!requireSecondCamera && observed.miniProgramOfflineAt)
-        || effectiveEnd(observed.exam, observed.candidate.startedAt || observed.startedAt) <= now;
-      if (!needsUpdate) continue;
-      const transition = await withSessionWrite(observed.id, async (tx) => {
+    for await (const sessionId of healthCandidates(examId, now)) {
+      // The scan supplies transition candidates. The database lock protects
+      // the only full read, which rechecks clocks, room settings and status.
+      const transition = await withSessionWrite(sessionId, async (tx) => {
         const session = await tx.clientSession.findUnique({
-          where: { id: observed.id },
+          where: { id: sessionId },
           include: healthSessionInclude,
         });
-        if (!session || session.status === 'FINISHED' || session.revokedAt) return 0;
+        if (!session || session.isHistoricalCopy || session.status === 'FINISHED' || session.revokedAt) return 0;
         if (effectiveEnd(session.exam, session.candidate.startedAt || session.startedAt) <= now) {
-          await tx.clientSession.update({ where: { id: session.id }, data: { status: 'FINISHED', endedAt: session.endedAt || now, lockdown: false, lockdownReason: null } });
-          await tx.candidate.update({ where: { id: session.candidateId }, data: { status: 'FINISHED' } });
+          await tx.clientSession.updateMany({ where: { id: session.id }, data: { status: 'FINISHED', endedAt: session.endedAt || now, lockdown: false, lockdownReason: null } });
+          await tx.candidate.updateMany({ where: { id: session.candidateId }, data: { status: 'FINISHED' } });
           return session.id;
         }
         let createdCount = 0;
@@ -95,31 +74,35 @@ async function checkStaleSessionsOffline(examId?: string) {
         const room = session.candidate.rooms.find(({ room }) => room.examId === session.examId)?.room;
         const requireSecondCamera = room?.requireSecondCamera ?? session.exam.requireMiniProgram;
         const stale = staleHeartbeatSides(session, requireSecondCamera, cutoff);
+        const desktopWentOffline = stale.desktop && !session.desktopOfflineAt;
+        const phoneWentOffline = stale.secondCamera && !session.miniProgramOfflineAt;
 
-
-        if (stale.desktop && !session.desktopOfflineAt) {
-          await tx.clientSession.update({ where: { id: session.id }, data: { desktopOfflineAt: now, status: 'OFFLINE' } });
-          await tx.candidate.update({ where: { id: session.candidateId }, data: { status: 'OFFLINE', abnormal: true } });
+        if (desktopWentOffline || phoneWentOffline) {
+          const status = stale.desktop ? 'OFFLINE' : session.candidate.status === 'ONLINE_NORMAL' ? 'ONLINE_ABNORMAL' : session.candidate.status;
+          await tx.candidate.updateMany({ where: { id: session.candidateId }, data: { status, abnormal: true } });
+        }
+        if (desktopWentOffline) {
           const result = await monitorState.report(tx, {
             examId: session.examId, candidateId: session.candidateId, sessionId: session.id,
             type: 'CLIENT_OFFLINE', severity: 4, message: '客户端掉线'
           }, { now });
           if (result.created) createdCount += 1;
         }
-        if (stale.secondCamera && !session.miniProgramOfflineAt) {
-          await tx.clientSession.update({ where: { id: session.id }, data: { miniProgramOfflineAt: now } });
-          const candidateStatus = stale.desktop ? 'OFFLINE' : session.candidate.status === 'ONLINE_NORMAL' ? 'ONLINE_ABNORMAL' : session.candidate.status;
-          await tx.candidate.update({ where: { id: session.candidateId }, data: { status: candidateStatus, abnormal: true } });
+        if (phoneWentOffline) {
           const result = await monitorState.report(tx, {
             examId: session.examId, candidateId: session.candidateId, sessionId: session.id,
             type: 'SECOND_CAMERA_OFFLINE', severity: 4, message: '第二机位掉线'
           }, { now });
           if (result.created) createdCount += 1;
         }
-        if (!requireSecondCamera && session.miniProgramOfflineAt) {
-          await tx.clientSession.update({ where: { id: session.id }, data: { miniProgramOfflineAt: null } });
+        const clearPhoneOffline = !requireSecondCamera && Boolean(session.miniProgramOfflineAt);
+        if (desktopWentOffline || phoneWentOffline || clearPhoneOffline || monitorState.changed) {
+          await tx.clientSession.updateMany({ where: { id: session.id }, data: {
+            ...(desktopWentOffline ? { desktopOfflineAt: now, status: 'OFFLINE' as const } : {}),
+            ...(phoneWentOffline || clearPhoneOffline ? { miniProgramOfflineAt: phoneWentOffline ? now : null } : {}),
+            ...(monitorState.changed ? { monitoringAlertState: monitorState.toJson() } : {}),
+          } });
         }
-        if (monitorState.changed) await tx.clientSession.update({ where: { id: session.id }, data: { monitoringAlertState: monitorState.toJson() } });
         return createdCount;
       });
       if (typeof transition === 'string') ended.push(transition);

@@ -1,6 +1,6 @@
 # 自动 Reaction
 
-Reaction 默认关闭，支持 NovaJudge、本平台 Hydro 评测考试和 HydroOJ 原生浏览器比赛。考试详情 → Reaction 录像中开启；客户端必须更新到支持 Reaction 的版本。它复用现有桌面/摄像头采集、独立约 10 秒 MediaRecorder 片段、认证上传、MediaSegment 和本地/S3 存储。MediaMTX 不开启重复录制，也不新增 WHEP 录制服务。
+Reaction 默认关闭，支持本平台考试、NovaJudge 和 HydroOJ 浏览器比赛。进入「考试详情 → Reaction 录像」开启。MediaMTX 从屏幕与前置摄像头的直播流保存约 10 秒的 fMP4 分片，Web 将完成的分片导入 MediaSegment 和本地或 S3 存储。
 
 Hydro 的接入和升级步骤见 [Hydro Reaction](reaction-hydro.md)，原生 XCPC 使用 [独立 Hydro CCS](hydro-ccs.md) 与独立未封榜读取密钥，并保存判题前后名次。下文的 CCS 账号、Event Feed 路径、UUID 和 NovaJudge 排名细节专用于 NovaJudge。两类平台共用录像、外观、生成和权限控制。
 
@@ -49,10 +49,10 @@ Recorder 是独立进程，不放在 Next 请求或 NovaJudge Worker 内。数�
 
 ## 缓存、时间与状态
 
-- 配置默认缓存 60 秒、提交前 3 秒、最终判题观测后 10 秒，最长待判 1800 秒，原始与产物保留 30 天；自动合成关闭。
+- 配置默认缓存 60 秒、提交前 3 秒、最终判题观测后 10 秒，最长待判 1800 秒。已裁剪的录像和合成产物默认保留 15 天，期满自动清理。自动合成默认关闭。
 - 每个提交精确映射本考试的 `Candidate.examNumber === CCS team_id`，不按名字匹配。原始片段只存一份，重叠提交通过 ReactionSegment 共享引用。
-- 普通缓存按片段结束时间清理，因片段约 10 秒，实际可恢复缓存会比 60 秒多至约一段加调度时间。待判窗口不受 60 秒限制。全程录像和异常证据不因 Reaction 清理而删除。
-- 桌面端认证请求 `/api/client/time`，使用请求往返中点估计采集时钟偏差；片段保存偏移与不确定度。未知或 >250 ms 不确定度、时间缺口、时长不符都不能标记完整。NovaJudge 与监考服务器应使用可靠 NTP。`eventOffsetMs` 是提交源时间到接收时间的差，包含网络/轮询延迟，不声称是纯时钟偏差。
+- 普通缓存按片段结束时间清理，因片段约 10 秒，实际可恢复缓存会比 60 秒多至约一段加调度时间。待判窗口不受 60 秒限制。完整录像、异常录像和已保存的 Reaction 源片段从分片结束起保留 15 天。
+- 新采集和补裁仅使用 MediaMTX 保存的直播分片。媒体服务与 Web 的时钟需同步，时间缺口或时长不符会影响完整性判断。`eventOffsetMs` 是提交源时间到接收时间的差，包含网络与轮询延迟。
 - NovaJudge 的 `judgement.end_time` 是合成时间，仅记录备查；实际终点一律使用本服务接收到最终 judgement 的时间 +10 秒。
 - 缺片段时标记 PARTIAL/MISSING；已有可用片段中缺失的时段显示黑帧，保留两路共同时间轴，不压缩空缺。PARTIAL只要Desktop可完整解码且有判题观测时间，也允许生成：双路存在时从原共同窗口起点截到两路视频与原窗口的最短时长；缺少Camera时，摄像头区域显示内置“未提供摄像头画面”模板，时长取Desktop与原窗口的最小值，均按25fps向下量化。模板只在临时目录生成，不写入真实cameraPath。旧黑色补帧仅在采集metadata明确证明没有保留帧时替换，不按画面颜色猜测；已有Camera文件损坏或读取失败会明确报错。原缺失诊断保留，状态仍为PARTIAL；metadata记录cameraSource、模板依据、degraded、原因及输入/选取/输出时长。MISSING、EXPIRED、缺Desktop或文件损坏仍不能生成。
 - 如果最短录像截断在判题观测之前或恰好该时刻，卡片保持黄色等待，隐藏结果动画与结果音效，不把判题时间提前；metadata明确记录`OUTSIDE_TRIMMED_WINDOW_WAITING`。裁剪包含判题时仍使用原真实观测偏移。
@@ -81,7 +81,7 @@ NovaJudge 按其官方文档单独部署 PostgreSQL、Redis、go-judge、Web 和
 2. 在监考后台创建 NovaJudge 考试，填写准确的平台 origin、比赛 ID 和合法外榜 API Key。考生 `examNumber` 必须与 NovaJudge 队伍 username 完全相同。
 3. 配置服务端 CCS 凭据并启动独立 Recorder，在考试详情 → **Reaction 录像** 开启。等待 Event Feed 显示已连接。
 4. 用更新后的桌面客户端登录测试考试，允许摄像头和桌面采集，等待至少一个完整缓存窗口。后台检查两路源与缓存状态。
-5. 测试队伍提交正确程序，等待真实 AC；保持采集直至结果后尾段和上传宽限结束。可再以错误程序验证 WA。
+5. 测试队伍提交正确程序，等待真实 AC；保持采集直至结果后尾段和分片入库等待时间结束。可再以错误程序验证 WA。
 6. 在 `/dashboard/exams/{examId}/reactions` 查看与提交关联的 Camera/Desktop。缺失或稀疏帧记录保留明确的 PARTIAL/MISSING 状态。
 7. 点击生成或批量生成，完成后预览并下载1080×1920成片。组织徽章与背景设置见下节。
 8. 需要外榜文件时，直接批量导出 `{uuid}.mp4` ZIP，文件名与原始 CCS Submission UUID 一致，无需修改NovaJudge。详见 [UUID与导出](reaction-export.md)。

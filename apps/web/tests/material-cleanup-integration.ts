@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { prisma } from '../src/lib/db';
+import { processFileDeletions } from '../src/lib/file-deletion';
 import { cleanupUnusedLoginMaterials } from '../src/lib/material-cleanup';
 import { storeBuffer, deleteStoredObject, storedObjectExists } from '../src/lib/storage';
 import { getStorageSettings } from '../src/lib/settings';
@@ -63,6 +64,7 @@ try {
   await prisma.alert.create({ data: { examId, candidateId: candidate.id, type: 'MANUAL_NOTE', message: marker, evidencePath: evidence.objectPath } });
   retained.push(evidence);
   assert.equal(await cleanupUnusedLoginMaterials(now), 2);
+  await processFileDeletions({ examId });
   assert.equal(await cleanupUnusedLoginMaterials(now), 0, 'cleanup retries are idempotent');
   for (const segment of doomed) {
     assert.equal(await prisma.mediaSegment.findUnique({ where: { id: segment.id } }), null);
@@ -87,13 +89,20 @@ try {
   const failed = await media((await grant()).id);
   await rm(path.join(root, failed.objectPath));
   await symlink(outsideFile, path.join(root, failed.objectPath));
-  await assert.rejects(cleanupUnusedLoginMaterials(now), /存储路径/);
-  assert.ok(await prisma.mediaSegment.findUnique({ where: { id: failed.id } }), 'failed deletion keeps metadata for retry');
+  assert.equal(await cleanupUnusedLoginMaterials(now), 1);
+  await processFileDeletions({ examId });
+  const retry = await prisma.fileDeletionJob.findFirstOrThrow({ where: { examId, objectPath: failed.objectPath } });
+  assert.ok(retry.lastError && !retry.completedAt, 'failed deletion keeps a durable job');
   await rm(path.join(root, failed.objectPath));
-  assert.equal(await cleanupUnusedLoginMaterials(now), 1, 'already missing unused files can safely finish cleanup');
+  await prisma.fileDeletionJob.update({ where: { id: retry.id }, data: { nextAttemptAt: new Date() } });
+  await processFileDeletions({ examId });
+  assert.ok((await prisma.fileDeletionJob.findUniqueOrThrow({ where: { id: retry.id } })).completedAt);
   console.log(JSON.stringify({ ok: true, removedUnusedMaterials: 2, protectedCases: retained.length, traversalAndSymlinkProtected: true, retryAfterStorageFailure: true }));
 } finally {
-  if (examId) await prisma.exam.delete({ where: { id: examId } });
+  if (examId) {
+    await prisma.fileDeletionJob.deleteMany({ where: { examId } });
+    await prisma.exam.delete({ where: { id: examId } });
+  }
   await prisma.materialUploadGrant.deleteMany({ where: { id: { in: grants } } });
   if (root && examId) await rm(path.join(root, examId), { recursive: true, force: true });
   await rm(outside, { recursive: true, force: true });

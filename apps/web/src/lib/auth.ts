@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { cache } from 'react';
 import { cookies } from 'next/headers';
 import { NextResponse } from 'next/server';
 import type { Role, User } from '@prisma/client';
@@ -80,15 +81,30 @@ export function clearSessionCookie(response: NextResponse) {
   });
 }
 
-export async function getCurrentUser() {
-  const jar = await cookies();
-  const token = jar.get(COOKIE_NAME)?.value;
-  if (!token) return null;
-  const payload = verifySessionToken(token);
+async function readSessionPayload() {
+  const token = (await cookies()).get(COOKIE_NAME)?.value;
+  return token ? verifySessionToken(token) : null;
+}
+
+// Media authorization joins current account status and role to its resource
+// check. The signed subject identifies that lookup but grants no privileges.
+export async function requireSessionSubject(request?: Request) {
+  if (request) requireTrustedMutation(request);
+  const payload = await readSessionPayload();
+  if (!payload) throw new AuthError('请先登录', 401);
+  return payload.sub;
+}
+
+async function readCurrentUser() {
+  const payload = await readSessionPayload();
   if (!payload) return null;
   const user = await prisma.user.findUnique({ where: { id: payload.sub } });
   return user?.status === 'ACTIVE' ? user : null;
 }
+
+// Dashboard layouts and pages reuse the identity within one React render.
+// This cache does not carry active status or roles into a different request.
+export const getCurrentUser = cache(readCurrentUser);
 
 export function requireTrustedMutation(request: Request) {
   if (!isTrustedMutationOrigin(request)) throw new AuthError('请求来源不受信任，请在管理页面重新操作', 403);
@@ -96,7 +112,7 @@ export function requireTrustedMutation(request: Request) {
 
 export async function requireUser(request?: Request) {
   if (request) requireTrustedMutation(request);
-  const user = await getCurrentUser();
+  const user = await (request ? readCurrentUser() : getCurrentUser());
   if (!user) throw new AuthError('请先登录', 401);
   return user;
 }

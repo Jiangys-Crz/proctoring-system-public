@@ -2,7 +2,8 @@ import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { isPublicTestExam } from '@/lib/public-test';
-import { AuthError, requireSuperAdmin } from '@/lib/auth';
+import { AuthError, requireUser } from '@/lib/auth';
+import { canManageExam, getExamAccess, monitorRoomScope } from '@/lib/permissions';
 import { publicDto, PUBLIC_USER_SELECT } from '@/lib/public-dto';
 import { options, fail, ok, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 
@@ -27,7 +28,7 @@ function uniqueTrimmed(values: string[]) {
   return Array.from(new Set(values.map((item) => item.trim()).filter(Boolean)));
 }
 
-async function upsertRoom(tx: Prisma.TransactionClient, examId: string, input: RoomUpsertInput) {
+async function upsertRoom(tx: Prisma.TransactionClient, examId: string, input: RoomUpsertInput, allowUserCreation: boolean) {
   const proctorNumberIds = uniqueTrimmed(input.proctorNumberIds);
   const candidateExamNumbers = uniqueTrimmed(input.candidateExamNumbers);
   const roomName = input.name.trim();
@@ -89,7 +90,7 @@ async function upsertRoom(tx: Prisma.TransactionClient, examId: string, input: R
     if (matches.length > 1) throw new RequestParseError(`监考学号 ${numberId} 对应多个用户，请使用“姓名＋学号”指定监考员`);
     const qualified = numberId.match(/^(.+)[+＋]([^+＋]+)$/);
     const found = qualified ? await tx.user.findUnique({ where: { realName_numberId: { realName: qualified[1].trim(), numberId: qualified[2].trim() } } }) : matches[0];
-    if (qualified && !found) throw new RequestParseError(`监考员 ${numberId} 尚未导入`);
+    if (!found && (qualified || !allowUserCreation)) throw new RequestParseError(`监考员 ${numberId} 尚未导入`);
     proctors.push(found || await tx.user.create({ data: { numberId, role: 'ADMIN' } }));
   }
   for (const proctor of new Map(proctors.map(user => [user.id, user])).values()) {
@@ -114,13 +115,14 @@ async function upsertRoom(tx: Prisma.TransactionClient, examId: string, input: R
 
 export async function GET(_request: Request, context: { params: Promise<{ id: string }> }) {
   try {
-    await requireSuperAdmin();
+    const user = await requireUser();
     const { id } = await context.params;
+    if (!(await getExamAccess(user, id)).accessible) return fail('无权查看该考试的考室', 403);
     const rooms = await prisma.examRoom.findMany({
-      where: { examId: id },
+      where: monitorRoomScope(user, id),
       include: {
         proctors: { include: { user: { select: PUBLIC_USER_SELECT } }, orderBy: { user: { numberId: 'asc' } } },
-        candidates: { include: { candidate: true }, orderBy: { candidate: { seatNo: 'asc' } } }
+        candidates: { where: { candidate: { examId: id } }, include: { candidate: true }, orderBy: { candidate: { seatNo: 'asc' } } }
       },
       orderBy: { createdAt: 'asc' }
     });
@@ -133,8 +135,9 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
 
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
   try {
-    await requireSuperAdmin(request);
+    const user = await requireUser(request);
     const { id } = await context.params;
+    if (!await canManageExam(user, id)) return fail('无权管理该考试的考室', 403);
     if (await isPublicTestExam(id)) return fail('公开测试考室由系统维护，必须使用第二机位', 403);
     const body = await request.json();
     const roomsInput = 'rooms' in body ? RoomsUpsertSchema.parse(body).rooms : [RoomUpsertSchema.parse(body)];
@@ -143,9 +146,10 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
 
     const rooms = await prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${id} FOR UPDATE`;
+      if (!await canManageExam(user, id, tx)) throw new AuthError('无权管理该考试的考室', 403);
       const result = [];
       for (const roomInput of roomsInput) {
-        result.push(await upsertRoom(tx, id, roomInput));
+        result.push(await upsertRoom(tx, id, roomInput, user.role === 'SUPER_ADMIN'));
       }
       return result;
     });
@@ -161,8 +165,9 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
 
 export async function DELETE(request: Request, context: { params: Promise<{ id: string }> }) {
   try {
-    await requireSuperAdmin(request);
+    const user = await requireUser(request);
     const { id } = await context.params;
+    if (!await canManageExam(user, id)) return fail('无权管理该考试的考室', 403);
     if (await isPublicTestExam(id)) return fail('公开测试考室长期开放，不能删除', 403);
     const { searchParams } = new URL(request.url);
     const roomId = searchParams.get('roomId');
@@ -171,6 +176,7 @@ export async function DELETE(request: Request, context: { params: Promise<{ id: 
     if (!room) return fail('考室不存在', 404);
     await prisma.$transaction(async tx => {
       await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${id} FOR UPDATE`;
+      if (!await canManageExam(user, id, tx)) throw new AuthError('无权管理该考试的考室', 403);
       await tx.examRoom.deleteMany({ where: { id: roomId, examId: id } });
     });
     return ok({ deleted: true });

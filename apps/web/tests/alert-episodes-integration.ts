@@ -1,7 +1,7 @@
 // Real MySQL/session-lock regression. Time advances only in this test process;
 // no waiting, external services, global settings, or real media files are used.
 import assert from 'node:assert/strict';
-import { randomInt, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { prisma } from '../src/lib/db';
 import { createClientSessionToken, publicClientSession } from '../src/lib/client-auth';
 import { POST as heartbeat } from '../src/app/api/client/heartbeat/route';
@@ -65,10 +65,12 @@ try {
   } });
   examId = exam.id;
   const f = await fixture('process');
-  const objectPath = `${prefix}/synthetic-screen.webm`;
+  const recordingId = `stream_${createHash('sha256').update(prefix).digest('hex')}`;
+  const objectPath = `${examId}/${f.candidateId}/${recordingId}.mp4`;
   await prisma.mediaSegment.create({ data: {
-    examId, sessionId: f.id, candidateId: f.candidateId, channel: 'DESKTOP_SCREEN', objectPath,
-    startedAt: new Date(now - 1000), endedAt: new Date(now)
+    id: recordingId, examId, sessionId: f.id, candidateId: f.candidateId, channel: 'DESKTOP_SCREEN', objectPath,
+    startedAt: new Date(now - 1000), endedAt: new Date(now), incidentRecording: true,
+    liveRecordingExpiresAt: new Date(now + 15 * 24 * 60 * 60_000),
   } });
   const firstAt = now;
   const started = performance.now();
@@ -138,12 +140,12 @@ try {
   const other = await fixture('other-conditions');
   await prisma.exam.update({ where: { id: examId }, data: { requireFrontCamera: true } });
   await body(await beat(other, { networkRemotes: ['outside.test'], vmSignals: ['hypervisor'] }, { screenOk: false, desktopCameraOk: false }));
-  assert.equal(await count(other), 4);
+  assert.equal(await count(other), 3);
   for (let index = 0; index < 62; index++) {
     now += 5000;
     await body(await beat(other, { networkRemotes: ['outside.test'], vmSignals: ['hypervisor'] }, { screenOk: false, desktopCameraOk: false }));
   }
-  assert.equal(await count(other), 4, 'network, VM, screen, and camera conditions also stay deduplicated beyond five minutes');
+  assert.equal(await count(other), 3, 'network, VM, and screen conditions also stay deduplicated beyond five minutes');
   await body(await direct(other, 'NETWORK_POLICY', '整机域名检测状态：检测暂不可用', 'scanner-diagnostic'));
   await body(await direct(other, 'NETWORK_POLICY', '内置浏览器尝试访问非考试范围页面：https://outside.test', 'navigation-attempt'));
   assert.equal(await count(other, 'NETWORK_POLICY'), 3, 'scanner diagnostics and navigation are distinct from remote-activity episodes');
@@ -157,7 +159,7 @@ try {
   assert.equal(await count(usb, 'PERIPHERAL_CHANGED'), 2, 'two confirmed USB changes inside five minutes must not be collapsed');
   const usbState = await prisma.clientSession.findUniqueOrThrow({ where: { id: usb.id } });
   assert.equal(usbState.lastPeripheralsFingerprint, `usb-v3:${'c'.repeat(64)}`);
-  metrics.otherContinuousConditions = 4;
+  metrics.otherContinuousConditions = 3;
   metrics.usbChanges = 2;
   console.log(JSON.stringify(metrics));
   console.log('PASS: real MySQL concurrency, long-lived episodes, explicit recovery, late event retries, severity/USB escalation, independent network diagnostics, evidence, and private session state.');

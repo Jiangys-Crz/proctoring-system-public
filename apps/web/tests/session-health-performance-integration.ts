@@ -59,7 +59,7 @@ try {
   const expiredAt = new Date(Date.now() - 180_000);
   await db.clientSession.updateMany({ where: { examId: exam.id, miniProgramTokenHash: { not: null } }, data: { lastDesktopSeenAt: expiredAt } });
   assert.equal(await markStaleSessionsOffline(exam.id), candidateCount / 2);
-  assert.ok(largestPage <= 200, `hydration page too large: ${largestPage}`);
+  assert.equal(largestPage, 0, 'session graph reads happen only after taking individual session locks');
   locks = 0; hydrated = 0; queries = 0;
   assert.equal(await markStaleSessionsOffline(exam.id), 0);
   assert.equal(locks, 0, 'reported single-side outages must not cause repeated locking');

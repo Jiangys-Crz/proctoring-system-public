@@ -1,14 +1,13 @@
 'use client';
 
-import { browserExamPlatformName, isBrowserExam, NATIVE_CONTEST_RULES, type ExamPlatform } from '@cwnupaa/proctor-shared';
+import { browserExamPlatformName, isBrowserExam, NATIVE_CONTEST_RULES, NATIVE_SUBMISSION_LANGUAGES, nativeExamLanguageFamily, type ExamPlatform } from '@cwnupaa/proctor-shared';
 import type { ReactionLogoMatchBy } from '@prisma/client';
 import { HydroBrowserFields } from './HydroBrowserFields';
 import { useRouter } from 'next/navigation';
 import { applyMarkdownShortcut, markdownShortcutHelp } from '@cwnupaa/proctor-shared/markdown-shortcuts';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { LoaderCircle, Save } from 'lucide-react';
+import { LoaderCircle, Save, Trash2 } from 'lucide-react';
 import { MarkdownContent, MarkdownFormatButtons } from './MarkdownComposer';
-import { groupJudgeLanguages, type HydroLanguage } from '@/lib/exam-languages';
 import { toDatetimeLocalValue } from '@/lib/datetime-local';
 import { ExamSearchSelect, type SearchOption } from './ExamSearchSelect';
 import { normalizeContestFormat } from '@/lib/contest-format';
@@ -42,17 +41,7 @@ export function ExamEditor({ examId }: { examId?: string }) {
   const hydroBrowser = form.platform === 'HYDRO_BROWSER';
   const browser = isBrowserExam(form.platform);
   const legacyRule = !NATIVE_CONTEST_RULES.some(rule => rule === form.contestRule);
-  const [availableLanguages, setAvailableLanguages] = useState<HydroLanguage[]>([]);
-  const [languageError, setLanguageError] = useState('');
-  useEffect(() => {
-    if (browser) return;
-    const controller = new AbortController();
-    request<HydroLanguage[]>('/api/hydro/languages', { signal: controller.signal })
-      .then(setAvailableLanguages).catch(err => { if (!controller.signal.aborted) setLanguageError(err.message); });
-    return () => controller.abort();
-  }, [browser]);
-  const languageOptions = groupJudgeLanguages(availableLanguages);
-  for (const id of form.allowedLanguages) if (!languageOptions.some(item => item.id === id)) languageOptions.push({ id, name: `${id}（当前不可用）`, versions: [] });
+  const selectedLanguages = form.allowedLanguages.map(nativeExamLanguageFamily);
   const [problems, setProblems] = useState<SearchOption[]>([]);
   const [admins, setAdmins] = useState<SearchOption[]>([]);
   const [loading, setLoading] = useState(Boolean(examId));
@@ -61,9 +50,25 @@ export function ExamEditor({ examId }: { examId?: string }) {
   const [reactionLogoNotice, setReactionLogoNotice] = useState<{ text: string; error?: boolean }>();
   const [error, setError] = useState('');
   const [loadFailed, setLoadFailed] = useState(false);
+  const [deleteStep, setDeleteStep] = useState<'confirm' | 'warning' | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
   const editor = useRef<HTMLTextAreaElement>(null);
   const errorRef = useRef<HTMLDivElement>(null);
   const savingRef = useRef(false);
+  const deletingRef = useRef(false);
+  const deleteDialog = useRef<HTMLDialogElement>(null);
+  const cancelDeleteButton = useRef<HTMLButtonElement>(null);
+  const deleteOpen = deleteStep !== null;
+  useEffect(() => {
+    if (!deleteOpen) return;
+    const dialog = deleteDialog.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, [deleteOpen]);
+  useEffect(() => {
+    if (deleteStep) cancelDeleteButton.current?.focus();
+  }, [deleteStep]);
   useEffect(() => {
     if (!examId) return;
     const overflow = document.body.style.overflow;
@@ -103,8 +108,15 @@ export function ExamEditor({ examId }: { examId?: string }) {
   const validTime = Number.isFinite(+earliestEnd) && Number.isFinite(+latestEnd) && form.durationMinutes > 0 && latest >= start;
   const timeText = (date: Date) => date.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
   const updateRules = (rules: string) => setForm(current => ({ ...current, rules }));
+  const toggleLanguage = (family: string, checked: boolean) => setForm(current => {
+    const selected = new Set(current.allowedLanguages.map(nativeExamLanguageFamily));
+    const allowedLanguages = NATIVE_SUBMISSION_LANGUAGES
+      .filter(language => language.family === family ? checked : selected.has(language.family))
+      .map(language => language.family);
+    return { ...current, allowedLanguages };
+  });
   async function saveReactionLogoMatchBy(value: ReactionLogoMatchBy) {
-    if (!examId || savingReactionLogo || value === form.reactionLogoMatchBy) return;
+    if (!examId || deletingRef.current || savingReactionLogo || value === form.reactionLogoMatchBy) return;
     const previous = form.reactionLogoMatchBy;
     setForm(current => ({ ...current, reactionLogoMatchBy: value }));
     setReactionLogoNotice(undefined);
@@ -119,7 +131,7 @@ export function ExamEditor({ examId }: { examId?: string }) {
   }
   async function save(event: React.FormEvent) {
     event.preventDefault();
-    if (savingRef.current || savingReactionLogo) return;
+    if (savingRef.current || savingReactionLogo || deletingRef.current) return;
     setError('');
     let message = '';
     if (!form.name.trim()) message = '请输入考试标题';
@@ -147,6 +159,32 @@ export function ExamEditor({ examId }: { examId?: string }) {
     } catch (err) { setError(err instanceof Error ? err.message : '保存失败'); requestAnimationFrame(() => errorRef.current?.focus()); }
     finally { savingRef.current = false; setSaving(false); }
   }
+
+  function closeDeleteDialog() {
+    if (deletingRef.current) return;
+    setDeleteStep(null);
+    setDeleteError('');
+  }
+
+  async function deleteExam() {
+    if (!examId || deleteStep !== 'warning' || deletingRef.current || savingRef.current || savingReactionLogo) return;
+    deletingRef.current = true;
+    setDeleting(true);
+    setDeleteError('');
+    try {
+      await request(`/api/exams/${encodeURIComponent(examId)}`, {
+        method: 'DELETE',
+        body: JSON.stringify({ confirmExamId: examId }),
+      });
+      router.replace('/dashboard/exams');
+      router.refresh();
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : '删除失败，请重试');
+      deletingRef.current = false;
+      setDeleting(false);
+    }
+  }
+
   return <div className={examId ? 'exam-editor-page' : 'exam-editor-create'}>
     <form id="exam-editor-form" className="exam-editor-form" aria-label={examId ? '编辑考试' : '发布考试'} onSubmit={save}>
       {examId ? <nav className="exam-editor-subnav" aria-label="考试编辑章节"><a href="#exam-information">考试信息</a>{browser ? <a href="#exam-browser">{browserExamPlatformName(form.platform)} 接入</a> : <a href="#exam-problems">题目选择</a>}<a href="#exam-description">考试说明</a><a href="#exam-permissions">权限控制</a><a href="#exam-settings">考试设置</a></nav> : null}
@@ -188,11 +226,50 @@ export function ExamEditor({ examId }: { examId?: string }) {
               : <p role="status" className="muted">{savingReactionLogo ? '正在保存匹配方式…' : reactionLogoNotice?.text || '选择后自动保存'}</p>}
           </div> : null}
           <p className="muted">录像及其保存设置仅对当前服务器生效，公网和内网分别配置。</p>
-          <label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.saveFullRecording} onChange={event => setForm({ ...form, saveFullRecording: event.target.checked })} /> 保存完整考试录像</label><label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.saveIncidentRecording} onChange={event => setForm({ ...form, saveIncidentRecording: event.target.checked })} /> 保存异常前后各 20 秒录像</label><div hidden={browser}><div><span className="exam-field-label">提交语言限制</span><div className="exam-language-options">{languageOptions.map(language => <label key={language.id}><input type="checkbox" role="switch" className="settings-switch" checked={form.allowedLanguages.includes(language.id)} onChange={event => setForm({ ...form, allowedLanguages: event.target.checked ? [...form.allowedLanguages, language.id] : form.allowedLanguages.filter(id => id !== language.id) })} />{language.name}</label>)}</div>{languageError ? <p className="problem-error">语言列表读取失败：{languageError}</p> : null}</div><label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.contestRule === 'KS' || form.showTestCaseCount} disabled={form.contestRule === 'KS'} onChange={event => setForm({ ...form, showTestCaseCount: event.target.checked })} /> 展示通过测试点数目{form.contestRule === 'KS' ? '（KS 赛制固定开启）' : ''}</label><label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.contestRule !== 'KS' && form.showObjectiveScore} disabled={form.contestRule === 'KS'} onChange={event => setForm({ ...form, showObjectiveScore: event.target.checked })} /> 展示客观题成绩{form.contestRule === 'KS' ? '（KS 客观题实时判题，考生端仅显示已提交）' : ''}</label><label>打印方式<select value={form.printMode} onChange={event => { const printMode = event.target.value as PrintMode; setForm({ ...form, printMode, allowPrint: printMode !== 'DISABLED' }); }}><option value="DISABLED">不允许打印</option><option value="VIRTUAL">虚拟打印（仅保存电子记录）</option><option value="PHYSICAL">真实打印（进入后台打印队列）</option></select></label>{form.contestType === 'TEAM' ? <label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.leaderOnlySubmission} disabled={form.contestRule === 'GPLT'} onChange={event => setForm({ ...form, leaderOnlySubmission: event.target.checked })} /> 只有队长可以提交</label> : null}<TeamSubmissionViewSetting contestType={form.contestType} teamAccountMode={form.teamAccountMode} enabled={form.allowTeamSubmissionView} onChange={enabled => setForm({ ...form, allowTeamSubmissionView: enabled })} showHelp={false} /></div></div></section>
+          <label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.saveFullRecording} onChange={event => setForm({ ...form, saveFullRecording: event.target.checked })} /> 保存完整考试录像</label><label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.saveIncidentRecording} onChange={event => setForm({ ...form, saveIncidentRecording: event.target.checked })} /> 保存异常前后各 30 秒录像</label>
+          <div hidden={browser}><div>
+            <span className="exam-field-label">提交语言限制</span>
+            <div className="exam-language-options" role="group" aria-label="提交语言限制">
+              {NATIVE_SUBMISSION_LANGUAGES.map(language => <label key={language.id}>
+                <input type="checkbox" role="switch" className="settings-switch" checked={selectedLanguages.includes(language.family)}
+                  onChange={event => toggleLanguage(language.family, event.target.checked)} />
+                {language.name}
+              </label>)}
+            </div>
+            {selectedLanguages.includes(null) ? <p className="muted">此考试含已停用的语言限制。可在上方重新选择允许的语言。</p>
+              : <p className="muted">留空时允许全部四种语言。</p>}
+          </div>
+          <label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.contestRule === 'KS' || form.showTestCaseCount} disabled={form.contestRule === 'KS'} onChange={event => setForm({ ...form, showTestCaseCount: event.target.checked })} /> 展示通过测试点数目{form.contestRule === 'KS' ? '（KS 赛制固定开启）' : ''}</label><label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.contestRule !== 'KS' && form.showObjectiveScore} disabled={form.contestRule === 'KS'} onChange={event => setForm({ ...form, showObjectiveScore: event.target.checked })} /> 展示客观题成绩{form.contestRule === 'KS' ? '（KS 客观题实时判题，考生端仅显示已提交）' : ''}</label><label>打印方式<select value={form.printMode} onChange={event => { const printMode = event.target.value as PrintMode; setForm({ ...form, printMode, allowPrint: printMode !== 'DISABLED' }); }}><option value="DISABLED">不允许打印</option><option value="VIRTUAL">虚拟打印（仅保存电子记录）</option><option value="PHYSICAL">真实打印（进入后台打印队列）</option></select></label>{form.contestType === 'TEAM' ? <label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.leaderOnlySubmission} disabled={form.contestRule === 'GPLT'} onChange={event => setForm({ ...form, leaderOnlySubmission: event.target.checked })} /> 只有队长可以提交</label> : null}<TeamSubmissionViewSetting contestType={form.contestType} teamAccountMode={form.teamAccountMode} enabled={form.allowTeamSubmissionView} onChange={enabled => setForm({ ...form, allowTeamSubmissionView: enabled })} showHelp={false} /></div></div></section>
       </fieldset>}
       <footer className="exam-editor-footer">
-        <button className="button" type="submit" disabled={saving || savingReactionLogo || loading || loadFailed}>{saving ? <LoaderCircle size={17} className="spin" /> : <Save size={17} />}{saving ? '保存中…' : '保存考试'}</button>
+        <button className="button" type="submit" disabled={saving || savingReactionLogo || loading || loadFailed || deleting}>{saving ? <LoaderCircle size={17} className="spin" /> : <Save size={17} />}{saving ? '保存中…' : '保存考试'}</button>
+        {examId ? <button type="button" className="button danger" aria-haspopup="dialog" disabled={loading || loadFailed || saving || savingReactionLogo || deleting} onClick={() => setDeleteStep('confirm')}>
+          <Trash2 size={17} aria-hidden="true" />删除考试
+        </button> : null}
       </footer>
     </form>
+    {deleteOpen ? <dialog ref={deleteDialog} className="nova-dialog exam-delete-dialog" aria-labelledby="exam-delete-title" aria-describedby="exam-delete-description" onCancel={event => {
+      event.preventDefault();
+      closeDeleteDialog();
+    }}>
+      <header className="nova-dialog-header"><h2 id="exam-delete-title">{deleteStep === 'confirm' ? '确定删除？' : '永久删除考试'}</h2></header>
+      <div className="nova-dialog-body">
+        <p id="exam-delete-description">{deleteStep === 'confirm'
+          ? `即将删除考试 ${examCode}。`
+          : '这场考试的所有数据都会被删除，包括考室、考生、登录审核记录、提交记录、整场录像、异常录像和 Reaction 录像。删除后，考生将无法通过监考系统继续参加本场考试，已删除的数据无法恢复。'}</p>
+        {deleteError ? <p className="nova-dialog-error" role="alert">{deleteError}</p> : null}
+      </div>
+      <footer className="nova-dialog-footer" key={deleteStep}>
+        <button ref={cancelDeleteButton} type="button" className="button secondary" disabled={deleting} onClick={closeDeleteDialog}>取消</button>
+        {deleteStep === 'confirm' ? <button type="button" className="button" onClick={() => setDeleteStep('warning')}>确定</button>
+          : <>
+            <button type="button" className="button secondary" disabled={deleting} onClick={() => { setDeleteError(''); setDeleteStep('confirm'); }}>返回</button>
+            <button type="button" className="button danger" disabled={deleting} onClick={() => void deleteExam()}>
+              {deleting ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <Trash2 size={16} aria-hidden="true" />}
+              {deleting ? '正在删除…' : '删除考试'}
+            </button>
+          </>}
+      </footer>
+    </dialog> : null}
   </div>;
 }

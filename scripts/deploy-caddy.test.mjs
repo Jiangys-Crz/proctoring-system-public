@@ -57,22 +57,27 @@ function runDeploy(args = [], extraEnv = {}) {
 
 function assertDeployment(result, services) {
   assert.equal(result.status, 0, result.stderr);
+  const hasWeb = services.includes('web');
+  const hasMedia = services.includes('media');
+  const targets = hasWeb ? ['judge-sandbox', 'native-judge', ...services] : services;
   const composeCalls = result.calls.filter(call => call.args[0] === 'compose');
   assert.deepEqual(composeCalls.map(call => call.args), [
     [...composePrefix, 'config', '--quiet'],
+    ...(hasMedia ? [[...composePrefix, 'run', '--rm', '--no-deps', '-T', 'live-recordings-init']] : []),
+    ...(hasWeb ? [[...composePrefix, 'up', '-d', '--no-build', '--wait', '--wait-timeout', '60', 'native-judge']] : []),
     [...composePrefix, 'up', '-d', '--no-deps', '--no-build', ...services],
     [...composePrefix, 'ps'],
   ]);
   const bakeCalls = result.calls.filter(call => call.args[0] === 'buildx' && call.args[1] === 'bake');
-  assert.deepEqual(bakeCalls.map(call => call.args), services.map(service => [
+  assert.deepEqual(bakeCalls.map(call => call.args), targets.map(service => [
     'buildx', 'bake', '--builder', 'proctor-limited', '--load', '-f', 'docker-compose.caddy.yml',
     '--set', `${service}.tags=proctor-deploy-qa-${service}`, service,
   ]));
-  assert.ok(result.calls.indexOf(bakeCalls.at(-1)) < result.calls.findIndex(call => call.args.includes('up')));
+  assert.ok(result.calls.indexOf(bakeCalls.at(-1)) < result.calls.indexOf(composeCalls[1]));
   assert.deepEqual(result.calls.at(-1).args, ['buildx', 'stop', 'proctor-limited']);
 }
 
-test('web deploy builds and restarts only the backend', () => {
+test('web deploy updates the backend and its judge dependency', () => {
   assertDeployment(runDeploy(['web']), ['web']);
 });
 
@@ -80,29 +85,33 @@ test('client-web deploy builds and restarts only the requested service', () => {
   assertDeployment(runDeploy(['client-web']), ['client-web']);
 });
 
-test('no arguments retain sequential backend and client builds before deployment', () => {
-  assertDeployment(runDeploy(), ['web', 'client-web']);
+test('media-only deployment initializes the shared recording volume and restarts that service', () => {
+  assertDeployment(runDeploy(['media']), ['media']);
+});
+
+test('no arguments build the backend, client, and media before deployment', () => {
+  assertDeployment(runDeploy(), ['web', 'client-web', 'media']);
 });
 
 test('explicit service order is retained and deployment waits for every build', () => {
   assertDeployment(runDeploy(['client-web', 'web']), ['client-web', 'web']);
 });
 
-for (const service of ['web', 'client-web']) {
+const defaultTargets = ['judge-sandbox', 'native-judge', 'web', 'client-web', 'media'];
+for (const service of ['web', 'client-web', 'media']) {
   test(`a failed ${service} build leaves running containers untouched and stops the builder`, () => {
     const result = runDeploy([], { DOCKER_TEST_FAIL_SERVICE: service });
     assert.equal(result.status, 42, result.stderr);
     const composeCommands = result.calls.filter(call => call.args[0] === 'compose').map(call => call.args[3]);
-    assert.ok(!composeCommands.includes('up'));
-    assert.ok(!composeCommands.includes('ps'));
+    assert.deepEqual(composeCommands, ['config']);
     assert.deepEqual(result.calls.filter(call => call.args[0] === 'buildx' && call.args[1] === 'bake').map(call => call.args.at(-1)),
-      service === 'web' ? ['web'] : ['web', 'client-web']);
+      defaultTargets.slice(0, defaultTargets.indexOf(service) + 1));
     assert.deepEqual(result.calls.at(-1).args, ['buildx', 'stop', 'proctor-limited']);
   });
 }
 
 test('unsupported service arguments are rejected before Docker is contacted', () => {
-  for (const args of [['mysql'], ['web', 'media'], ['--help'], ['']]) {
+  for (const args of [['mysql'], ['web', 'mysql'], ['--help'], ['']]) {
     const result = runDeploy(args);
     assert.equal(result.status, 2);
     assert.match(result.stderr, /Unsupported service:/);

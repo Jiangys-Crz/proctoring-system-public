@@ -2,10 +2,37 @@ import type { Candidate, ContestSubmission, ExamProblem } from '@prisma/client';
 import { problemLabel } from './contest-rules';
 import { hydroStatusText } from './hydro-status';
 
-type Problem = Pick<ExamProblem, 'id' | 'order' | 'title' | 'score' | 'hydroScore' | 'timeLimitMs' | 'memoryLimitMb'> & { label?: string | null };
+type Problem = Pick<ExamProblem, 'id' | 'order' | 'title' | 'score' | 'hydroScore' | 'timeLimitMs' | 'memoryLimitMb'>
+  & { label?: string | null; balloonColor?: string | null };
 type Submission = Pick<ContestSubmission, 'id' | 'status' | 'statusText' | 'judgeAt' | 'score' | 'manualScore' | 'lang' | 'code' | 'time' | 'memory' | 'createdAt'>;
 
 export class ExternalBoardCredentialError extends Error {}
+export class ExternalBoardPayloadError extends Error {}
+
+export const EXTERNAL_BOARD_INCREMENTAL_OVERLAP_MS = 3 * 60_000;
+export const EXTERNAL_BOARD_RECONCILE_MS = 15 * 60_000;
+
+/** The receiver's text columns reject NUL. Literal backslash escapes stay intact. */
+export function sanitizeExternalBoardText(value: string) {
+  return value.replace(/\u0000/g, '');
+}
+
+export function serializeExternalBoardPayload(value: unknown) {
+  return JSON.stringify(value, (key, item) => {
+    if (typeof item !== 'string' || key === 'api_key' || !item.includes('\u0000')) return item;
+    if (key === 'username' || key === 'rid' || key === 'problem' || key === 'display_id') {
+      throw new ExternalBoardPayloadError('外榜参赛账号、题号或提交编号包含无效字符，请核对来源');
+    }
+    return sanitizeExternalBoardText(item);
+  });
+}
+
+/** The last completed and active cutoffs keep the same window throughout retries and restarts. */
+export function externalBoardScanSince(startAt: Date, syncedThrough: Date | null, scanUntil: Date) {
+  if (!syncedThrough || +scanUntil < +syncedThrough ||
+    Math.floor(+syncedThrough / EXTERNAL_BOARD_RECONCILE_MS) !== Math.floor(+scanUntil / EXTERNAL_BOARD_RECONCILE_MS)) return startAt;
+  return new Date(Math.max(+startAt, +syncedThrough - EXTERNAL_BOARD_INCREMENTAL_OVERLAP_MS));
+}
 
 /** An exam manager may change its endpoint, but cannot export a system secret. */
 export function externalBoardFallbackKey(apiBase: string, settings: { apiBase: string; appKey: string }) {
@@ -19,10 +46,11 @@ export function externalBoardFallbackKey(apiBase: string, settings: { apiBase: s
   return settings.appKey.trim();
 }
 
-export function externalBoardProblem(problem: Problem) {
+export function externalBoardProblem(problem: Problem, includeBalloonColor = false) {
   return {
     display_id: (problem.label || problemLabel(problem.order)), title: problem.title, score: problem.score,
     time_limit: problem.timeLimitMs, memory_limit: problem.memoryLimitMb,
+    ...(includeBalloonColor ? { source_problem_id: problem.id, color: problem.balloonColor ?? null } : {}),
   };
 }
 
@@ -43,7 +71,7 @@ export function externalBoardSubmission(submission: Submission, problem: Problem
     status: ignored ? rule === 'LANQIAO' ? 'Cancelled' : 'Compile Error' : hydroStatusText(submission.statusText, submission.status),
     score: Math.round(Math.max(0, Math.min(100, percentage))),
     ...(rule === 'GPLT' || rule === 'LANQIAO' ? { raw_score: rawScore, raw_max_score: rawMaxScore } : {}),
-    language: submission.lang, code: submission.code,
+    language: sanitizeExternalBoardText(submission.lang), code: sanitizeExternalBoardText(submission.code),
     runtime: String(submission.time), memory: String(submission.memory),
     submit_time: new Date(+submission.createdAt + 8 * 3600_000).toISOString().replace('T', ' ').replace('Z', ''),
   };

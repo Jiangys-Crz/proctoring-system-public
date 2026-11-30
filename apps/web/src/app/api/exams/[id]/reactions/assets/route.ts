@@ -1,6 +1,9 @@
+import { prisma } from '@/lib/db';
 import { ok, options } from '@/lib/http';
 import { acquireUploadSlot, boundedUploadForm, consumeRateLimit, UploadSecurityError } from '@/lib/upload-security';
 import { REACTION_ASSET_MAX_BYTES, reactionAssetKey, readReactionAsset, storeReactionAsset } from '@/lib/reaction-presentation';
+import { getStorageSettings } from '@/lib/settings';
+import { queueUnpublishedMedia } from '@/lib/unpublished-media';
 import { reactionRouteError, requireReactionAdmin } from '../_shared';
 
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
@@ -15,7 +18,13 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     if (!(file instanceof File) || form.getAll('file').length !== 1) throw new UploadSecurityError('请选择一张图片');
     if (kind === 'logo') throw new UploadSecurityError('组织徽章已统一移至系统设置，请由超级管理员维护', 410);
     if (kind !== 'background') throw new UploadSecurityError('此入口仅允许上传背景图片');
-    return ok(await storeReactionAsset(id, file, kind), { headers: { 'cache-control': 'private, no-store' } });
+    const storage = await getStorageSettings();
+    const asset = await storeReactionAsset(id, file, kind, { signal: request.signal, storage });
+    if (!await prisma.exam.count({ where: { id } })) {
+      await queueUnpublishedMedia(prisma, [asset.path], storage, id, user.id, true);
+      throw new UploadSecurityError('考试不存在', 404);
+    }
+    return ok(asset, { headers: { 'cache-control': 'private, no-store' } });
   } catch (error) { return reactionRouteError(error); }
   finally { release?.(); }
 }

@@ -3,13 +3,32 @@ import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { CreateExamSchema } from '@cwnupaa/proctor-shared';
 import { normalizeExamSettings } from '../src/lib/exam-settings';
-import { ExternalBoardCredentialError, externalBoardEndpoint, externalBoardFallbackKey, externalBoardProblem, externalBoardSubmission } from '../src/lib/external-board-payload';
+import { ExternalBoardCredentialError, ExternalBoardPayloadError, externalBoardEndpoint, externalBoardFallbackKey, externalBoardProblem, externalBoardScanSince, externalBoardSubmission, serializeExternalBoardPayload } from '../src/lib/external-board-payload';
 import { ExternalBoardPatchSchema } from '../src/lib/external-board-settings';
 import { appendExternalBoardLog, readExternalBoardLogs } from '../src/lib/external-board-log';
 
 const base = CreateExamSchema.parse({ name: '外榜测试', startAt: '2026-10-11T08:00:00Z', latestStartAt: '2026-10-11T08:00:00Z', endAt: '2026-10-11T10:00:00Z', durationMinutes: 120, platform: 'HYDRO', contestType: 'INDIVIDUAL' });
 const problem = { id: 'problem-1', order: 26, title: '测试题', score: 80, hydroScore: 200, timeLimitMs: 1000, memoryLimitMb: 256 };
 const submission = { id: 'submission-1', status: 1, statusText: 'Accepted', judgeAt: new Date(), score: 100, manualScore: null, lang: 'cc.cc17o2', code: 'int main() {}', time: 12, memory: 4096, createdAt: new Date('2026-10-11T08:00:01.123Z') };
+
+test('external scans overlap within each reconciliation window and reset at its boundary', () => {
+  const start = new Date('2026-11-28T08:00:00Z');
+  const cutoff = new Date('2026-11-28T09:05:00Z');
+  assert.equal(externalBoardScanSince(start, null, cutoff), start);
+  assert.equal(+externalBoardScanSince(start, new Date('2026-11-28T09:04:00Z'), cutoff), Date.parse('2026-11-28T09:01:00Z'));
+  assert.equal(externalBoardScanSince(start, new Date('2026-11-28T09:04:00Z'), new Date('2026-11-28T09:15:00Z')), start);
+  assert.equal(externalBoardScanSince(start, new Date('2026-11-28T09:06:00Z'), cutoff), start);
+  assert.equal(+externalBoardScanSince(start, new Date('2026-11-28T08:01:00Z'), new Date('2026-11-28T08:02:00Z')), +start);
+});
+
+test('external payload strips NUL from source and nested text while keeping literal escapes and opaque credentials', () => {
+  const payload = externalBoardSubmission({ ...submission, lang: 'c\u0000pp', code: 'abc\u0000def // \\u0000' }, problem, { examNumber: '1' });
+  assert.equal(payload.language, 'cpp');
+  assert.equal(payload.code, 'abcdef // \\u0000');
+  const sent = JSON.parse(serializeExternalBoardPayload({ api_key: 'key\u0000value', problems: [{ title: 'a\u0000b' }] }));
+  assert.deepEqual(sent, { api_key: 'key\u0000value', problems: [{ title: 'ab' }] });
+  assert.throws(() => serializeExternalBoardPayload({ submissions: [{ ...payload, username: 'other\u0000account' }] }), ExternalBoardPayloadError);
+});
 
 test('exam-controlled endpoints cannot receive the system external-login credential', () => {
   const settings = { apiBase: 'https://www.example.org/api', appKey: ' system-secret ' };
@@ -88,6 +107,17 @@ test('payload matches receiver identifiers, China-local millisecond timestamp, i
   assert.deepEqual(payload, { rid: 'proctor:submission-1', username: '0000123', problem: 'AA', status: 'Accepted', score: 50, language: 'cc.cc17o2', code: 'int main() {}', runtime: '12', memory: '4096', submit_time: '2026-10-11 16:00:01.123' });
   assert.equal(externalBoardSubmission({ ...submission, manualScore: 60 }, problem, { examNumber: '1' }).score, 75);
   assert.equal(externalBoardSubmission({ ...submission, status: 7, statusText: null, score: 0 }, problem, { examNumber: '1' }).status, 'Compile Error');
+});
+
+test('XCPC problem definitions sync a stable identity, balloon color, and explicit reset', () => {
+  const definition = { ...problem, label: 'C', balloonColor: '#AB12CD' };
+  assert.deepEqual(externalBoardProblem(definition, true), {
+    display_id: 'C', title: problem.title, score: 80, time_limit: 1000, memory_limit: 256,
+    source_problem_id: problem.id, color: '#AB12CD',
+  });
+  assert.equal(externalBoardProblem({ ...definition, label: 'A', balloonColor: null }, true).source_problem_id, problem.id);
+  assert.equal(externalBoardProblem({ ...definition, balloonColor: null }, true).color, null);
+  assert.equal(Object.hasOwn(externalBoardProblem(definition), 'color'), false);
 });
 
 test('scored contests also send the exact source fraction and manual-score denominator', () => {

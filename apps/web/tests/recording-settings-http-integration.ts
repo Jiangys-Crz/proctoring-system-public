@@ -35,7 +35,7 @@ try {
   const editUrl = `${base}/dashboard/exams/${examId}/settings`;
   await page.goto(editUrl);
   const full = page.getByRole('checkbox', { name: /保存完整考试录像/ });
-  const incident = page.getByRole('checkbox', { name: /保存异常前后各 20 秒录像/ });
+  const incident = page.getByRole('checkbox', { name: /保存异常前后各 30 秒录像/ });
   await incident.waitFor();
   assert.equal(await full.isChecked(), false); assert.equal(await incident.isChecked(), false);
   const save = async () => {

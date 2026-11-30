@@ -7,6 +7,7 @@ import { ChevronDown, Columns2, Copy, ExternalLink, Eye, EyeOff, Grid2X2, Monito
 import type { ContestLivePreset } from '@/lib/contest-live-presets';
 import { contestLiveSettingsPatchSchema, contestLiveTeamSlotCount, type ContestLiveResponse, type ContestLiveTeamSlot, type ContestLiveSettings, type ContestLiveSettingsPatch, type ContestLiveTickerMessage } from '@/lib/contest-live-settings';
 import { contestTeamNameFields, contestTeamNameTemplateSchema, defaultContestTeamNameTemplate, formatContestTeamName } from '@/lib/contest-team-name';
+import { contestLiveMedalsError, summarizeContestLiveMedals, type ContestLiveMedals } from '@/lib/contest-live-medals';
 import { parseVisualConfigText, visualConfigDefaults } from '@/lib/contest-live-visual-config';
 import { SCREEN_SAMPLE_VALUES } from '@/lib/screen-control-template';
 import { api } from './api';
@@ -29,6 +30,10 @@ const widgetLabels = { scoreboard: '比赛榜单', queue: '提交队列', statis
 const clockModes = { standard: '赛前倒计时 → 已用赛时 → 结束', countdown: '赛前倒计时 → 剩余赛时 → 结束', global: '时区实时时钟' };
 const scrollModes = { off: '不滚动', up: '向上', down: '向下' };
 const scoreboardVersions = { normal: '常规榜单', optimistic: '乐观估计', pessimistic: '保守估计' };
+const medalModes = { off: '关闭（不覆盖）', count: '按手动数量', ratio: '按比例自动计算' };
+const medalRatioBases = { official: '全部正式参赛队', submitted: '有效参赛正式队（有提交）', solved: '有效解题正式队（已通过/得分）' };
+const medalRoundings = { ceil: '向上取整', round: '四舍五入', floor: '向下取整' };
+const medalLabels = { Gold: '金牌', Silver: '银牌', Bronze: '铜牌' } as const;
 const tickerModes = { text: '文字', clock: '时钟', scoreboard: '榜单', image: '图片' };
 const acceptedPhotoTypes = 'image/jpeg,image/png,image/webp';
 const verdictLabels: Record<string, string> = {
@@ -188,6 +193,7 @@ export function LiveSettings({ response, overlayUrl, endpoint, patch, perform, b
 
   return <>
     <TeamNameSettings key={response.contest.exam.id} response={response} patch={patch} busy={busy} />
+    <MedalSettings key={response.contest.exam.id + '-medals'} response={response} patch={patch} busy={busy} />
     <VisualConfigEditor key={response.contest.exam.id + '-visual'} settings={response.settings} patch={patch} busy={busy} />
     <FreezeSettings key={JSON.stringify(response.settings.freeze)} response={response} patch={patch} busy={busy} />
     <div className={styles.panels}>
@@ -196,7 +202,7 @@ export function LiveSettings({ response, overlayUrl, endpoint, patch, perform, b
       <Check label="允许公开直播播放考生屏幕和摄像头" checked={hasFreeze && response.settings.publicMediaEnabled} disabled={busy || !hasFreeze || !response.settings.publicEnabled} onChange={checked => patch({ publicMediaEnabled: checked })} />
       {hasFreeze && response.settings.publicEnabled && <div className={styles.actions}>
         <a className="button secondary" href={overlayUrl} target="_blank" rel="noreferrer"><ExternalLink size={16} aria-hidden="true" />打开公开直播页</a>
-        <a className="button secondary" href={`${overlayUrl}?view=scoreboard`} target="_blank" rel="noreferrer"><ExternalLink size={16} aria-hidden="true" />打开公开榜单大屏</a>
+        <a className="button secondary" href={`${overlayUrl}?view=scoreboard`} target="_blank" rel="noreferrer"><ExternalLink size={16} aria-hidden="true" />打开公开 XCPC 大屏</a>
       </div>}
     </Panel>
     <Panel title="OBS 浏览器源">
@@ -207,7 +213,7 @@ export function LiveSettings({ response, overlayUrl, endpoint, patch, perform, b
       </div>
       {hasFreeze && obsLink && response.settings.obsKeyActive && ([
         { kind: 'live', label: '浏览器源链接', copyLabel: '复制链接', link: obsLink },
-        { kind: 'scoreboard', label: '榜单大屏源链接', copyLabel: '复制榜单大屏链接', link: `${obsLink}&view=scoreboard` },
+        { kind: 'scoreboard', label: 'XCPC 大屏源链接', copyLabel: '复制 XCPC 大屏链接', link: `${obsLink}&view=scoreboard` },
       ] as const).map(({ kind, label, copyLabel, link }) => <div className={styles.form} key={kind}>
         <Field label={label}><input readOnly value={link} onFocus={event => event.currentTarget.select()} /></Field>
         <div><button type="button" className="button secondary" onClick={() => void copyLink(kind, link)}><Copy size={16} aria-hidden="true" />{copied === kind ? '已复制' : copyLabel}</button></div>
@@ -247,7 +253,7 @@ function VisualConfigEditor({ settings, patch, busy }: SettingsProps) {
         <textarea id="live-visual-json" className={styles.json} rows={10} value={source} spellCheck={false}
         disabled={busy} aria-invalid={Boolean(error)} aria-describedby={error ? 'visual-config-error' : 'visual-config-help'}
         onChange={event => edit(event.target.value)} /></div>
-      <p className={styles.status} id="visual-config-help">可粘贴或导入 ICPC Live 的外观 JSON，只填写要修改的字段。组件坐标按 1920 × 1080 画布计算，普通榜单用 <code>scoreboard</code>，全屏榜单用 <code>scoreboardFullScreen</code>。保存后，本场直播预览、OBS 浏览器源和榜单大屏会自动重新载入。</p>
+      <p className={styles.status} id="visual-config-help">可粘贴或导入 XCPC Live 外观 JSON，只填写要修改的字段。组件坐标按 1920 × 1080 画布计算，普通榜单用 <code>scoreboard</code>，全屏榜单用 <code>scoreboardFullScreen</code>。保存后，本场直播预览、OBS 浏览器源和 XCPC 大屏会自动重新载入。</p>
       {error && <p className="exam-editor-error" id="visual-config-error" role="alert">{error}</p>}
       <div className={styles.actions}>
         <button type="submit" className="button" disabled={busy || Boolean(error) || isEqual(parsed.config, settings.visualConfig)}>保存外观配置</button>
@@ -262,7 +268,7 @@ function VisualConfigEditor({ settings, patch, busy }: SettingsProps) {
         <button type="button" className="button secondary" disabled={busy} onClick={() => edit(visualConfigExample)}>填入示例</button>
         <button type="button" className="button secondary" disabled={busy || source === '{}'} onClick={() => edit('{}')}>填入默认配置 {'{}'}</button>
       </div>
-      <details><summary>查看 ICPC Live 字段和默认值</summary>
+      <details><summary>查看 XCPC Live 字段和默认值</summary>
         <Field label="默认外观参考"><textarea className={styles.json} rows={12} readOnly spellCheck={false} value={defaultVisualJson} /></Field>
         <p className={styles.status}>同场需要多套外观时，可在 <code>SCENES</code> 中定义场景，并在对应浏览器源链接中添加 <code>visualConfigScene=场景名</code>。</p>
       </details>
@@ -278,7 +284,7 @@ function TeamNameSettings({ response: { settings, contest: { exam } }, patch, bu
   function edit(value: string) {
     setDraft(value === settings.teamNameTemplate ? null : value);
   }
-  return <Panel title="直播与大屏名称模板" id="team-name-template">
+  return <Panel title="XCPC Live 和 XCPC 大屏名称模板" id="team-name-template">
     <form className={styles.form} onSubmit={async event => {
       event.preventDefault();
       if (parsed.success && await patch({ teamNameTemplate: parsed.data })) setDraft(null);
@@ -306,7 +312,7 @@ function FreezeSettings({ response, patch, busy }: ResponseProps) {
   let freezeStatus = exam.frozen ? '已封榜' : '待封榜';
   if (freeze.revealed) freezeStatus = exam.frozen || sourceError ? '已请求揭晓，正在等待赛事数据' : '已揭晓';
   return <Panel title="直播封榜" id="live-freeze">
-    <p className={styles.status}>{freeze.at ? `直播封榜时间 ${time(freeze.at)} · ${freezeStatus}` : '设置手动封榜时间后即可使用赛事直播。'}</p>
+    <p className={styles.status}>{freeze.at ? `直播封榜时间 ${time(freeze.at)} · ${freezeStatus}` : '设置手动封榜时间即可绑定 XCPC Live。'}</p>
     {exam.source === 'hydro' && freeze.revealed && exam.frozen && <p className={styles.status}>正在重新同步 HydroOJ 外榜判题结果。若长时间未恢复，请检查外榜连接和插件版本。</p>}
     <form className={styles.form} onSubmit={event => save(event, fields => {
       const date = new Date(`${value(fields, 'at')}+08:00`);
@@ -314,8 +320,7 @@ function FreezeSettings({ response, patch, busy }: ResponseProps) {
     })}>
       <Field label="手动封榜时间（北京时间）"><input type="datetime-local" name="at" step={1} min={localDateTime(new Date(earliest).toISOString())} max={localDateTime(new Date(latest).toISOString())} defaultValue={localDateTime(freeze.at)} required /></Field>
       <div className={styles.actions}>
-        <button type="submit" className="button" disabled={busy}>保存封榜时间</button>
-        <button type="button" className="button secondary" disabled={busy || !freeze.at} onClick={() => patch({ freeze: { at: null, revealed: false } })}>清除封榜时间并停止直播</button>
+        <button type="submit" className="button" disabled={busy}>{freeze.at ? '保存封榜时间' : '绑定 XCPC Live'}</button>
       </div>
     </form>
   </Panel>;
@@ -617,6 +622,140 @@ export function SpotlightPanel({ response, patch, busy }: ResponseProps) {
   </Panel>;
 }
 
+type MedalDraft = {
+  mode: ContestLiveMedals['mode'];
+  gold: string;
+  silver: string;
+  bronze: string;
+  goldPercent: string;
+  silverPercent: string;
+  bronzePercent: string;
+  ratioBase: ContestLiveMedals['ratioBase'];
+  rounding: ContestLiveMedals['rounding'];
+};
+
+function toMedalDraft(medals: ContestLiveMedals): MedalDraft {
+  return {
+    mode: medals.mode,
+    gold: String(medals.gold),
+    silver: String(medals.silver),
+    bronze: String(medals.bronze),
+    goldPercent: String(medals.goldPercent),
+    silverPercent: String(medals.silverPercent),
+    bronzePercent: String(medals.bronzePercent),
+    ratioBase: medals.ratioBase,
+    rounding: medals.rounding,
+  };
+}
+
+function parseMedalDraft(draft: MedalDraft, fallback: ContestLiveMedals): { medals: ContestLiveMedals; error: string } {
+  const parseCount = (raw: string, label: string) => {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return { error: `${label}请填写 0 到 10000 的整数` };
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 10_000) return { error: `${label}应在 0 到 10000 之间` };
+    return { value: parsed };
+  };
+  const parsePercent = (raw: string, label: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return { error: `${label}请填写 0 到 100 的数字` };
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) return { error: `${label}应在 0 到 100 之间` };
+    return { value: parsed };
+  };
+  let gold = fallback.gold, silver = fallback.silver, bronze = fallback.bronze;
+  let goldPercent = fallback.goldPercent, silverPercent = fallback.silverPercent, bronzePercent = fallback.bronzePercent;
+  if (draft.mode === 'count') {
+    const g = parseCount(draft.gold, '金牌数量');
+    const s = parseCount(draft.silver, '银牌数量');
+    const b = parseCount(draft.bronze, '铜牌数量');
+    if (g.error || s.error || b.error) return { medals: fallback, error: g.error || s.error || b.error || '' };
+    gold = g.value!; silver = s.value!; bronze = b.value!;
+  } else if (draft.mode === 'ratio') {
+    const g = parsePercent(draft.goldPercent, '金牌比例');
+    const s = parsePercent(draft.silverPercent, '银牌比例');
+    const b = parsePercent(draft.bronzePercent, '铜牌比例');
+    if (g.error || s.error || b.error) return { medals: fallback, error: g.error || s.error || b.error || '' };
+    goldPercent = g.value!; silverPercent = s.value!; bronzePercent = b.value!;
+  }
+  const next: ContestLiveMedals = {
+    mode: draft.mode, gold, silver, bronze, goldPercent, silverPercent, bronzePercent,
+    ratioBase: draft.ratioBase, rounding: draft.rounding,
+  };
+  const error = contestLiveMedalsError(next) ?? '';
+  return { medals: next, error };
+}
+
+function MedalSettings({ response, patch, busy }: ResponseProps) {
+  const { contest, settings: { medals } } = response;
+  const [draft, setDraft] = useState<MedalDraft | null>(null);
+  const current = draft ?? toMedalDraft(medals);
+  const { medals: parsed, error } = useMemo(() => parseMedalDraft(current, medals), [current, medals]);
+  const preview = useMemo(
+    () => summarizeContestLiveMedals(contest.standings, contest.exam.scoring, parsed, contest.exam.beforeStart),
+    [contest.standings, contest.exam.scoring, parsed, contest.exam.beforeStart],
+  );
+  const unchanged = isEqual(parsed, medals);
+
+  function edit(next: Partial<MedalDraft>) {
+    setDraft({ ...current, ...next });
+  }
+
+  return <Panel title="直播奖牌设置" id="live-medals">
+    <form className={styles.form} onSubmit={async event => {
+      event.preventDefault();
+      if (!error && await patch({ medals: parsed })) setDraft(null);
+    }}>
+      <div className={styles.fields}>
+        <Field label="奖牌分配方式">
+          <select value={current.mode} disabled={busy} onChange={event => edit({ mode: event.target.value as ContestLiveMedals['mode'] })}>
+            <Options values={medalModes} />
+          </select>
+        </Field>
+        {current.mode === 'count' && <>
+          <Field label="金牌数量"><input type="number" min={0} max={10000} step={1} value={current.gold} disabled={busy} onChange={event => edit({ gold: event.target.value })} required /></Field>
+          <Field label="银牌数量"><input type="number" min={0} max={10000} step={1} value={current.silver} disabled={busy} onChange={event => edit({ silver: event.target.value })} required /></Field>
+          <Field label="铜牌数量"><input type="number" min={0} max={10000} step={1} value={current.bronze} disabled={busy} onChange={event => edit({ bronze: event.target.value })} required /></Field>
+        </>}
+        {current.mode === 'ratio' && <>
+          <Field label="金牌比例（%）"><input type="number" min={0} max={100} step="any" value={current.goldPercent} disabled={busy} onChange={event => edit({ goldPercent: event.target.value })} required /></Field>
+          <Field label="银牌比例（%）"><input type="number" min={0} max={100} step="any" value={current.silverPercent} disabled={busy} onChange={event => edit({ silverPercent: event.target.value })} required /></Field>
+          <Field label="铜牌比例（%）"><input type="number" min={0} max={100} step="any" value={current.bronzePercent} disabled={busy} onChange={event => edit({ bronzePercent: event.target.value })} required /></Field>
+          <Field label="比例基数">
+            <select value={current.ratioBase} disabled={busy} onChange={event => edit({ ratioBase: event.target.value as ContestLiveMedals['ratioBase'] })}>
+              <Options values={medalRatioBases} />
+            </select>
+          </Field>
+          <Field label="取整方式">
+            <select value={current.rounding} disabled={busy} onChange={event => edit({ rounding: event.target.value as ContestLiveMedals['rounding'] })}>
+              <Options values={medalRoundings} />
+            </select>
+          </Field>
+        </>}
+      </div>
+      {error && <p className="exam-editor-error" role="alert">{error}</p>}
+      {!error && parsed.mode !== 'off' && <p className={styles.status}>
+        {parsed.mode === 'ratio'
+          ? `按「${medalRatioBases[parsed.ratioBase]}（当前 ${preview.baseCount} 支）」${medalRoundings[parsed.rounding]}计算名额：金 ${preview.quotas.gold} / 银 ${preview.quotas.silver} / 铜 ${preview.quotas.bronze}`
+          : `设定名额：金 ${preview.quotas.gold} / 银 ${preview.quotas.silver} / 铜 ${preview.quotas.bronze}`}
+        {contest.exam.beforeStart
+          ? '；开赛后实时按榜单着色。'
+          : `；当前实时着色：金 ${preview.awarded.gold} / 银 ${preview.awarded.silver} / 铜 ${preview.awarded.bronze}（正式队 ${preview.officialCount} 支，已提交 ${preview.submittedCount} 支，已${contest.exam.scoring === 'icpc' ? '过题' : '得分'} ${preview.solvedCount} 支）。`}
+      </p>}
+      <p className={styles.status}>
+        比赛中实时为榜单、提交队列与队伍卡片的名次单元格着色；同分并列获奖且后续名额顺延，打星队不占名额，至少{contest.exam.scoring === 'icpc' ? '通过 1 题' : '得分大于 0'}的正式队才授奖。默认颜色为金 <code>#F9A80D</code> / 银 <code>#ACACAC</code> / 铜 <code>#E27B5A</code>，可在「直播外观」通过 <code>EFFECT_RANK_BACKGROUND_COLOR</code> 自定义。
+      </p>
+      <div className={styles.actions}>
+        <button type="submit" className="button" disabled={busy || Boolean(error) || unchanged}>保存奖牌设置</button>
+        {draft !== null && <button type="button" className="button secondary" disabled={busy} onClick={() => setDraft(null)}>放弃修改</button>}
+        {medals.mode !== 'off' && <button type="button" className="button secondary" disabled={busy} onClick={async () => {
+          if (await patch({ medals: { mode: 'off' } })) setDraft(null);
+        }}>关闭奖牌显示</button>}
+      </div>
+    </form>
+  </Panel>;
+}
+
 function ScoreboardSettings({ response, patch, busy }: ResponseProps) {
   const { contest, settings: { scoreboard } } = response;
   const groups = [...new Set(contest.teams.map(team => team.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-CN'));
@@ -646,6 +785,7 @@ export function ScoreboardPanel({ response, patch, busy }: ResponseProps) {
       <ScoreboardSettings response={response} patch={patch} busy={busy} />
       <Check label="在直播中显示榜单" checked={widgets.scoreboard} disabled={busy} onChange={visible => patch({ widgets: { scoreboard: visible } })} />
     </Panel>
+    <MedalSettings response={response} patch={patch} busy={busy} />
     <Panel title={showResults ? '实时榜单' : '参赛队伍'}>
       {rows.length === 0 ? <p className={styles.empty}>{showResults ? '暂无榜单记录。' : '暂无参赛队伍。'}</p> : <div className={styles.tableScroller}><table className={styles.table}>
         <thead><tr>
@@ -657,7 +797,7 @@ export function ScoreboardPanel({ response, patch, busy }: ResponseProps) {
           const team = teams.get(row.teamId);
           const cells = new Map(row.cells.map(cell => [cell.problemId, cell] as const));
           return <tr key={row.teamId}>
-            {showResults && <td>{row.rank ?? '—'}</td>}<td>{team?.name || '—'}</td>
+            {showResults && <td data-medal={row.medal ?? undefined} title={row.medal ? medalLabels[row.medal] : undefined}>{row.rank ?? '—'}</td>}<td>{team?.name || '—'}</td>
             {showResults && <td>{isIcpc ? row.solved : row.score}</td>}{showResults && isIcpc && <td>{Math.floor(row.penaltySeconds / 60)} 分钟</td>}
             {contest.problems.map(problem => {
               const cell = cells.get(problem.id);

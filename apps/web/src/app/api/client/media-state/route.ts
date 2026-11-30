@@ -1,5 +1,6 @@
 import { prisma } from '@/lib/db';
-import { verifyClientTokenForSession } from '@/lib/client-auth';
+import { clientSessionTokenFromRequest, verifyClientTokenValueForSession } from '@/lib/client-auth';
+import { readClientMediaSession } from '@/lib/client-media-session';
 import { publicObjectUrl } from '@/lib/storage';
 import { isSharedLiveFramePath } from '@/lib/live-frame-path';
 import { options, fail, ok, toErrorMessage } from '@/lib/http';
@@ -11,44 +12,22 @@ export async function GET(request: Request) {
     const summaryOnly = searchParams.get('summaryOnly') === 'true';
     if (!sessionId) return fail('缺少 sessionId', 400);
 
-    const session = await prisma.clientSession.findUnique({
-      where: { id: sessionId },
-      select: {
-        id: true,
-        examId: true,
-        candidateId: true,
-        desktopTokenHash: true,
-        miniProgramTokenHash: true,
-        revokedAt: true,
-        status: true,
-        lastDesktopSeenAt: true,
-        lastMiniProgramSeenAt: true,
-        miniProgramOfflineAt: true,
-        exam: { select: { requireMiniProgram: true } }
-      }
-    });
+    const token = clientSessionTokenFromRequest(request);
+    if (!token) return fail('客户端会话令牌无效或已过期', 401);
+    const session = await readClientMediaSession(sessionId, searchParams.get('recoveryPairCode'));
     if (!session) return fail('未找到有效客户端会话', 404);
-    if (!verifyClientTokenForSession(request, session, 'DESKTOP')) return fail('客户端会话令牌无效或已过期', 401);
+    if (!verifyClientTokenValueForSession(token, session, 'DESKTOP')) return fail('客户端会话令牌无效或已过期', 401);
 
-    const recoveryPairCode = searchParams.get('recoveryPairCode');
-    const [room, recoveryPair, segments, frames] = await Promise.all([prisma.examRoom.findFirst({
-      where: { examId: session.examId, candidates: { some: { candidateId: session.candidateId } } },
-      select: { requireSecondCamera: true }
-    }),
-    // Only disclose whether this desktop's displayed recovery QR is usable.
-    // The phone and desktop credentials never leave their own login responses.
-    recoveryPairCode ? prisma.pairingSession.findFirst({
-      where: { pairCode: recoveryPairCode, recoverySessionId: session.id, purpose: 'RECOVERY' },
-      select: { pairCode: true, claimedAt: true, expiresAt: true }
-    }) : Promise.resolve(null),
-    summaryOnly ? Promise.resolve([]) : prisma.mediaSegment.findMany({
-      where: { sessionId: session.id, deletedAt: null, channel: { in: ['DESKTOP_SCREEN', 'DESKTOP_CAMERA', 'MOBILE_CAMERA'] } },
-      orderBy: { startedAt: 'desc' }, take: 12,
-    }),
-    summaryOnly || session.status === 'FINISHED' ? Promise.resolve([]) : prisma.liveFrame.findMany({
-      where: { sessionId: session.id, channel: { in: ['DESKTOP_SCREEN', 'DESKTOP_CAMERA', 'MOBILE_CAMERA'] } },
-      orderBy: { capturedAt: 'desc' }, take: 3,
-    })]);
+    const [segments, frames] = await Promise.all([
+      summaryOnly ? Promise.resolve([]) : prisma.mediaSegment.findMany({
+        where: { sessionId: session.id, deletedAt: null, channel: { in: ['DESKTOP_SCREEN', 'DESKTOP_CAMERA', 'MOBILE_CAMERA'] } },
+        orderBy: { startedAt: 'desc' }, take: 12,
+      }),
+      summaryOnly || session.status === 'FINISHED' ? Promise.resolve([]) : prisma.liveFrame.findMany({
+        where: { sessionId: session.id, channel: { in: ['DESKTOP_SCREEN', 'DESKTOP_CAMERA', 'MOBILE_CAMERA'] } },
+        orderBy: { capturedAt: 'desc' }, take: 3,
+      }),
+    ]);
 
     const latest: Record<string, unknown> = {};
     const live: Record<string, unknown> = {};
@@ -77,9 +56,9 @@ export async function GET(request: Request) {
         lastDesktopSeenAt: session.lastDesktopSeenAt,
         lastMiniProgramSeenAt: session.lastMiniProgramSeenAt,
         miniProgramOfflineAt: session.miniProgramOfflineAt,
-        requireSecondCamera: room?.requireSecondCamera ?? session.exam.requireMiniProgram
+        requireSecondCamera: session.requireSecondCamera
       },
-      recoveryPair,
+      recoveryPair: session.recoveryPair,
       latest,
       live
     }, { headers: { 'Cache-Control': 'private, no-store' } });

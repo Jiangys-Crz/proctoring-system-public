@@ -1,5 +1,5 @@
 import { isIP } from 'node:net';
-import type { Prisma } from '@prisma/client';
+import type { Candidate, Prisma } from '@prisma/client';
 import { LoginFlowError } from './room-login-policy';
 import { candidateLoginIpEnabled } from './room-login-ip';
 
@@ -36,17 +36,19 @@ export function assertLoginIp(enabled: boolean, boundIp: string | null, incoming
 
 /** Called only during a successful NEW login/reconnect, inside its transaction.
  * Row locking makes an unlock usable by exactly the next successful login. */
-export async function bindCandidateLoginIp(tx: Prisma.TransactionClient, examId: string, candidateId: string, incomingIp: string | null) {
-  await tx.$queryRaw`SELECT id FROM Candidate WHERE id = ${candidateId} FOR UPDATE`;
+export async function bindCandidateLoginIp(tx: Prisma.TransactionClient, examId: string, candidateId: string, incomingIp: string | null,
+  lockedCandidate?: Pick<Candidate, 'id' | 'examId' | 'loginIp'>) {
+  const known = lockedCandidate?.id === candidateId ? lockedCandidate : null;
+  if (!known) await tx.$queryRaw`SELECT id FROM Candidate WHERE id = ${candidateId} FOR UPDATE`;
   const [enabled, candidate] = await Promise.all([
     candidateLoginIpEnabled(tx, examId, candidateId),
-    tx.candidate.findUnique({ where: { id: candidateId }, select: { examId: true, loginIp: true } })
+    known ?? tx.candidate.findUnique({ where: { id: candidateId }, select: { examId: true, loginIp: true } })
   ]);
   if (!candidate || candidate.examId !== examId) throw new LoginFlowError('考生不存在', 404);
   assertLoginIp(enabled, candidate.loginIp, incomingIp);
   // While disabled, record the latest successful login so enabling the switch
   // immediately restricts subsequent logins to that IP.
-  if (incomingIp) await tx.candidate.update({ where: { id: candidateId }, data: {
+  if (incomingIp) await tx.candidate.updateMany({ where: { id: candidateId }, data: {
     loginIp: incomingIp, loginIpBoundAt: new Date(), loginIpReleasedAt: null
   } });
 }

@@ -1,4 +1,4 @@
-const { request, upload, configureServer, saveSession, clearSession } = require('../../utils/api');
+const { request, upload, configureServer, saveSession, clearSession, serverBase } = require('../../utils/api');
 const config = require('../../config');
 const { parsePairQr } = require('../../utils/pair-qr');
 
@@ -167,6 +167,7 @@ Page({
   },
 
   async submitLoginRequest() {
+    if (this.data.submitting) return;
     const exam = this.data.exams[this.data.examIndex];
     if (!exam) return wx.showToast({ title: '请选择考试', icon: 'none' });
     if (!this.data.identityPhotoPath) return wx.showToast({ title: '请拍摄手持身份证照片', icon: 'none' });
@@ -178,14 +179,35 @@ Page({
       const deviceId = app.globalData.miniProgramDeviceId;
       clearSession();
       const identity = { examId: exam.id, examCode: exam.examCode, studentId: this.data.studentId, examNumber: this.data.examNumber, password: this.data.password, pairCode: this.data.pairCode, miniProgramDeviceId: deviceId, name: this.data.name, school: this.data.school, college: this.data.college, teamName: exam.contestType === 'TEAM' ? this.data.teamName : undefined };
-      const ticketIdentity = this.data.credentialTicket ? { credentialTicket: this.data.credentialTicket, pairCode: this.data.pairCode, miniProgramDeviceId: deviceId } : identity;
-      const { uploadTicket } = await request('/api/client/material-upload-ticket', { method: 'POST', data: ticketIdentity });
-      const photo = await upload('/api/client/upload', this.data.identityPhotoPath, { examId: exam.id, channel: 'IDENTITY_PHOTO' }, uploadTicket);
-      const video = await upload('/api/client/upload', this.data.roomVideoPath, { examId: exam.id, channel: 'ROOM_VIDEO' }, uploadTicket);
-      const objectPath = result => (result.stored && result.stored.objectPath) || (result.segment && result.segment.objectPath);
-      const material = { uploadTicket, identityPhotoPath: objectPath(photo), roomVideoPath: objectPath(video) };
-      if (!material.identityPhotoPath || !material.roomVideoPath) throw new Error('材料上传响应缺少路径');
-      const loginRequest = await request(this.data.credentialTicket ? '/api/client/credential-login' : '/api/login-requests', { method: 'POST', data: this.data.credentialTicket ? { credentialTicket: this.data.credentialTicket, miniProgramDeviceId: deviceId, ...material } : { ...identity, ...material } });
+      const credentialTicket = this.data.credentialTicket;
+      const photoSource = this.data.identityPhotoPath;
+      const videoSource = this.data.roomVideoPath;
+      const ticketIdentity = credentialTicket ? { credentialTicket, pairCode: this.data.pairCode, miniProgramDeviceId: deviceId } : identity;
+      const origin = serverBase();
+      const scope = JSON.stringify([origin, ticketIdentity]);
+      let grant = this.materialGrant;
+      if (!grant || grant.scope !== scope || !(grant.expiresAt > Date.now())) {
+        this.materialGrant = null;
+        const issued = await request('/api/client/material-upload-ticket', { method: 'POST', data: ticketIdentity });
+        grant = this.materialGrant = { scope, uploadTicket: issued.uploadTicket, expiresAt: Date.parse(issued.expiresAt) };
+      }
+      const savePart = async (source, channel) => {
+        if (serverBase() !== origin) throw new Error('服务器已切换，请重新登录');
+        if (grant[channel] && grant[channel].source === source) return grant[channel].path;
+        const result = await upload('/api/client/upload', source, { examId: exam.id, channel }, grant.uploadTicket);
+        const path = (result.segment && result.segment.objectPath) || (result.stored && result.stored.objectPath);
+        if (!path) throw new Error('材料上传响应缺少路径');
+        grant[channel] = { source, path };
+        return path;
+      };
+      const material = {
+        uploadTicket: grant.uploadTicket,
+        identityPhotoPath: await savePart(photoSource, 'IDENTITY_PHOTO'),
+        roomVideoPath: await savePart(videoSource, 'ROOM_VIDEO'),
+      };
+      if (serverBase() !== origin) throw new Error('服务器已切换，请重新登录');
+      const loginRequest = await request(credentialTicket ? '/api/client/credential-login' : '/api/login-requests', { method: 'POST', data: credentialTicket ? { credentialTicket, miniProgramDeviceId: deviceId, ...material } : { ...identity, ...material } });
+      this.materialGrant = null;
       saveSession(loginRequest.sessionId, loginRequest.miniProgramSessionToken);
       wx.setStorageSync('loginRequestId', loginRequest.id);
       wx.setStorageSync('candidateId', loginRequest.candidateId);
@@ -193,6 +215,7 @@ Page({
         url: `/pages/monitor/index?deviceId=${encodeURIComponent(deviceId)}&sessionId=${encodeURIComponent(loginRequest.sessionId || '')}`
       });
     } catch (error) {
+      if ([401, 403].includes(error.status)) this.materialGrant = null;
       this.setData({ message: error.message });
     } finally {
       this.setData({ submitting: false });

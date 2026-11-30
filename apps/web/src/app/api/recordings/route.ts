@@ -4,7 +4,7 @@ import { assertReleaseRequestOrigin } from '@/lib/desktop-releases';
 import { publicTestExamId } from '@/lib/public-test';
 import { prisma } from '@/lib/db';
 import { AuthError, requireUser } from '@/lib/auth';
-import { canAccessCandidate, canAccessExam, candidateRoomScope, proctoredCandidateIds } from '@/lib/permissions';
+import { canAccessCandidate, canAccessExam, examAccessScope, monitorCandidateScope, monitorRoomScope } from '@/lib/permissions';
 import { publicObjectUrl } from '@/lib/storage';
 import { options, fail, ok, toErrorMessage, parseBody, RequestParseError } from '@/lib/http';
 import { evidenceForAlerts } from '@/lib/alert-evidence';
@@ -37,7 +37,7 @@ function alertKind(message: string, type: string) {
     CLIENT_OFFLINE: '客户端掉线',
     SECOND_CAMERA_OFFLINE: '第二机位掉线',
     MANUAL_NOTE: '人工记录异常',
-    OJ_LOGIN_FAILED: '评测服务连接异常'
+    OJ_LOGIN_FAILED: '考试浏览器登录失败'
   };
   return map[type] || `${type}异常`;
 }
@@ -49,35 +49,41 @@ function recordingName(candidate: CandidateRow, memberName: string | null, messa
 }
 
 async function candidateRecordings(candidate: CandidateRow, page: number, pageSize: number, loadAll: boolean) {
+  const where = { candidateId: candidate.id, evidenceDeletedAt: null };
   const [total, alerts] = await Promise.all([
-    prisma.alert.count({ where: { candidateId: candidate.id, evidenceDeletedAt: null } }),
+    loadAll ? null : prisma.alert.count({ where }),
     prisma.alert.findMany({
-      where: { candidateId: candidate.id, evidenceDeletedAt: null },
+      where,
       select: {
         id: true, sessionId: true, message: true, type: true, evidencePath: true,
         evidenceDeletedAt: true, createdAt: true, acknowledgedAt: true,
         session: { select: { memberName: true } }
       },
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       ...(loadAll ? {} : { skip: (page - 1) * pageSize, take: pageSize })
     })
   ]);
   const evidenceByAlert = await evidenceForAlerts(alerts);
+  const explicitPaths = new Map<string, ReturnType<typeof publicObjectUrl>>();
   const items = await Promise.all(alerts.map(async (alert) => {
     const evidence = evidenceByAlert.get(alert.id);
-    const evidencePath = alert.evidencePath || evidence?.segments[0]?.objectPath;
+    // The segment's URL is already signed. Several historical alerts may also
+    // point to the same explicitly pinned evidence file.
+    if (alert.evidencePath && !explicitPaths.has(alert.evidencePath)) explicitPaths.set(alert.evidencePath, publicObjectUrl(alert.evidencePath));
+    const evidencePath = alert.evidencePath ? (await explicitPaths.get(alert.evidencePath)) || alert.evidencePath
+      : evidence?.segments[0]?.objectPath || null;
     return {
       id: alert.id,
       name: recordingName(candidate, alert.session?.memberName || null, alert.message, alert.type),
       message: alert.message,
       type: alert.type,
-      objectPath: evidencePath ? (await publicObjectUrl(evidencePath)) || evidencePath : null,
+      objectPath: evidencePath,
       evidence,
       createdAt: alert.createdAt,
       acknowledgedAt: alert.acknowledgedAt
     };
   }));
-  return { items, total, page, pageSize: loadAll ? total : pageSize };
+  return { items, total: total ?? alerts.length, page, pageSize: loadAll ? alerts.length : pageSize };
 }
 
 export async function GET(request: Request) {
@@ -98,25 +104,14 @@ export async function GET(request: Request) {
       return ok(await candidateRecordings(candidate, page, pageSize, loadAll));
     }
 
-    const candidateScope = user.role === 'SUPER_ADMIN'
-      ? {}
-      : { OR: [
-          { exam: { createdById: user.id } },
-          { exam: { administrators: { some: { userId: user.id } } } },
-          examId ? candidateRoomScope(examId, user.id) : { id: { in: await proctoredCandidateIds(user.id) } }
-        ] };
-    const examScope = user.role === 'SUPER_ADMIN'
-      ? {}
-      : { OR: [
-          { createdById: user.id }, { administrators: { some: { userId: user.id } } },
-          { rooms: { some: { proctors: { some: { userId: user.id } } } } }
-        ] };
+    const candidateScope = await monitorCandidateScope(user, examId ?? undefined);
     const exams = await prisma.exam.findMany({
-      where: { AND: [examScope, { id: { not: await publicTestExamId() } }, ...(examId ? [{ id: examId }] : [])] },
+      where: { AND: [examAccessScope(user), { id: { not: await publicTestExamId() } }, ...(examId ? [{ id: examId }] : [])] },
       select: {
-        id: true, name: true, startAt: true, endAt: true, createdById: true,
+        id: true, name: true, startAt: true, endAt: true,
         administrators: { where: { userId: user.id }, select: { userId: true } },
         rooms: {
+          where: monitorRoomScope(user),
           select: {
             id: true, name: true,
             candidates: {
@@ -130,26 +125,42 @@ export async function GET(request: Request) {
       },
       orderBy: { startAt: 'desc' }
     });
+    if (!exams.length) return ok([]);
+    const examIds = exams.map(exam => exam.id);
+    const manageableExamIds = new Set(exams.filter(exam => user.role === 'SUPER_ADMIN' || exam.administrators.length).map(exam => exam.id));
     const candidateIds = exams.flatMap((exam) => exam.candidates.map((candidate) => candidate.id));
-    const countRows = candidateIds.length
-      ? await prisma.alert.groupBy({
-          by: ['candidateId'],
-          where: { candidateId: { in: candidateIds }, evidenceDeletedAt: null },
-          _count: { _all: true }
-        })
-      : [];
-    const counts = new Map(countRows.map((row) => [row.candidateId || '', row._count._all]));
-
-    const [mediaCounts, cleanupCounts, failedCounts] = await Promise.all([
-      prisma.mediaSegment.groupBy({ by: ['examId'], where: { examId: { in: exams.map(e => e.id) }, candidate: candidateScope, deletedAt: null, channel: { in: [...RECORDING_CHANNELS] } }, _count: { _all: true }, _sum: { byteSize: true } }),
-      prisma.fileDeletionJob.groupBy({ by: ['examId'], where: { examId: { in: exams.map(e => e.id) }, kind: 'MEDIA', completedAt: null }, _count: { _all: true } }),
-      prisma.fileDeletionJob.groupBy({ by: ['examId'], where: { examId: { in: exams.map(e => e.id) }, kind: 'MEDIA', completedAt: null, lastError: { not: null } }, _count: { _all: true } })
-    ]);
-    const mediaByExam = new Map(mediaCounts.map(row => [row.examId, row]));
-    const cleanupByExam = new Map(cleanupCounts.map(row => [row.examId, row._count._all]));
-    const failedByExam = new Map(failedCounts.map(row => [row.examId, row._count._all]));
     const now = new Date();
+    const [countRows, mediaCounts, cleanupCounts] = await Promise.all([
+      candidateIds.length ? prisma.alert.groupBy({
+        by: ['candidateId'], where: { candidateId: { in: candidateIds }, evidenceDeletedAt: null }, _count: { _all: true }
+      }) : [],
+      prisma.mediaSegment.groupBy({
+        by: ['examId', 'candidateId', 'fullRecording'],
+        where: { examId: { in: examIds }, candidate: candidateScope, deletedAt: null, channel: { in: [...RECORDING_CHANNELS] },
+          OR: [{ liveRecordingExpiresAt: null }, { liveRecordingExpiresAt: { gt: now } }] },
+        _count: { _all: true }, _sum: { byteSize: true }, _min: { liveRecordingExpiresAt: true },
+      }),
+      manageableExamIds.size ? prisma.fileDeletionJob.groupBy({ by: ['examId'], where: { examId: { in: [...manageableExamIds] }, kind: 'MEDIA', completedAt: null }, _count: { _all: true, lastError: true } }) : [],
+    ]);
+    const counts = new Map(countRows.map((row) => [row.candidateId || '', row._count._all]));
+    const mediaByExam = new Map<string, { count: number; bytes: number; fullCount: number; nextExpiry: Date | null }>();
+    const fullByCandidate = new Map<string, number>();
+    for (const row of mediaCounts) {
+      const summary = mediaByExam.get(row.examId) || { count: 0, bytes: 0, fullCount: 0, nextExpiry: null };
+      summary.count += row._count._all;
+      summary.bytes += row._sum.byteSize || 0;
+      if (row.fullRecording && row.candidateId && row._min.liveRecordingExpiresAt) {
+        const expires = row._min.liveRecordingExpiresAt;
+        summary.fullCount += row._count._all;
+        if (!summary.nextExpiry || expires < summary.nextExpiry) summary.nextExpiry = expires;
+        fullByCandidate.set(`${row.examId}:${row.candidateId}`, row._count._all);
+      }
+      mediaByExam.set(row.examId, summary);
+    }
+    const cleanupByExam = new Map(cleanupCounts.map(row => [row.examId, row._count]));
     return ok(exams.map((exam) => {
+      const media = mediaByExam.get(exam.id);
+      const fullCount = (candidateId: string) => fullByCandidate.get(`${exam.id}:${candidateId}`) || 0;
       const allowedCandidates = new Map(exam.candidates.map((candidate) => [candidate.id, candidate]));
       const roomCandidateIds = new Set<string>();
       const rooms = exam.rooms.map((room) => {
@@ -165,17 +176,19 @@ export async function GET(request: Request) {
               examNumber: candidate.examNumber,
               seatNo: candidate.seatNo,
               recordingCount: counts.get(candidate.id) || 0,
+              fullRecordingCount: fullCount(candidate.id),
               recordings: []
             }];
           })
-          .filter((candidate) => candidate.recordingCount > 0);
+          .filter((candidate) => candidate.recordingCount || candidate.fullRecordingCount);
         return {
           id: room.id,
           name: room.name,
           recordingCount: candidates.reduce((total, candidate) => total + candidate.recordingCount, 0),
+          fullRecordingCount: candidates.reduce((total, candidate) => total + candidate.fullRecordingCount, 0),
           candidates
         };
-      }).filter((room) => room.recordingCount > 0);
+      }).filter((room) => room.recordingCount || room.fullRecordingCount);
       const unassignedCandidates = exam.candidates
         .filter((candidate) => !roomCandidateIds.has(candidate.id))
         .map((candidate) => ({
@@ -185,14 +198,16 @@ export async function GET(request: Request) {
           examNumber: candidate.examNumber,
           seatNo: candidate.seatNo,
           recordingCount: counts.get(candidate.id) || 0,
+          fullRecordingCount: fullCount(candidate.id),
           recordings: []
         }))
-        .filter((candidate) => candidate.recordingCount > 0);
+        .filter((candidate) => candidate.recordingCount || candidate.fullRecordingCount);
       if (unassignedCandidates.length) {
         rooms.push({
           id: '__unassigned',
           name: '未分配考室',
           recordingCount: unassignedCandidates.reduce((total, candidate) => total + candidate.recordingCount, 0),
+          fullRecordingCount: unassignedCandidates.reduce((total, candidate) => total + candidate.fullRecordingCount, 0),
           candidates: unassignedCandidates
         });
       }
@@ -201,11 +216,13 @@ export async function GET(request: Request) {
         name: exam.name,
         startAt: exam.startAt,
         endAt: exam.endAt,
-        canDelete: (user.role === 'SUPER_ADMIN' || exam.createdById === user.id || exam.administrators.length > 0) && exam.endAt <= now,
-        mediaCount: mediaByExam.get(exam.id)?._count._all || 0,
-        bytes: mediaByExam.get(exam.id)?._sum.byteSize || 0,
-        cleanupPending: cleanupByExam.get(exam.id) || 0,
-        cleanupFailed: failedByExam.get(exam.id) || 0,
+        canDelete: manageableExamIds.has(exam.id) && exam.endAt <= now,
+        mediaCount: media?.count || 0,
+        bytes: media?.bytes || 0,
+        fullRecordingCount: media?.fullCount || 0,
+        fullRecordingNextExpiry: media?.nextExpiry || null,
+        cleanupPending: cleanupByExam.get(exam.id)?._all || 0,
+        cleanupFailed: cleanupByExam.get(exam.id)?.lastError || 0,
         recordingCount: rooms.reduce((total, room) => total + room.recordingCount, 0),
         rooms
       };

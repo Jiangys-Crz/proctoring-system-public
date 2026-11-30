@@ -2,12 +2,16 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
+import { createWriteStream } from 'node:fs';
 import { mkdtemp, readFile, writeFile, rm, realpath, copyFile, stat, rename } from 'node:fs/promises';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
 import { prisma } from './db';
 import { getStorageSettings } from './settings';
 import { withS3Client } from './s3-client-pool';
-import { deleteStoredObject, storeBuffer } from './storage';
+import { deleteStoredObject, isLiveRecordingObjectPath, storeFile } from './storage';
 import { ccsContestTimeMs, coverage, reactionChannels, reactionTimelineFrames } from './reaction-domain';
 import { generateReactionVideo } from './reaction-generator';
 import { reactionObjectBytes, releaseReactionOutput, reserveReactionOutput } from './reaction-storage-budget';
@@ -46,9 +50,12 @@ export async function materializeReactionObject(key:string,destination:string) {
   const settings=await getStorageSettings();
   if(settings.provider==='S3') {
     await withS3Client(settings,async client=>{
-      const object=await client.send(new GetObjectCommand({Bucket:settings.s3.bucket,Key:key}),{abortSignal:AbortSignal.timeout(120000)});
+      const signal = AbortSignal.timeout(120_000);
+      const object=await client.send(new GetObjectCommand({Bucket:settings.s3.bucket,Key:key}),{abortSignal:signal});
       if(!object.Body) throw new Error('STORAGE_OBJECT_MISSING');
-      await writeFile(destination,await object.Body.transformToByteArray());
+      const body = object.Body instanceof Readable ? object.Body
+        : Readable.fromWeb(object.Body.transformToWebStream() as NodeReadableStream<Uint8Array>);
+      await pipeline(body, createWriteStream(destination, { mode: 0o600 }), { signal });
     });
   } else {
     const root=await realpath(path.resolve(settings.localUploadDir)); const full=await realpath(path.join(root,key));
@@ -57,7 +64,8 @@ export async function materializeReactionObject(key:string,destination:string) {
   }
 }
 async function publish(filename:string,prefix:string,name:string) {
-  return (await storeBuffer(await readFile(filename),{filename:name,prefix,stableName:true,contentType:name.endsWith('.json')?'application/json':'video/mp4'})).objectPath;
+  const { size } = await stat(filename);
+  return (await storeFile({ filename, size },{filename:name,prefix,stableName:true,contentType:name.endsWith('.json')?'application/json':'video/mp4'})).objectPath;
 }
 async function removeTemporary(directory: string, prefix: string) {
   const resolved = await realpath(directory), parent = await realpath(os.tmpdir());
@@ -173,7 +181,9 @@ export async function renderReactionTimeline(
   return { output, probe, pieces };
 }
 export async function captureReaction(id:string) {
-  const r=await prisma.reaction.findUniqueOrThrow({where:{id},include:{segments:{include:{segment:true}},exam:true}});
+  const r=await prisma.reaction.findUniqueOrThrow({where:{id},include:{segments:{
+    where:{segment:{id:{startsWith:'stream_'},deletedAt:null,liveRecordingExpiresAt:{gt:new Date()}}},include:{segment:true},
+  },exam:true}});
   if(r.status!=='CAPTURING') return;
   if(!r.windowEnd) throw new Error('REACTION_WINDOW_NOT_CLOSED');
   const storage = r.metadataPath ? deletionStorage(await getStorageSettings()) : null;
@@ -190,13 +200,13 @@ export async function captureReaction(id:string) {
     const channels:Record<string,unknown>={}; const paths:Record<string,string>={}; let allComplete=true;
     const reports: ReturnType<typeof coverage>[] = [];
     for(const channel of reactionChannels) {
-      const segments=r.segments.map(x=>x.segment).filter(s=>s.channel===channel && !s.deletedAt);
+      const segments=r.segments.map(x=>x.segment).filter(s=>s.channel===channel && isLiveRecordingObjectPath(s.objectPath));
       const report=coverage(segments,r.windowStart,r.windowEnd);
       reports.push(report);
       const frameTiming: Record<string, Awaited<ReturnType<typeof probeReactionFrameTiming>>> = {};
       const rendered=report.slices.length ? await renderReactionTimeline(report,(+r.windowEnd-+r.windowStart)/1000,async segmentId=>{
         const segment=segments.find(s=>s.id===segmentId)!;
-        // Distinct source/output names also support uploaded MP4 containers.
+        // Distinct source/output names also support recorded MP4 containers.
         const input=path.join(temporary,`${channel}-${segments.indexOf(segment)}.source${path.extname(segment.objectPath)}`);
         await materializeReactionObject(segment.objectPath,input);
         const slice=report.slices.find(s=>s.id===segmentId)!;
@@ -214,7 +224,7 @@ export async function captureReaction(id:string) {
     const status=allComplete?'COMPLETE':Object.keys(paths).length?'PARTIAL':'MISSING';
     const incompleteReason=reactionIncompleteReason(reports);
     const timing=await contestTiming(r.examId,r.submissionId,r.sourceSubmittedAt,r.exam.startAt);
-    const metadata={schemaVersion:1,examId:r.examId,contestId:r.contestId,submissionId:r.submissionId,teamId:r.teamId,teamName:r.teamName,schoolName:r.schoolName,problemId:r.problemId,verdict:r.originalVerdict,...timing,
+    const metadata={schemaVersion:1,recordingSource:'LIVE_STREAM',examId:r.examId,contestId:r.contestId,submissionId:r.submissionId,teamId:r.teamId,teamName:r.teamName,schoolName:r.schoolName,problemId:r.problemId,verdict:r.originalVerdict,...timing,
       sourceSubmittedAt:r.sourceSubmittedAt,submissionObservedAt:r.submissionObservedAt,judgementObservedAt:r.judgementObservedAt,sourceJudgementEndAt:r.sourceJudgementEndAt,
       endTimeBasis:'server-observed-final-judgement (source end_time retained for audit only)',eventOffsetMs:r.eventOffsetMs,windowStart:r.windowStart,windowEnd:r.windowEnd,status,incompleteReason,rankContext:r.rankContext,channels};
     const metadataFile=path.join(temporary,'metadata.json'); await writeFile(metadataFile,JSON.stringify(metadata,null,2));
@@ -224,11 +234,11 @@ export async function captureReaction(id:string) {
       const config=await tx.reactionConfig.findUnique({where:{examId:r.examId}});
       const where = { id, status: 'CAPTURING', windowStart: r.windowStart, windowEnd: r.windowEnd,
         originalVerdict: r.originalVerdict, metadataPath: r.metadataPath, reservedBytes: { gte: reserved } };
-      // Uploads pin segments under the same exam lock. If one arrived during
+      // The ingest worker pins segments under the same exam lock. If one arrived during
       // rendering, take a fresh snapshot before publishing an incomplete clip.
       const late = !allComplete && await tx.reactionSegment.findFirst({ where: {
         reactionId: id, segmentId: { notIn: r.segments.map(x => x.segmentId) },
-        segment: { deletedAt: null },
+        segment: { id: { startsWith: 'stream_' }, deletedAt: null, liveRecordingExpiresAt: { gt: new Date() } },
       }, select: { segmentId: true } });
       if (late) {
         const retried = await tx.reaction.updateMany({ where, data: { status: 'TAIL', reservedBytes: { decrement: reserved } } });
@@ -268,10 +278,10 @@ export async function generateStoredReaction(id:string) {
     // Organization badges are managed only in System settings. Legacy manual
     // logo JSON remains readable for audit but never overrides system matching.
     const [candidate,teamEvent]=await Promise.all([
-      prisma.candidate.findFirst({where:{examId:r.examId,examNumber:r.teamId},select:{examId:true,examNumber:true,teamName:true,school:true,college:true}}),
+      prisma.candidate.findFirst({where:{examId:r.examId,examNumber:r.teamId},select:{examId:true,examNumber:true,name:true,teamName:true,school:true,college:true}}),
       prisma.reactionEvent.findUnique({where:{examId_type_remoteId:{examId:r.examId,type:'teams',remoteId:r.teamId}}}),
     ]);
-    const teamIdentity=resolveReactionTeamIdentity({examId:r.examId,teamId:r.teamId,candidate,teamEvent});
+    const teamIdentity=resolveReactionTeamIdentity({examId:r.examId,teamId:r.teamId,contestType:r.exam.contestType,candidate,teamEvent});
     const currentCandidate=candidate?.examId===r.examId&&candidate.examNumber===r.teamId;
     const schoolName=currentCandidate?candidate!.school:r.schoolName;
     const schoolSource=currentCandidate?'current-candidate':'recording-snapshot';

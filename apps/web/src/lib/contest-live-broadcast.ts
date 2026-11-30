@@ -6,6 +6,7 @@ import { prisma } from './db';
 import { monitorLiveStatus } from './monitor-live-status';
 import { contestLiveActiveTeams, contestLiveSessionStatuses, contestLiveTeamChannelAllowed } from './contest-live-media';
 import { signContestLivePhotoTarget, signContestLiveTarget, type ContestLiveChannel } from './contest-live-media-token';
+import { applyContestLiveMedals } from './contest-live-medals';
 import type { ContestLiveResponse } from './contest-live-settings';
 import { normalizeReactionOrganizationName } from './reaction-branding-contract';
 
@@ -56,6 +57,7 @@ export async function contestLiveBroadcast(data: ContestLiveData, viewer: Awaite
     settings: { ...settings, obsKeyActive },
     contest: {
       ...data,
+      standings: applyContestLiveMedals(data.standings, data.exam.scoring, settings.medals, data.exam.beforeStart),
       sourceError: manage ? data.sourceError : null,
       teams: data.teams.map(team => {
         const candidateSessions = team.candidateIds.flatMap(id => byCandidate.get(id) || []);

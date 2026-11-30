@@ -23,7 +23,7 @@ function streamLink(origin: string, id: string, kind: LinkKind, key: string) {
   return origin + path + encodeURIComponent(id) + query;
 }
 
-export function LiveRelayManager() {
+export function LiveRelayManager({ canUseSystemKeys }: { canUseSystemKeys: boolean }) {
   const [state, setState] = useState<State | null>(null);
   const [keys, setKeys] = useState<Key[]>([]);
   const [keyId, setKeyId] = useState('');
@@ -66,6 +66,7 @@ export function LiveRelayManager() {
   }, [reload]);
 
   useEffect(() => {
+    if (!canUseSystemKeys) return;
     const controller = new AbortController();
     void api<Key[]>('/api/settings/live-api-keys', { signal: controller.signal, cache: 'no-store' }).then(list => {
       if (controller.signal.aborted) return;
@@ -75,10 +76,10 @@ export function LiveRelayManager() {
       if (!controller.signal.aborted) setKeysError(error instanceof Error ? error.message : '读取系统密钥失败');
     });
     return () => controller.abort();
-  }, [reload]);
+  }, [canUseSystemKeys, reload]);
 
   const origin = typeof window === 'undefined' ? '' : window.location.origin;
-  const copyKey = keys.find(key => key.id === keyId) || keys[0];
+  const copyKey = canUseSystemKeys ? keys.find(key => key.id === keyId) || keys[0] : undefined;
   const formKey = keys.find(key => key.id === newKeyId) || copyKey;
   const keyword = query.trim().toLocaleLowerCase();
   const visibleStreams = state?.streams.filter(stream => stream.id.toLocaleLowerCase().includes(keyword)) ?? [];
@@ -100,7 +101,7 @@ export function LiveRelayManager() {
       await api('/api/live-relay/streams', { method: 'POST', body: JSON.stringify({ id: newId.trim() }) });
       setKeyId(formKey?.id || '');
       dialog.current?.close();
-      setNotice({ text: '流 ID 已创建，可复制推流地址。' });
+      setNotice({ text: copyKey ? '流 ID 已创建，可复制推流地址。' : '流 ID 已创建。' });
       setReload(n => n + 1);
     } catch (error) {
       setCreateError(error instanceof Error ? error.message : '创建失败');
@@ -161,10 +162,10 @@ export function LiveRelayManager() {
       </div>
       {state && !state.configured ? <p>直播转发尚未启用。</p> : null}
       {state?.mediaError ? <p role="alert">{state.mediaError}，暂时无法统计。</p> : null}
-      {state && !keysError && !copyKey ? <p>请在<Link href="/dashboard/system">系统设置</Link>中启用可复制的直播密钥，以复制完整链接。</p> : null}
+      {canUseSystemKeys && state && !keysError && !copyKey ? <p>请在<Link href="/dashboard/system">系统设置</Link>中启用可复制的直播密钥，以复制完整链接。</p> : null}
     </section>
 
-    {[loadError, keysError, actionError].filter(Boolean).map((error, index) => <div key={index} className="management-notice" role="alert">{error}</div>)}
+    {[loadError, canUseSystemKeys ? keysError : '', actionError].filter(Boolean).map((error, index) => <div key={index} className="management-notice" role="alert">{error}</div>)}
     <div className="management-toast" role="status">
       {notice ? <div className="management-notice"><CircleCheck size={17} aria-hidden="true" />{notice.text}</div> : null}
     </div>
@@ -185,7 +186,7 @@ export function LiveRelayManager() {
           </div>
           {linkFields.map(({ kind, label }) => <div className="live-relay-address" key={kind}>
             <label>{label}<input readOnly value={streamLink(origin, stream.id, kind, '系统API-KEY')} /></label>
-            <button type="button" className="button secondary" aria-label={`复制${label}`} disabled={busy || !copyKey} onClick={() => void copyUrl(stream.id, kind, label)}><Copy size={15} />复制</button>
+            {canUseSystemKeys ? <button type="button" className="button secondary" aria-label={`复制${label}`} disabled={busy || !copyKey} onClick={() => void copyUrl(stream.id, kind, label)}><Copy size={15} />复制</button> : null}
           </div>)}
           <footer className="live-relay-card-footer">
             <button type="button" className="button secondary" disabled={busy} onClick={() => void archiveStream(stream.id)}><Archive size={15} />归档流 ID</button>
@@ -203,12 +204,12 @@ export function LiveRelayManager() {
           <h2 id="live-relay-create-title">新建流</h2>
           <button type="button" className="button secondary icon-button" aria-label="关闭新建流" disabled={busy} onClick={() => dialog.current?.close()}><X size={18} /></button>
         </div>
-        <label>系统密钥
+        {canUseSystemKeys ? <><label>系统密钥
           <select value={formKey?.id || ''} disabled={busy || !keys.length} onChange={event => setNewKeyId(event.target.value)}>
             {!keys.length ? <option value="">暂无可用密钥</option> : keys.map(key => <option key={key.id} value={key.id}>{key.name}</option>)}
           </select>
         </label>
-        <small>{keys.length ? '创建后，本页将使用此密钥复制推流和播放链接。' : <>可前往<Link href="/dashboard/system">系统设置</Link>启用可复制的直播密钥。</>}</small>
+        <small>{keys.length ? '创建后，本页将使用此密钥复制推流和播放链接。' : <>可前往<Link href="/dashboard/system">系统设置</Link>启用可复制的直播密钥。</>}</small></> : null}
         <label>流 ID
           <input required maxLength={64} pattern={'[A-Za-z0-9_\\-]+'} value={newId} disabled={busy} onChange={event => setNewId(event.target.value)} placeholder="例如 camera-1" aria-describedby="live-relay-id-help" />
         </label>

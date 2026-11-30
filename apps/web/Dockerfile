@@ -52,6 +52,7 @@ COPY packages/shared packages/shared
 # CCS modules during type checking, so the whole plugin directory is present.
 COPY hydro-plugin/cwnupaa-proctor-auth hydro-plugin/cwnupaa-proctor-auth
 COPY apps/web apps/web
+COPY deployment/migrations/20261130-update-recording-retention.sql deployment/migrations/20261130-update-recording-retention.sql
 # NovaJudge regression checks share the desktop's request policy.
 COPY apps/desktop/src/main/novajudge-policy.ts apps/desktop/src/main/novajudge-policy.ts
 

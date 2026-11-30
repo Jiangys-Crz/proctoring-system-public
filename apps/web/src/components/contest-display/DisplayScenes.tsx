@@ -160,8 +160,9 @@ function ResultCell({ cell, icpc, label }: { cell?: ContestLiveCell; icpc: boole
   if (status === 'empty') return <span className={styles.scoreCell}>{label}</span>;
   const minutes = Math.floor(cell.seconds / 60);
   const attempts = cell.wrong + cell.pending + Number(cell.accepted);
+  const descriptions = { frozen: 'Frozen', pending: 'Pending', first: 'First to Solve', solved: 'Solved', wrong: 'Rejected' };
   return <span className={styles.scoreCell} data-status={status}
-    aria-label={status === 'frozen' ? 'Frozen Submission' : status === 'pending' ? 'Pending Submission' : undefined}>
+    aria-label={`${label} · ${descriptions[status]}`}>
     {status === 'frozen' ? cell.pending > 0 ? `?${cell.pending}` : '?' : icpc
       ? minutes > 0 ? `${attempts || 1} - ${minutes}` : attempts || 1
       : cell.pending && cell.score === null ? '?' : cell.score ?? '−'}
@@ -272,21 +273,22 @@ function Board({ scene, data, now, elapsed, teams }: SceneProps & { teams: Conte
   const currentTime = (now - startTime) / 1000;
   const freezeAt = data.settings.freeze.at ?? exam.freezeAt;
   const frozenTime = freezeAt ? (Date.parse(freezeAt) - startTime) / 1000 : null;
-  const byId = new Map(teams.map(team => [team.id, team]));
-  let ranked = standings.filter(row => byId.has(row.teamId));
-  const groups = [...new Set(teams.map(team => team.group).filter(Boolean))];
+  const byId = useMemo(() => new Map(teams.map(team => [team.id, team])), [teams]);
+  const groups = useMemo(() => [...new Set(teams.map(team => team.group).filter(Boolean))], [teams]);
   const groupName = group || groups[Math.floor(elapsed / (data.settings.durationSeconds * 1000)) % groups.length];
-  if (scene === 'groupLeaderboard') ranked = ranked.filter(row => groupName && byId.get(row.teamId)?.group === groupName);
-  if (scene === 'allGroupsLeaderboard') {
+  const ranked = useMemo(() => {
     const seen = new Set<string>();
-    ranked = ranked.filter(row => {
-      const name = byId.get(row.teamId)?.group;
-      if (row.rank === null || !name || seen.has(name)) return false;
-      seen.add(name);
+    return standings.filter(row => {
+      const team = byId.get(row.teamId);
+      if (!team) return false;
+      if (scene === 'groupLeaderboard') return !!groupName && team.group === groupName;
+      if (scene !== 'allGroupsLeaderboard') return true;
+      if (row.rank === null || !team.group || seen.has(team.group)) return false;
+      seen.add(team.group);
       return true;
     });
-  }
-  const selected = teamId ? ranked.findIndex(row => row.teamId === teamId) : -1;
+  }, [byId, groupName, scene, standings]);
+  const selected = useMemo(() => teamId ? ranked.findIndex(row => row.teamId === teamId) : -1, [ranked, teamId]);
   const pageSize = scene === 'groupLeaderboard' || scene === 'allGroupsLeaderboard' ? 10 : 12;
   const pageable = !['leaderboard', 'scoreboardMedal', 'groupLeaderboard', 'allGroupsLeaderboard'].includes(scene);
   const summary = scene === 'scoreboard' && problems.length > 0 && ranked.length > 0;
@@ -297,9 +299,9 @@ function Board({ scene, data, now, elapsed, teams }: SceneProps & { teams: Conte
   const start = Math.max(0, first - 1);
   const title = scene === 'groupLeaderboard' && groupName ? `${groupName} Leaders`
     : group ? `${presentationNames[scene]} · ${group}` : presentationNames[scene];
-  const stats = new Map(statistics.map(row => [row.problemId, row]));
+  const stats = useMemo(() => new Map(statistics.map(row => [row.problemId, row])), [statistics]);
   return <Frame caption={title} data={data} now={now} compact>
-    {ranked.length === 0 ? <Empty>No Standings</Empty> : <div className={styles.board} role="table" aria-label={title} style={{ '--page-rows': pageSize } as CSSProperties}>
+    {ranked.length === 0 ? <Empty>No Standings</Empty> : <div className={styles.board} data-presentation="standings" role="table" aria-label={title} style={{ '--page-rows': pageSize } as CSSProperties}>
         <div className={styles.boardHeader} role="row">
           <span role="columnheader">Rank</span><span role="columnheader">Name</span>
           <span role="columnheader">{icpc ? 'Solved' : 'Score'}</span><span role="columnheader">Time</span>
@@ -497,58 +499,79 @@ function ScoreTiles({ scene, data, now, elapsed, teams }: SceneProps & { teams: 
 
 function NativeSubmissionBoard({ scene, data, now, teams }: SceneProps & { teams: ContestLiveBroadcastTeam[] }) {
   const { standings, submissions, problems, exam } = data.contest;
-  const { teamId, problemId } = data.settings;
-  const byTeam = new Map(teams.map(team => [team.id, team]));
-  const byStanding = new Map(standings.map(standing => [standing.teamId, standing]));
-  const byProblem = new Map(problems.map(problem => [problem.id, problem]));
+  const { teamId, problemId, speed } = data.settings;
+  const byTeam = useMemo(() => new Map(teams.map(team => [team.id, team])), [teams]);
+  const byStanding = useMemo(() => new Map(standings.map(standing => [
+    standing.teamId, { standing, cells: new Map(standing.cells.map(cell => [cell.problemId, cell])) },
+  ])), [standings]);
+  const byProblem = useMemo(() => new Map(problems.map(problem => [problem.id, problem])), [problems]);
   const firstToSolve = scene === 'scoreboardFirstToSolve';
   const caption = presentationNames[scene];
   const icpc = exam.scoring === 'icpc';
   const [observations, setObservations] = useState(new Map<string, { status: string; at: number }>());
   useEffect(() => {
-    setObservations(previous => new Map(submissions.map(run => {
-      const status = submissionStatus(run);
-      const before = previous.get(run.id);
-      const at = !before ? Date.parse(run.submittedAt) : before.status !== status ? data.serverTime : before.at;
-      return [run.id, { status, at }];
-    })));
+    setObservations(previous => {
+      let changed = previous.size !== submissions.length;
+      const next = new Map(submissions.map(run => {
+        const status = submissionStatus(run);
+        const before = previous.get(run.id);
+        if (before?.status === status) return [run.id, before];
+        changed = true;
+        return [run.id, { status, at: before ? data.serverTime : Date.parse(run.submittedAt) || data.serverTime }];
+      }));
+      return changed ? next : previous;
+    });
   }, [submissions, data.serverTime]);
 
-  const firstByProblem = new Map<string, ContestLiveSubmission>();
-  if (firstToSolve) {
+  const firstByProblem = useMemo(() => {
+    const first = new Map<string, ContestLiveSubmission>();
+    if (!firstToSolve) return first;
     for (const standing of standings) {
       if (!byTeam.has(standing.teamId)) continue;
       for (const cell of standing.cells) {
         if (!cell.firstBlood || (problemId && cell.problemId !== problemId)) continue;
-        const before = firstByProblem.get(cell.problemId);
+        const before = first.get(cell.problemId);
         if (!before || cell.seconds < before.seconds) {
-          firstByProblem.set(cell.problemId, { id: `first:${cell.problemId}`, problemId: cell.problemId, teamId: standing.teamId,
+          first.set(cell.problemId, { id: `first:${cell.problemId}`, problemId: cell.problemId, teamId: standing.teamId,
             seconds: cell.seconds, firstBlood: true, score: cell.score, submittedAt: exam.startAt, verdict: 'Accepted' });
         }
       }
     }
-  }
-  const first = [...firstByProblem.values()].sort((a, b) => a.seconds - b.seconds);
+    return first;
+  }, [firstToSolve, standings, problemId, byTeam, exam.startAt]);
+  const first = useMemo(() => [...firstByProblem.values()].sort((a, b) => a.seconds - b.seconds), [firstByProblem]);
+  const ordered = useMemo(() => [...submissions].sort((a, b) => a.seconds - b.seconds
+    || a.submittedAt.localeCompare(b.submittedAt) || a.id.localeCompare(b.id)), [submissions]);
   const pageRows = 12;
-  let nextRow = first.length;
-  const remaining = [...submissions].sort((a, b) => a.seconds - b.seconds).flatMap(run => {
+  const active: ContestLiveSubmission[] = [];
+  const exiting: { run: ContestLiveSubmission; row: number; opacity: number }[] = [];
+  for (const run of ordered) {
     const winning = firstByProblem.get(run.problemId);
     if (!byTeam.has(run.teamId) || !byProblem.has(run.problemId) || (problemId && run.problemId !== problemId)
-      || (winning && (run.firstBlood || run.seconds >= winning.seconds))) return [];
+      || (winning && (run.firstBlood || run.seconds >= winning.seconds))) continue;
     const status = submissionStatus(run);
-    const at = observations.get(run.id)?.at ?? Date.parse(run.submittedAt);
-    const age = now - at;
+    const observation = observations.get(run.id);
+    const at = observation && observation.status !== status ? data.serverTime : observation?.at ?? (Date.parse(run.submittedAt) || data.serverTime);
+    const age = Math.max(0, now - at) * speed;
     const lifetime = status === 'pending' ? Infinity : status === 'frozen' ? 14_000
       : !firstToSolve && (status === 'first' || status === 'solved') ? 11_000 : 8_000;
-    if (age >= lifetime + 1_500) return [];
-    if (age < lifetime) return [{ run, row: nextRow++, opacity: 1 }];
-    const direction = !firstToSolve && (status === 'first' || status === 'solved') ? -1 : 1;
-    return [{ run, row: direction < 0 ? -2 : pageRows + 1, opacity: Math.max(0, 1 - (age - lifetime) / 1_500) }];
-  });
-  const rows = [...first.map((run, row) => ({ run, row, opacity: 1 })), ...remaining].filter(item => item.row <= pageRows + 1);
+    if (age < lifetime) active.push(run);
+    else if (age < lifetime + 1_500) exiting.push({
+      run, row: !firstToSolve && (status === 'first' || status === 'solved') ? -1 : pageRows,
+      opacity: 1 - (age - lifetime) / 1_500,
+    });
+  }
+  const fixed = first.slice(0, pageRows);
+  const slots = pageRows - fixed.length;
+  const visible = slots ? active.slice(-slots) : [];
+  const rows = [
+    ...fixed.map((run, row) => ({ run, row, opacity: 1 })),
+    ...visible.map((run, index) => ({ run, row: fixed.length + index, opacity: 1 })),
+    ...exiting.slice(-pageRows),
+  ];
 
   return <Frame caption={caption} data={data} now={now} compact>
-    <div className={styles.board} role="table" aria-label={caption} style={{ '--page-rows': pageRows } as CSSProperties}>
+    <div className={styles.board} data-presentation="judge" role="table" aria-label={caption} style={{ '--page-rows': pageRows, '--judge-motion': `${.7 / speed}s` } as CSSProperties}>
       <div className={styles.boardHeader} role="row">
         <span role="columnheader">{firstToSolve ? 'Time' : 'Rank'}</span>
         <span role="columnheader">Name</span>
@@ -556,22 +579,23 @@ function NativeSubmissionBoard({ scene, data, now, teams }: SceneProps & { teams
         <span role="columnheader">{firstToSolve ? 'Problem' : 'Time'}</span>
       </div>
       <div className={`${styles.boardViewport} ${styles.nativeSubmissionLanes}`}>
-        {first.length > 0 && <div className={styles.nativeSubmissionDivider} style={{ '--row-index': first.length } as CSSProperties} />}
+        {fixed.length > 0 && <div className={styles.nativeSubmissionDivider} style={{ '--row-index': fixed.length } as CSSProperties} />}
         {rows.map(({ run, row, opacity }) => {
           const team = byTeam.get(run.teamId)!;
-          const standing = byStanding.get(run.teamId);
-          const cells = new Map(standing?.cells.map(cell => [cell.problemId, cell]));
+          const { standing, cells } = byStanding.get(run.teamId) ?? {};
           const minutes = Math.floor(run.seconds / 60);
+          const status = submissionStatus(run);
           return <div className={`${styles.boardRow} ${styles.nativeSubmissionRow}`} role="row" key={run.id}
-            data-featured={teamId === team.id || undefined} style={{ '--row-index': row, opacity } as CSSProperties}>
+            data-featured={teamId === team.id || undefined} data-exiting={opacity < 1 || undefined}
+            style={{ '--row-index': row, opacity } as CSSProperties}>
             <span className={styles.rank}>{firstToSolve ? minutes : standing?.rank ?? '★'}</span>
             <div className={styles.boardTeam}><School team={team} /><div>
               <div className={styles.boardTeamName}>{team.name}</div>
               {!!problems.length && <div className={styles.scoreStrip} style={{ '--problems': problems.length } as CSSProperties}>
                 {problems.map(problem => run.problemId === problem.id
-                  ? <span key={problem.id} className={styles.scoreCell} data-status={submissionStatus(run)}
+                  ? <span key={`${problem.id}:${status}`} className={`${styles.scoreCell} ${styles.currentSubmissionCell}`} data-status={status}
                     aria-label={`${problem.label} · ${resultLabel(run)}`}>{minutes}</span>
-                  : <span key={problem.id} className={styles.scoreCell} data-status={!firstToSolve && cells.get(problem.id)?.accepted ? 'previous-solve' : undefined}>{!firstToSolve && cells.get(problem.id)?.accepted ? '' : problem.label}</span>)}
+                  : <ResultCell key={problem.id} label={problem.label} cell={firstToSolve ? undefined : cells?.get(problem.id)} icpc={icpc} />)}
               </div>}
             </div></div>
             <span className={styles.total}>{firstToSolve ? '' : (icpc ? standing?.solved : standing?.score) || ''}</span>
@@ -768,7 +792,9 @@ function Award({ data, now, elapsed, teams }: SceneProps & { teams: ContestLiveB
 
 export function DisplayScene(props: SceneProps) {
   const { data, scene } = props;
-  const teams = data.settings.group ? data.contest.teams.filter(team => team.group === data.settings.group) : data.contest.teams;
+  const { group } = data.settings;
+  const roster = data.contest.teams;
+  const teams = useMemo(() => group ? roster.filter(team => team.group === group) : roster, [group, roster]);
   if (data.contest.exam.beforeStart && (scene.startsWith('scoreboard') || scene.startsWith('problem')
     || scene === 'leaderboard' || scene === 'groupLeaderboard' || scene === 'allGroupsLeaderboard' || scene === 'statistics')) {
     return <Roster {...props} scene="teamList" teams={teams} />;

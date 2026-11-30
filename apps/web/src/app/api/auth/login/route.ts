@@ -10,6 +10,7 @@ import { ExternalLoginError } from '@/lib/cwnupaa';
 import { UploadSecurityError } from '@/lib/upload-security';
 import { consumeAdministratorLoginAttempt, consumeAdministratorPasswordAttempt } from '@/lib/login-attempts';
 import { digestPasswordForStorage, PASSWORD_DIGEST_ALGORITHM } from '@/lib/password-crypto';
+import { admittedAdministratorLogin } from '@/lib/request-admission';
 
 const LoginSchema = z
   .object({
@@ -39,6 +40,10 @@ function publicUser(user: {
 }
 
 export async function POST(request: Request) {
+  return admittedAdministratorLogin(request, () => authenticate(request));
+}
+
+async function authenticate(request: Request) {
   try {
     requireTrustedMutation(request);
     const input = await parseBody(request, LoginSchema, 16 * 1024);

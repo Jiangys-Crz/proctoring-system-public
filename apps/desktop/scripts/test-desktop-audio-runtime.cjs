@@ -14,7 +14,7 @@ app.whenReady().then(async () => {
     const snippets = renderer.slice(renderer.indexOf('const captureProfile ='), renderer.indexOf('function apiUrl('))
       + renderer.slice(renderer.indexOf('function waitForWhipIce('), renderer.indexOf('function clearWhipReconnect('));
     await window.webContents.executeJavaScript(`const QA_BASE=${JSON.stringify(fixture.base)};function apiUrl(path){return QA_BASE+path;}` + snippets);
-    for (const file of ['../../../packages/shared/src/webrtc-codecs.js', '../../../packages/shared/src/recording-buffer.js', '../../../packages/shared/src/realtime-voice.js', '../src/renderer/desktop-audio.js']) {
+    for (const file of ['../../../packages/shared/src/webrtc-codecs.js', '../../../packages/shared/src/realtime-voice.js', '../src/renderer/desktop-audio.js']) {
       await window.webContents.executeJavaScript(fs.readFileSync(path.join(__dirname, file), 'utf8'));
     }
     const ready = await window.webContents.executeJavaScript(`(async () => {
@@ -40,19 +40,11 @@ app.whenReady().then(async () => {
       phone=createProctorVoiceCall({side:'DESKTOP',sessionId:item.id,audio,getMicrophone:()=>microphones[0].clone(),
         request:async body=>{const response=await fetch(QA_BASE+'/api/client/voice/calls',{method:'POST',headers:{'content-type':'application/json','x-proctor-session-token':item.token},body:JSON.stringify(body)});const result=await response.json();if(!result.ok)throw new Error(result.message);return result.data;},
         onState:state=>{window.qaPhoneState=state;if(state.phase==='incoming')queueMicrotask(()=>phone.accept());}});phone.listen();
-      const recording=createProctorRecordingStream(screens[0],{width:1280,height:720,frameRate:5,onError:error=>{throw error;}});
-      const chunks=[],recorder=new MediaRecorder(recording.stream,{mimeType:'video/webm;codecs=vp8,opus'});
-      const recorded=new Promise(resolve=>{recorder.ondataavailable=e=>chunks.push(e.data);recorder.onstop=resolve;});recorder.start();await new Promise(resolve=>setTimeout(resolve,2200));recorder.stop();await recorded;recording.stop();
-      const blob=new Blob(chunks,{type:'video/webm'}),bytes=new Uint8Array(await blob.arrayBuffer());
-      let binary='';for(let offset=0;offset<bytes.length;offset+=8192)binary+=String.fromCharCode(...bytes.slice(offset,offset+8192));
-      const decoder=new AudioContext(),decoded=await decoder.decodeAudioData(await blob.arrayBuffer()),samples=decoded.getChannelData(0);
-      const rms=Math.sqrt(samples.reduce((sum,sample)=>sum+sample*sample,0)/samples.length);await decoder.close();
       window.qaAudioNative={phone,microphones,publishers,screens,async stop(){phone.dispose();for(const pub of publishers)await pub.stop();for(const mic of microphones)mic.stop();for(const screen of screens)screen.getTracks().forEach(track=>track.stop());paints.forEach(clearInterval);for(const tone of tones){tone.oscillator.stop();await tone.context.close();}}};
-      return {peers:publishers.map(p=>p.peer.connectionState),screenAudioTracks:screens.map(s=>s.getAudioTracks().length),recordedBytes:bytes.length,recordedSeconds:decoded.duration,recordedAudioRms:rms,base64:btoa(binary)};
+      return {peers:publishers.map(p=>p.peer.connectionState),screenAudioTracks:screens.map(s=>s.getAudioTracks().length)};
     })()`, true);
     assert.ok(ready.peers.every(state => state === 'connected'));
-    assert.deepEqual(ready.screenAudioTracks, [1, 1]); assert.ok(ready.recordedAudioRms > .01); assert.ok(ready.recordedSeconds > 1.5);
-    fs.writeFileSync(path.join(directory, 'synthetic-screen-audio.webm'), Buffer.from(ready.base64, 'base64')); delete ready.base64;
+    assert.deepEqual(ready.screenAudioTracks, [1, 1]);
     const proof = { ...ready, runId: fixture.runId, electron: process.versions.electron, chromium: process.versions.chrome };
     fs.writeFileSync(path.join(directory, 'native-ready.json'), JSON.stringify(proof));
     console.log(JSON.stringify(proof));

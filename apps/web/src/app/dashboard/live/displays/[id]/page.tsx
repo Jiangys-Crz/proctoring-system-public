@@ -1,3 +1,4 @@
+import type { Metadata } from 'next';
 import { notFound, redirect } from 'next/navigation';
 import { ContestDisplayAdmin } from '@/components/ContestDisplayAdmin';
 import { getCurrentUser } from '@/lib/auth';
@@ -6,6 +7,8 @@ import { contestDisplayHistoryOptions } from '@/lib/contest-display-history';
 import { prisma } from '@/lib/db';
 import { canManageExam } from '@/lib/permissions';
 import { publicTestExamId } from '@/lib/public-test';
+
+export const metadata: Metadata = { title: 'XCPC 大屏' };
 
 export default async function ContestDisplayAdminPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;

@@ -1,9 +1,9 @@
 import { UploadSecurityError } from './upload-security';
+import { transferConcurrency } from './transfer-concurrency';
 
 type WaitingUpload = { resolve: (release: () => void) => void; cleanup: () => void };
 
-/** Login materials need reserved, bounded capacity even while recordings are
- * being retried. Queued requests have not read or copied their multipart body. */
+/** Login materials have bounded capacity. Queued requests have not read or copied their multipart body. */
 export function createMaterialUploadAdmission(maximum = 2, maxQueued = 32, timeoutMs = 30_000) {
   let active = 0;
   const waiting: WaitingUpload[] = [];
@@ -36,6 +36,6 @@ export function createMaterialUploadAdmission(maximum = 2, maxQueued = 32, timeo
   };
 }
 
-const configured = Number(process.env.UPLOAD_MATERIAL_MAX_CONCURRENT || 2);
-const concurrency = Number.isSafeInteger(configured) ? Math.max(1, Math.min(4, configured)) : 2;
-export const acquireMaterialUploadSlot = createMaterialUploadAdmission(concurrency);
+const shared = globalThis as typeof globalThis & { materialUploadAdmission?: ReturnType<typeof createMaterialUploadAdmission> };
+export const acquireMaterialUploadSlot = shared.materialUploadAdmission
+  ??= createMaterialUploadAdmission(transferConcurrency('UPLOAD_MATERIAL_MAX_CONCURRENT', 6, 12), 96, 30_000);

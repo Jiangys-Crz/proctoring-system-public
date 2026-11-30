@@ -4,7 +4,7 @@
  * The separate reaction-e2e.ts exercises those real service boundaries.
  */
 import assert from 'node:assert/strict';
-import { randomBytes, randomInt, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { prisma } from '../src/lib/db';
@@ -15,6 +15,8 @@ import type { CcsEvent } from '../src/lib/reaction-domain';
 import { reactionStoredBytes, releaseReactionOutput, reserveReactionOutput } from '../src/lib/reaction-storage-budget';
 import { updateReactionConfig } from '../src/lib/reaction-admin';
 import { beginReactionRankingSnapshot, completeReactionRankingSnapshot, parseReactionRankContext } from '../src/lib/reaction-ranking';
+import { expireLiveReactionCache } from '../src/lib/live-recording-worker';
+import { processFileDeletions } from '../src/lib/file-deletion';
 
 const lines: string[] = [
   'Reaction database MODULE integration tests',
@@ -50,13 +52,15 @@ async function main() {
   const otherCandidate = await prisma.candidate.create({ data: { examId: exam.id, examNumber: `other-team-${fixtureId}`, name: 'Other Module Team', teamName: 'Same display name', password: randomBytes(24).toString('hex'), seatNo: 'module-other' } });
   const submit = (id: string, seconds: number, team = candidate.examNumber): CcsEvent => ({ type: 'submissions', op: 'create', data: { id, team_id: team, problem_id: 'p1', time: at(seconds).toISOString() } });
   const result = (id: string) => prisma.reaction.findUniqueOrThrow({ where: { examId_submissionId: { examId: exam.id, submissionId: id } } });
-  async function addSegment(name: string, from: number, to: number, channel: 'DESKTOP_CAMERA' | 'DESKTOP_SCREEN' = 'DESKTOP_CAMERA', owner = candidate.id, cache = true) {
-    const prefix = `reaction-state-fixtures/${fixtureId}`;
-    keys.push(`${prefix}/${name}.txt`);
-    const object = await storeBuffer(marker, { prefix, filename: `${name}.txt`, stableName: true, contentType: 'text/plain' });
-    return prisma.mediaSegment.create({ data: { examId: exam.id, candidateId: owner, channel, objectPath: object.objectPath,
+  async function addSegment(name: string, from: number, to: number, channel: 'DESKTOP_CAMERA' | 'DESKTOP_SCREEN' = 'DESKTOP_CAMERA', owner = candidate.id, cache = true, live = true) {
+    const id = live ? `stream_${createHash('sha256').update(`${fixtureId}/${name}`).digest('hex')}` : undefined;
+    const prefix = live ? `${exam.id}/${owner}` : `reaction-state-fixtures/${fixtureId}`;
+    const filename = id ? `${id}.mp4` : `${name}.txt`;
+    const object = await storeBuffer(marker, { prefix, filename, stableName: true, contentType: live ? 'video/mp4' : 'text/plain' });
+    keys.push(object.objectPath);
+    return prisma.mediaSegment.create({ data: { id, examId: exam.id, candidateId: owner, channel, objectPath: object.objectPath,
       startedAt: at(from), endedAt: at(to), receivedAt: at(to), durationSeconds: to - from, byteSize: marker.length, validatedAt: at(to),
-      reactionCache: cache, clockOffsetMs: 0, clockUncertaintyMs: 5 } });
+      reactionCache: cache, clockOffsetMs: 0, clockUncertaintyMs: 5, liveRecordingExpiresAt: live ? at(to + 15 * 86400) : null } });
   }
 
   await acceptReactionEvent(exam, submit('history', -400), at(-299), true);
@@ -84,9 +88,10 @@ async function main() {
 
   const camera = await addSegment('pinned-camera', -124, -110);
   const desktop = await addSegment('pinned-desktop', -124, -110, 'DESKTOP_SCREEN');
-  const ordinary = await addSegment('ordinary-expired-cache', -400, -390);
+  const ordinary = await addSegment('ordinary-expired-cache', -400, -390, 'DESKTOP_CAMERA', candidate.id, true, false);
   const existingFull = await addSegment('existing-full-recording', -500, -490, 'DESKTOP_CAMERA', candidate.id, false);
   const wrongTeam = await addSegment('other-team-same-name', -124, -110, 'DESKTOP_CAMERA', otherCandidate.id);
+  const legacyUpload = await addSegment('legacy-upload', -124, -110, 'DESKTOP_CAMERA', candidate.id, false, false);
 
   const firstEvent = submit('s1', -120);
   await acceptReactionEvent(exam, firstEvent, at(-119));
@@ -99,7 +104,8 @@ async function main() {
   assert.equal(+first.windowStart, +at(-123));
   assert.equal(first.eventOffsetMs, 1000);
   assert.equal(await prisma.reactionSegment.count({ where: { reactionId: first.id, segmentId: wrongTeam.id } }), 0);
-  pass('Duplicate create/update + exact username', 'One recording; cached problem A; same display name cannot cross team');
+  assert.equal(await prisma.reactionSegment.count({ where: { reactionId: first.id, segmentId: legacyUpload.id } }), 0);
+  pass('Duplicate create/update + exact username and stream ownership', 'One recording, scoped by exact username, with live-source segments only');
 
   await acceptReactionEvent(exam, { type: 'judgements', op: 'create', data: { id: 'j1', submission_id: 's1', judgement_type_id: null } }, at(-116));
   let state = await result('s1');
@@ -126,8 +132,8 @@ async function main() {
   assert.equal(await storedObjectExists(existingFull.objectPath, marker.length), true);
   pass('60-second cleanup and pending protection', '120-second pending sources survive; unreferenced old cache physically removed; full recording preserved');
 
-  await acceptReactionEvent(exam, submit('late-upload', -180), at(-177));
-  const late = await result('late-upload');
+  await acceptReactionEvent(exam, submit('late-stream', -180), at(-177));
+  const late = await result('late-stream');
   await prisma.reaction.update({ where: { id: late.id }, data: {
     status: 'MISSING', error: 'VIDEO_INTERVAL_MISSING', finalizedAt: at(-100), windowEnd: at(-160),
     judgementObservedAt: at(-170), originalVerdict: 'AC',
@@ -135,7 +141,7 @@ async function main() {
   const lateScreen = await addSegment('late-screen', -181, -171, 'DESKTOP_SCREEN');
   await prisma.mediaSegment.update({ where: { id: lateScreen.id }, data: { receivedAt: at(-1) } });
   await maintainReactionCache(exam.id);
-  const recovered = await result('late-upload');
+  const recovered = await result('late-stream');
   assert.equal(recovered.status, 'TAIL');
   assert.equal(+recovered.windowEnd!, +at(-160));
   assert.equal(recovered.originalVerdict, 'AC');
@@ -190,6 +196,8 @@ async function main() {
 
   await prisma.reaction.updateMany({ where: { id: { in: [first.id, second.id] } }, data: { expiresAt: at(-1) } });
   await maintainReactionCache(exam.id);
+  await expireLiveReactionCache(new Date(), exam.id);
+  await processFileDeletions({ examId: exam.id });
   assert.equal((await result('s1')).status, 'EXPIRED'); assert.equal((await result('s2')).status, 'EXPIRED');
   assert.equal((await result('s1')).outputBytes, 0n); assert.equal((await result('s1')).reservedBytes, 0n);
   assert.equal(await prisma.reactionSegment.count({ where: { reactionId: { in: [first.id, second.id] } } }), 0);

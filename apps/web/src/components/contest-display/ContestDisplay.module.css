@@ -186,7 +186,7 @@
   height: 100%;
   padding: 0 calc(.8 * var(--unit)) calc(.8 * var(--unit));
 }
-.frame[data-compact] { grid-template-rows: 3.333vh minmax(0, 1fr); padding: 0; }
+.frame[data-compact] { grid-template-rows: 4.8vh minmax(0, 1fr); padding: 0; }
 
 .header {
   position: relative;
@@ -205,11 +205,13 @@
   text-overflow: ellipsis;
 }
 .frame[data-compact] .headerTitle {
-  font-size: min(4.45vh, 3vw);
+  font-size: min(3.8vh, 3vw);
   font-weight: 700;
   line-height: 1;
-  position: absolute;
-  top: 0;
+}
+.frame[data-compact] .headerClock {
+  top: 50%;
+  transform: translate(-50%, -50%);
 }
 
 .headerClock {
@@ -232,19 +234,19 @@
 
 .board {
   height: 100%;
-  --board-head-height: 2vh;
-  --board-row-height: calc((100vh - 3.333vh - var(--board-head-height)) / var(--page-rows));
+  --board-head-height: 2.6vh;
+  --board-row-height: calc((100vh - 4.8vh - var(--board-head-height)) / var(--page-rows));
   --rank-column: calc(.84 * var(--board-row-height));
   --solved-column: calc(.54 * var(--board-row-height));
   --time-column: calc(1.25 * var(--board-row-height));
   --board-gap: min(5px, .45vw);
   --board-logo-width: var(--board-row-height);
   --problem-chip-height: calc(var(--board-row-height) / 2.5 - min(5px, .46vh));
-  --stripe: #3c3c3c;
+  --stripe: #303030;
   font-size: min(calc(44.5vh / var(--page-rows)), 3vw);
   font-weight: 700;
 }
-.scene[data-theme='light'] .board { --stripe: #c0c0c0; }
+.scene[data-theme='light'] .board { --stripe: #e7e7e7; }
 
 .boardHeader,
 .boardRow {
@@ -263,6 +265,11 @@
   height: var(--board-head-height);
   line-height: 1;
   padding-bottom: min(2px, .23vh);
+}
+.board[data-presentation] .boardHeader { background: var(--bg); }
+.board[data-presentation] .scoreStrip .scoreCell {
+  border-radius: min(6px, .55vh);
+  box-shadow: inset 0 1px 1px #fff3, inset 0 -2px 2px #0005;
 }
 .boardHeader > :nth-child(2) { padding-left: calc(var(--board-logo-width) + var(--board-gap)); }
 
@@ -310,9 +317,18 @@
   inset: calc(var(--row-index) * var(--board-row-height)) 0 auto;
   border-top: 1px solid var(--fg);
 }
-.nativeSubmissionRow { animation: submission-rise .65s ease-out; }
-@keyframes submission-rise { from { translate: 0 calc(2 * var(--board-row-height)); opacity: 0; } }
-.nativeSubmissionRow .scoreCell[data-status='previous-solve'] { background: color-mix(in srgb, var(--solved) 40%, var(--bg)); }
+.nativeSubmissionRow {
+  animation: submission-rise var(--judge-motion, .7s) cubic-bezier(.2, .75, .35, 1);
+  transition-duration: var(--judge-motion, .7s);
+}
+.nativeSubmissionRow[data-exiting] { z-index: 1; }
+.currentSubmissionCell {
+  outline: min(2px, .2vh) solid var(--fg);
+  outline-offset: calc(-1 * min(2px, .2vh));
+  animation: verdict-change var(--judge-motion, .7s) ease-out;
+}
+@keyframes submission-rise { from { translate: 0 var(--board-row-height); opacity: 0; } }
+@keyframes verdict-change { from { filter: brightness(1.65); } to { filter: none; } }
 .boardRow[data-summary] .boardTeam { grid-column: 2; }
 .boardRow[data-timeline] { align-items: start; }
 .boardRow[data-timeline] > :is(.rank, .total, .penalty) {
@@ -817,7 +833,7 @@
 .award[data-medal='Bronze'] .medal { color: #bd8056; }
 
 @media (prefers-reduced-motion: reduce) {
-  .scene, .roster, .summaryCard, .summaryLegend, .nativeSubmissionRow { animation: none; }
+  .scene, .roster, .summaryCard, .summaryLegend, .nativeSubmissionRow, .currentSubmissionCell { animation: none; }
   .nativeTile { transition: none; }
   .boardRow { transition: none; }
   .scene[data-phase='out'], .transitionWash { display: none; }

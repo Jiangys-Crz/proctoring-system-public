@@ -8,7 +8,12 @@ param(
 $ErrorActionPreference = 'Stop'
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 $webRoot = Join-Path $repositoryRoot 'apps\web'
-foreach ($toolName in @('node','ffmpeg','ffprobe')) {
+$tools = @('node')
+if ($Mode -eq 'full') {
+  $tools += $(if ($env:FFMPEG_PATH) { $env:FFMPEG_PATH } else { 'ffmpeg' })
+  $tools += $(if ($env:FFPROBE_PATH) { $env:FFPROBE_PATH } else { 'ffprobe' })
+}
+foreach ($toolName in $tools) {
   if (-not (Get-Command $toolName -ErrorAction SilentlyContinue)) { throw "Missing required tool: $toolName" }
 }
 $novaFixture = Join-Path $NovaJudgeRoot '.local\reaction-e2e\fixture.private.json'
@@ -18,6 +23,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $webRoot '.env'))) { throw 'Create t
 $env:NOVAJUDGE_E2E_FIXTURE = $novaFixture
 $env:REACTION_E2E_URL = $ProctoringUrl
 if ($OutputDirectory) { $env:REACTION_E2E_OUTPUT = [System.IO.Path]::GetFullPath($OutputDirectory) }
+if ($Mode -ne 'fixture') { Write-Host 'The test Web service must have access to the MediaMTX recording spool through LIVE_RECORDING_DIR.' }
 Push-Location $webRoot
 try {
   & node --env-file-if-exists=.env node_modules/tsx/dist/cli.mjs tests/reaction-e2e.ts $Mode

@@ -1,7 +1,8 @@
 import { Prisma, type ExamProblem } from '@prisma/client';
 import { prisma } from './db';
 import { digest } from './json-digest';
-import { createAuthoredProblem, nativeExamProblem, nativeProblemId, NativeProblemError } from './native-problems';
+import { createAuthoredProblem, lockNativeProblems, nativeExamProblem, nativeProblemId, NativeProblemError } from './native-problems';
+import { pruneDeletedProblemRevisions } from './native-problem-deletion';
 import type { ProblemDraft } from './problem-authoring';
 import { isPublicTestExam } from './public-test';
 import { publicTestProblemId } from './public-test-config';
@@ -57,10 +58,16 @@ export async function syncPublicTestProblem(examId: string): Promise<ExamProblem
     });
     if (!['default', 'traditional'].includes(problem.problemType)) throw new Error('系统测试需要配置编程题，请联系管理员修改测试题号');
     const data = { ...problem, scorePercent: 100, score: 100 };
-    return prisma.examProblem.upsert({
-      where: { examId_order: { examId, order: 0 } },
-      create: { examId, order: 0, ...data }, update: data,
-    });
+    return prisma.$transaction(async tx => {
+      await lockNativeProblems(tx, [source]);
+      const where = { examId_order: { examId, order: 0 } };
+      const previous = await tx.examProblem.findUnique({ where, select: { nativeRevisionId: true } });
+      const saved = await tx.examProblem.upsert({ where, create: { examId, order: 0, ...data }, update: data });
+      if (previous?.nativeRevisionId && previous.nativeRevisionId !== data.nativeRevisionId) {
+        await pruneDeletedProblemRevisions(tx, [previous.nativeRevisionId]);
+      }
+      return saved;
+    }, { isolationLevel: 'ReadCommitted' });
   })();
   const next = { key, expiresAt: Infinity, pending };
   next.pending = pending.then(saved => {

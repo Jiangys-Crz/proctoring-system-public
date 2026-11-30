@@ -24,17 +24,14 @@ async function handlePost(request: Request) {
     const body = await parseBody(request, Input, 16 * 1024);
     const result = await verifyCandidateIdentity(body);
     if (!result.ok) return fail(result.error || '信息不匹配', 400);
-    const candidate = result.candidate?.id ? await prisma.candidate.findUnique({
-      where: { id: result.candidate.id }, include: { exam: true }
-    }) : null;
-    const publicTest = !!candidate && await isPublicTestExam(candidate.examId);
-    if (candidate) {
-      const timingError = candidateLoginError(candidate.exam, candidate.startedAt, new Date(), publicTest, candidate.lateStartAllowedAt);
-      if (timingError) throw new LoginFlowError(timingError, 403);
-    }
-    const room = result.candidate?.id ? await prisma.examRoom.findFirst({
-      where: { candidates: { some: { candidateId: result.candidate.id } } }
-    }) : null;
+    const { exam, subject } = result.loginContext;
+    const publicTest = await isPublicTestExam(exam.id);
+    const timingError = candidateLoginError(exam, subject.startedAt, new Date(), publicTest, subject.lateStartAllowedAt);
+    if (timingError) throw new LoginFlowError(timingError, 403);
+    const room = await prisma.examRoom.findFirst({
+      where: { examId: exam.id, candidates: { some: { candidateId: subject.id } } },
+      select: { requireSecondCamera: true, requireFrontCamera: true, loginMode: true },
+    });
     requireRoomLoginMethod(room, 'SECOND_CAMERA_QR');
     return ok({
       candidateId: result.candidate?.id,

@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 
-export function mediaUploadIdentity(input: { examId: string; sessionId?: string; channel: string; uploadId?: string; startedAt?: string; buffer: Buffer }) {
-  const digest = createHash('sha256').update(input.buffer).digest('hex');
+type IdentityInput = { examId: string; sessionId?: string; channel: string; uploadId?: string; startedAt?: string };
+
+export function mediaUploadIdentity(input: IdentityInput & ({ buffer: Buffer } | { digest: string })) {
+  const digest = 'digest' in input ? input.digest : createHash('sha256').update(input.buffer).digest('hex');
   const identity = [input.examId, input.sessionId || 'unbound', input.channel,
     input.uploadId || `${input.startedAt ? new Date(input.startedAt).toISOString() : ''}:${digest}`];
   const id = `media_${createHash('sha256').update(JSON.stringify(identity)).digest('hex')}`;

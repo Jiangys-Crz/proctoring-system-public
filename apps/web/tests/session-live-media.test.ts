@@ -76,6 +76,36 @@ test('best-effort disconnects known peers but rejects an inventory or teardown f
   assert.equal(kicks.length, 2);
 });
 
+test('overlapping teardown calls share inventory but retain exact failure scopes', async () => {
+  let lists = 0;
+  const kicks: string[] = [];
+  const stop = createSessionLiveMediaStopper({
+    base: () => 'http://media.test:9997',
+    token: () => 'private-test-token',
+    fetch: async (input, init) => {
+      const url = new URL(String(input));
+      if (init?.method === 'POST') {
+        kicks.push(url.pathname);
+        return new Response(null, { status: url.pathname.endsWith(id(1)) ? 503 : 200 });
+      }
+      lists++;
+      if (url.pathname === '/v3/webrtc/sessions/list') return page([
+        { path: streams.screen, id: id(1) },
+        { path: streams.camera, id: id(2) },
+        { path: streams.phone, id: id(3) },
+      ]);
+      return page([], 0);
+    },
+  });
+  const result = await Promise.allSettled([stop(new Set([streams.screen])), stop(new Set([streams.camera]))]);
+  assert.deepEqual(result.map(request => request.status), ['rejected', 'fulfilled']);
+  assert.equal(lists, 5);
+  assert.deepEqual(kicks.sort(), [`/v3/webrtc/sessions/kick/${id(1)}`, `/v3/webrtc/sessions/kick/${id(2)}`]);
+  await stop(new Set([streams.phone]));
+  assert.equal(lists, 10, 'an operation entering after the scan needs a new inventory');
+  assert.equal(kicks.at(-1), `/v3/webrtc/sessions/kick/${id(3)}`);
+});
+
 test('tracking rows are cleared only for stopped channels after successful media cleanup', async () => {
   const original = globalThis.fetch;
   const secret = process.env.MEDIA_PUBLISH_SECRET;

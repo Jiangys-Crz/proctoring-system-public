@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { ArrowDown, ArrowLeft, ArrowUp, Clipboard, ExternalLink, LoaderCircle, LockOpen, Maximize, Monitor, Play, Radio, RefreshCw, RotateCcw, Square } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowUp, Clipboard, ExternalLink, LoaderCircle, LockOpen, Maximize, Monitor, Play, Radio, RefreshCw, RotateCcw, Square, Unlink } from 'lucide-react';
 import { contestDisplayChartScenes, contestDisplayScenes, contestDisplayTransitions, isContestDisplayChartScene, type ContestDisplayPresentationAssets, type ContestDisplayResponse, type ContestDisplaySavedPlan, type ContestDisplayScene, type ContestDisplaySceneProperties, type ContestDisplaySettings, type ContestDisplayStepOptions, type ContestDisplayTransition } from '@/lib/contest-display-contract';
 import { api } from './api';
 import styles from './ContestDisplayAdmin.module.css';
@@ -78,16 +78,14 @@ function FreezeForm({ data, busy, patch }: { data: ContestDisplayResponse; busy:
     event.preventDefault();
     const local = String(new FormData(event.currentTarget).get('freezeAt'));
     const value = new Date(`${local}+08:00`);
-    if (!Number.isNaN(+value)) patch({ freeze: { at: value.toISOString() } }, '已保存大屏封榜时间');
+    if (!Number.isNaN(+value)) patch({ freeze: { at: value.toISOString() } }, '已保存 XCPC 大屏封榜时间');
   }
   return <form className={styles.freezeForm} onSubmit={submit}>
-    <label className={styles.field}>大屏封榜时间（北京时间）
+    <label className={styles.field}>XCPC 大屏封榜时间（北京时间）
       <input name="freezeAt" type="datetime-local" step={1} min={beijingInput(new Date(Date.parse(startAt) + 1000).toISOString())}
         max={beijingInput(new Date(Date.parse(endAt) - 1000).toISOString())} defaultValue={beijingInput(freeze.at)} required disabled={busy} />
     </label>
-    <button className="button" type="submit" disabled={busy}>保存封榜时间</button>
-    <button className="button secondary" type="button" disabled={busy || !freeze.at}
-      onClick={() => patch({ enabled: false, freeze: { at: null } }, '已清除封榜时间并停止播放')}>清除并停止</button>
+    <button className="button" type="submit" disabled={busy}>{freeze.at ? '保存封榜时间' : '绑定 XCPC 大屏'}</button>
   </form>;
 }
 
@@ -104,7 +102,7 @@ function RevealControl({ data, busy, awaitingSnapshot, onReveal }: {
       else if (data.contest.sourceError) message = '已提交揭晓指令，赛事数据暂未同步。系统将重试。';
       else if (frozen && source === 'hydro') message = '正在重新同步 HydroOJ 外榜判题结果。若长时间未恢复，请检查外榜连接和插件版本。';
       else if (frozen) message = '已提交揭晓指令，封榜结果仍在同步。';
-      else message = '已揭晓大屏封榜结果。';
+      else message = '已揭晓 XCPC 大屏封榜结果。';
     } else {
       message = reachedFreeze ? '已到封榜时间，可以揭晓整张榜单。' : '到达封榜时间后可以手动揭晓榜单。';
     }
@@ -382,7 +380,7 @@ export function ContestDisplayAdmin({ examId, examName, historyOptions = [] }: {
           if (!response.keyActive) setPlaybackUrl('');
         }
       } catch (reason) {
-        if (!controller.signal.aborted && version === requestClock.current) setLoadError(reason instanceof Error ? reason.message : '无法读取大屏配置');
+        if (!controller.signal.aborted && version === requestClock.current) setLoadError(reason instanceof Error ? reason.message : '无法读取 XCPC 大屏配置');
       } finally {
         requestRunning = false;
       }
@@ -409,7 +407,7 @@ export function ContestDisplayAdmin({ examId, examName, historyOptions = [] }: {
       setStatus(message);
       return true;
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : '无法更新大屏');
+      setError(reason instanceof Error ? reason.message : '无法更新 XCPC 大屏');
       return false;
     } finally {
       setBusy(false);
@@ -471,17 +469,22 @@ export function ContestDisplayAdmin({ examId, examName, historyOptions = [] }: {
 
   return <div className={`grid management-page ${styles.page}`}>
     <header className={styles.header}>
-      <div><Link className={styles.back} href="/dashboard/live/displays"><ArrowLeft size={16} aria-hidden="true" />返回考试列表</Link><h1>{examName} · 大屏管理</h1></div>
+      <div><Link className={styles.back} href="/dashboard/live/displays"><ArrowLeft size={16} aria-hidden="true" />返回考试列表</Link><h1>{examName} · XCPC 大屏</h1></div>
       <div className={styles.actions}>
         <Link className="button secondary" href={`/dashboard/live/contests/${examKey}?tab=settings#team-name-template`}>设置名称模板</Link>
-        {freezeReady && <a className="button secondary" href={previewPath} target="_blank" rel="noreferrer"><ExternalLink size={16} aria-hidden="true" />打开大屏预览</a>}
+        {freezeReady && <a className="button secondary" href={previewPath} target="_blank" rel="noreferrer"><ExternalLink size={16} aria-hidden="true" />打开 XCPC 大屏预览</a>}
+        {freezeReady && <button type="button" className="button secondary" disabled={busy} onClick={() => {
+          if (window.confirm('解绑本场 XCPC 大屏？XCPC 大屏将停止播放，已发放的客户端地址将失效，场景和演示计划会保留。')) {
+            patch({ enabled: false, freeze: { at: null } }, '已解绑 XCPC 大屏');
+          }
+        }}><Unlink size={16} aria-hidden="true" />解绑 XCPC 大屏</button>}
         <button type="button" className="button secondary" onClick={() => { setError(''); setReload(value => value + 1); }} disabled={busy}><RefreshCw size={16} aria-hidden="true" />刷新数据</button>
       </div>
     </header>
     {(error || loadError) && <p className="exam-editor-error" role="alert">{error || loadError}</p>}
     {data?.contest.sourceError && <p className="exam-editor-error" role="alert">赛事数据源 · {data.contest.sourceError}</p>}
     {status && <p className={styles.info} role="status">{status}</p>}
-    {!data && !loadError && <p className={`card ${styles.wait}`} role="status"><LoaderCircle className="spin" size={17} />正在读取大屏配置</p>}
+    {!data && !loadError && <p className={`card ${styles.wait}`} role="status"><LoaderCircle className="spin" size={17} />正在读取 XCPC 大屏配置</p>}
     {data && <>
       <section className={`card ${styles.freezeCard}`} aria-labelledby="display-freeze-title">
         <h2 id="display-freeze-title">封榜与揭晓</h2>
@@ -494,7 +497,7 @@ export function ContestDisplayAdmin({ examId, examName, historyOptions = [] }: {
           <div className={styles.clientArea}>
             <div className={styles.clientCard}>
               <div className={styles.stage} ref={stage}>
-                {freezeReady ? <iframe src={previewPath} title="大屏客户端预览" allow="fullscreen" allowFullScreen /> : <div className={styles.awaiting}><Monitor size={28} aria-hidden="true" />等待设置封榜时间</div>}
+                {freezeReady ? <iframe src={previewPath} title="XCPC 大屏客户端预览" allow="fullscreen" allowFullScreen /> : <div className={styles.awaiting}><Monitor size={28} aria-hidden="true" />等待设置封榜时间</div>}
               </div>
               <p className={styles.clientMeta}><Monitor size={15} aria-hidden="true" />{statusText}</p>
             </div>
@@ -502,12 +505,12 @@ export function ContestDisplayAdmin({ examId, examName, historyOptions = [] }: {
           <div className={styles.clientActions}>
             <button className="button secondary" type="button" disabled={disabled} onClick={() => void fullscreen()}><Maximize size={16} aria-hidden="true" />全屏预览</button>
             <button className="button" type="button" disabled={disabled || (settings?.enabled && !settings.hidden)}
-              onClick={() => patch({ enabled: true, hidden: false }, '已启用大屏客户端播放')}><Play size={16} aria-hidden="true" />{settings?.enabled && settings.hidden ? '重新显示' : '启用播放'}</button>
-            <button className="button secondary" type="button" disabled={disabled || !settings?.enabled} onClick={() => patch({ enabled: false }, '已停止大屏客户端播放')}><Square size={16} aria-hidden="true" />停止播放</button>
+              onClick={() => patch({ enabled: true, hidden: false }, '已启用 XCPC 大屏客户端播放')}><Play size={16} aria-hidden="true" />{settings?.enabled && settings.hidden ? '重新显示' : '启用播放'}</button>
+            <button className="button secondary" type="button" disabled={disabled || !settings?.enabled} onClick={() => patch({ enabled: false }, '已停止 XCPC 大屏客户端播放')}><Square size={16} aria-hidden="true" />停止播放</button>
             <button className="button secondary" type="button" disabled={disabled || settings?.hidden}
               onClick={() => patch({ enabled: true, hidden: true }, '客户端已切换为黑屏')}>黑屏</button>
             <button className="button secondary" type="button" disabled={disabled}
-              onClick={() => patch({ restartClock: true }, '已同步所有大屏的场景计时')}><RotateCcw size={15} aria-hidden />重置场景计时</button>
+              onClick={() => patch({ restartClock: true }, '已同步所有 XCPC 大屏客户端的场景计时')}><RotateCcw size={15} aria-hidden />重置场景计时</button>
           </div>
           <div className={styles.linkPanel}>
             <h3>客户端地址</h3>
@@ -516,7 +519,7 @@ export function ContestDisplayAdmin({ examId, examName, historyOptions = [] }: {
               <button type="button" className="button secondary" disabled={busy || !data.keyActive} onClick={() => manageAccess('DELETE')}>撤销地址</button>
             </div>
             {showPlaybackUrl && <div className={styles.address}>
-              <input id="contest-display-playback-url" aria-label="大屏客户端地址" readOnly type="text" value={playbackUrl} onFocus={event => event.currentTarget.select()} />
+              <input id="contest-display-playback-url" aria-label="XCPC 大屏客户端地址" readOnly type="text" value={playbackUrl} onFocus={event => event.currentTarget.select()} />
               <button type="button" className="button secondary" onClick={() => void copyPlaybackUrl()}><Clipboard size={16} aria-hidden="true" />复制地址</button>
             </div>}
             <p className={styles.info}>在大屏电脑用浏览器打开客户端地址，点击画面进入全屏。</p>

@@ -28,7 +28,9 @@ async function withStore(changes: Row, operation: (store: Row) => Promise<void>)
     session.candidateId === where.candidateId && (!where.status || session.status !== where.status.not)).length;
   const sessionWithRelations = () => store.sessions[0] ? { ...store.sessions[0], candidate: store.candidate, exam } : null;
   const tx = {
-    $queryRaw: async () => [],
+    $queryRaw: async (query: TemplateStringsArray) => query.join('').includes('AS publicTest')
+      ? [{ publicTest: 1n, requireFrontCamera: null, requireSecondCamera: null }]
+      : [],
     systemSetting: { findUnique: async () => ({ value: { examId: 'exam' } }) },
     candidate: {
       findUnique: async () => store.candidate,

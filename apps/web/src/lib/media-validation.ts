@@ -13,8 +13,15 @@ import { processMedia } from './media-processing';
 
 const run = promisify(execFile);
 /** Decode actual pixels/frames; neither the filename nor client MIME is evidence. */
-export async function validateMedia(buffer: Buffer, channel: string, contentType: string, options: { memoryOnly?: boolean } = {}) {
-  return processMedia(() => decodeMedia(buffer, channel, contentType, options));
+export async function validateMedia(buffer: Buffer, channel: string, contentType: string, options: { memoryOnly?: boolean; signal?: AbortSignal } = {}) {
+  return processMedia(() => decodeMedia(buffer, channel, contentType, options), options.signal);
+}
+
+/** The uploaded bytes have already been spooled. Validate directly from the
+ * seekable file without holding a buffer or writing a second validation copy. */
+export async function validateVideoFile(file: string, prefix: Buffer, channel: string, signal: AbortSignal) {
+  const container = videoContainer(prefix);
+  return processMedia(() => probeVideo(file, container, channel, false, signal), signal);
 }
 
 async function decodeMedia(buffer: Buffer, channel: string, contentType: string, options: { memoryOnly?: boolean }) {
@@ -31,9 +38,7 @@ async function decodeMedia(buffer: Buffer, channel: string, contentType: string,
       return { buffer: clean, contentType: 'image/jpeg', extension: '.jpg', duration: null };
     } catch { throw new UploadSecurityError('照片内容无效，请上传真实的 JPG、PNG 或 WebP 照片'); }
   }
-  const webm = buffer.subarray(0, 4).equals(Buffer.from([26, 69, 223, 163]));
-  const mp4 = buffer.toString('ascii', 4, 8) === 'ftyp';
-  if (!webm && !mp4) throw new UploadSecurityError('视频格式无效，请上传 WebM 或 MP4/MOV');
+  const container = videoContainer(buffer);
   // The complete upload already resides in memory. Random-access loopback input
   // avoids writing and reading a second copy of every recording before saving it.
   const memoryOnly = options.memoryOnly !== false;
@@ -42,12 +47,28 @@ async function decodeMedia(buffer: Buffer, channel: string, contentType: string,
   const file = memory?.url || path.join(directory!, 'input.media');
   try {
     if (directory) await writeFile(file, buffer, { mode: 0o600 });
+    return { buffer, ...await probeVideo(file, container, channel, !!memory) };
+  } finally {
+    if (memory) await memory.close();
+    if (directory) await rm(directory, { recursive: true, force: true });
+  }
+}
+
+function videoContainer(prefix: Buffer) {
+  if (prefix.subarray(0, 4).equals(Buffer.from([26, 69, 223, 163]))) return 'matroska';
+  if (prefix.toString('ascii', 4, 8) === 'ftyp') return 'mov';
+  throw new UploadSecurityError('视频格式无效，请上传 WebM 或 MP4/MOV');
+}
+
+async function probeVideo(file: string, container: 'matroska' | 'mov', channel: string, memory: boolean, signal?: AbortSignal) {
+  if (signal?.aborted) throw new UploadSecurityError('上传已取消，请重试', 408);
+  try {
     const { stdout } = await run(process.env.FFPROBE_PATH || ffprobe.path, [
       '-v', 'error', '-threads', '1', '-max_alloc', '67108864', '-protocol_whitelist', memory ? 'http,tcp' : 'file', ...(memory ? ['-http_proxy', ''] : []),
-      '-f', webm ? 'matroska' : 'mov', ...(mp4 ? ['-enable_drefs', '0', '-use_absolute_path', '0'] : []), '-select_streams', 'v:0',
+      '-f', container, ...(container === 'mov' ? ['-enable_drefs', '0', '-use_absolute_path', '0'] : []), '-select_streams', 'v:0',
       '-show_frames', '-show_entries', 'frame=best_effort_timestamp_time,duration_time,pkt_duration_time,width,height:format=format_name,duration',
       '-of', 'json', file
-    ], { timeout: 30_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+    ], { timeout: 30_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true, signal });
     const result = JSON.parse(stdout) as { frames?: { width?: number; height?: number; best_effort_timestamp_time?: string; duration_time?: string; pkt_duration_time?: string }[]; format?: { format_name?: string; duration?: string } };
     const frames = result.frames || [];
     if (frames.length < 2 || !frames.every(frame => (frame.width || 0) >= 16 && (frame.height || 0) >= 16 && (frame.width || 0) * (frame.height || 0) <= 24_000_000)) throw new Error();
@@ -65,13 +86,11 @@ async function decodeMedia(buffer: Buffer, channel: string, contentType: string,
     const format = result.format?.format_name || '';
     const extension = /webm|matroska/.test(format) ? '.webm' : /mov|mp4/.test(format) ? '.mp4' : '';
     if (!extension) throw new Error();
-    return { buffer, duration, extension, contentType: extension === '.webm' ? 'video/webm' : 'video/mp4' };
+    return { duration, extension, contentType: extension === '.webm' ? 'video/webm' : 'video/mp4' };
   } catch (error) {
+    if (signal?.aborted) throw new UploadSecurityError('上传已取消，请重试', 408);
     if (error instanceof UploadSecurityError) throw error;
     throw new UploadSecurityError('视频内容无效或无法解码，请重新录制');
-  } finally {
-    if (memory) await memory.close();
-    if (directory) await rm(directory, { recursive: true, force: true });
   }
 }
 

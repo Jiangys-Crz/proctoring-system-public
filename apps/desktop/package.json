@@ -1,6 +1,6 @@
 {
   "name": "@cwnupaa/proctor-desktop",
-  "version": "2.0.7",
+  "version": "2.0.8",
   "private": true,
   "main": "dist/main/bootstrap.js",
   "scripts": {
@@ -13,9 +13,6 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "dist:mac:arm64": "node scripts/package-release.mjs mac unified arm64",
     "dist:mac:x64": "node scripts/package-release.mjs mac unified x64",
-    "dist:mac:intranet": "node scripts/package-release.mjs mac unified all",
-    "dist:mac:intranet:arm64": "node scripts/package-release.mjs mac unified arm64",
-    "dist:win:intranet": "node scripts/package-release.mjs win unified",
     "test:stream-quality": "electron scripts/test-stream-quality-runtime.cjs",
     "test:submit": "tsc -p tsconfig.json && node --test tests/novajudge-submit.test.cjs",
     "prepare:windows-prerequisites": "node scripts/prepare-windows-prerequisites.mjs",
@@ -90,7 +87,7 @@
       "artifactName": "proctor-${version}-windows-setup.${ext}"
     },
     "nsis": {
-      "include": "build/windows-prerequisites.nsh",
+      "include": "build/windows-installer.nsh",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "perMachine": true,

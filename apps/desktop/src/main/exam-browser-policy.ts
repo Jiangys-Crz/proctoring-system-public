@@ -48,10 +48,22 @@ export function examBrowserExternalLink(raw: string, judgeOrigin: string, policy
 }
 
 export function examBrowserExternalRequest(raw: string, source: string, judgeOrigin: string, type: string, method: string, policy: ExamBrowserPolicy) {
+  if (!['GET', 'HEAD'].includes(method)) return false;
   const url = networkUrl(raw);
-  if (!url || url.origin === judgeOrigin || !['GET', 'HEAD'].includes(method) || matches(url, policy.blockedUrls)) return false;
-  if (type === 'mainFrame' || type === 'subFrame') return matches(url, policy.allowedExternalUrls);
+  if (url && (url.origin === judgeOrigin || matches(url, policy.blockedUrls))) return false;
+  if (type === 'mainFrame' || type === 'subFrame') return Boolean(url && matches(url, policy.allowedExternalUrls));
   const from = networkUrl(source);
-  if (!from || !matches(from, policy.allowedExternalUrls) || matches(from, policy.blockedUrls)) return false;
-  return url.origin === from.origin && ['script', 'stylesheet', 'font', 'image', 'media', 'xhr', 'other'].includes(type);
+  if (!from || !examBrowserExternalLink(from.href, judgeOrigin, policy)) return false;
+  if (!url) return type === 'other' && examBrowserExternalDownload(raw, from.href, judgeOrigin, policy);
+  return ['script', 'stylesheet', 'font', 'image', 'media', 'xhr', 'object', 'other'].includes(type)
+    && (url.origin === from.origin || matches(url, policy.allowedExternalUrls));
+}
+
+export function examBrowserExternalDownload(raw: string, source: string, judgeOrigin: string, policy: ExamBrowserPolicy) {
+  if (examBrowserExternalLink(raw, judgeOrigin, policy)) return true;
+  if (!examBrowserExternalLink(source, judgeOrigin, policy)) return false;
+  try {
+    const target = new URL(raw);
+    return target.protocol === 'blob:' && target.origin === new URL(source).origin;
+  } catch { return false; }
 }

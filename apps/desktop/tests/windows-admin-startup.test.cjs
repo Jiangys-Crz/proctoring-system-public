@@ -39,6 +39,14 @@ test('closing an authorization prompt or a failed token check never bypasses adm
   }
 });
 
+test('a relaunch still holding a standard token stops with a diagnostic instead of asking for elevation again', async () => {
+  const prompts = [];
+  assert.equal(await ensureWindowsAdministrator(runtime(), { showMessageBox: async options => { prompts.push(options); return { response: 0 }; } }, {
+    status: async () => 'standard', elevatedRelaunch: true, relaunch: async () => assert.fail('do not repeat the elevation loop'),
+  }), false);
+  assert.match(prompts[0].title, /授权未生效/);
+});
+
 test('missing elevation helpers report a visible error and offer retry or exit', async () => {
   const prompts = [];
   assert.equal(await ensureWindowsAdministrator(runtime(), { showMessageBox: async options => { prompts.push(options); return { response: prompts.length === 1 ? 0 : 1 }; } }, {

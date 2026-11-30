@@ -26,24 +26,46 @@ export function ExternalBoardSettings({ examId, hydroBrowser = false }: { examId
   useEffect(() => {
     const controller = new AbortController();
     let fetching = false;
+    let validator: string | null = null;
     const load = async () => {
-      if (fetching || saving.current) return;
+      if (fetching || saving.current || document.hidden) return;
       fetching = true;
       const version = revision.current;
+      const request = new AbortController();
+      const abort = () => request.abort();
+      controller.signal.addEventListener('abort', abort, { once: true });
+      const timeout = setTimeout(abort, 20_000);
       try {
-        const next = await api<State>(endpoint, { signal: controller.signal, cache: 'no-store' });
+        const response = await fetch(endpoint, { cache: 'no-store',
+          signal: request.signal,
+          ...(validator && { headers: { 'if-none-match': validator } }),
+        });
+        if (response.status === 304) return;
+        const result = await response.json().catch(() => null) as { ok: true; data: State } | { ok: false; message?: string } | null;
         if (controller.signal.aborted || version !== revision.current) return;
+        if (!response.ok || !result?.ok) throw new Error(result?.ok === false ? result.message || '外榜配置加载失败' : '外榜配置加载失败');
+        const next = result.data;
+        validator = response.headers.get('etag');
         setState(next);
         setMessage('');
         if (!dirty.current) setConfig(draftOf(next));
         setLoading(false);
       } catch (cause) {
         if (!controller.signal.aborted && version === revision.current) { setError(cause instanceof Error ? cause.message : '外榜配置加载失败'); setLoading(false); }
-      } finally { fetching = false; }
+      } finally {
+        clearTimeout(timeout);
+        controller.signal.removeEventListener('abort', abort);
+        fetching = false;
+      }
     };
     void load();
     const timer = setInterval(() => { void load(); }, 5_000);
-    return () => { controller.abort(); clearInterval(timer); };
+    document.addEventListener('visibilitychange', load);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', load);
+    };
   }, [endpoint, reload]);
 
   function edit(patch: Partial<Config>) {
@@ -76,7 +98,7 @@ export function ExternalBoardSettings({ examId, hydroBrowser = false }: { examId
 
   return <section className="card grid exam-settings-card">
     <div className="table-toolbar"><div><h2 style={{ margin: 0 }}>外榜推送</h2><p className="muted">比赛进行中也可调整。开关立即生效，配置在这里独立保存。</p></div><button className="button secondary" disabled={busy} onClick={() => { setError(''); setReload(value => value + 1); }}><RefreshCw size={17} />刷新状态</button></div>
-    {hydroBrowser ? <p className="muted">从 Hydro 原生比赛同步题目和监考名单内的提交，重判后自动更新。读取使用本场考试填写的 HydroOJ 监考插件 API-Key；未填写时使用与系统评测服务同站点的 Key。下方填写官网的推送密钥。官网比赛账号须与监考考号一致，封榜规则请在官网比赛中配置。</p> : null}
+    {hydroBrowser ? <p className="muted">从对应 HydroOJ 浏览器比赛读取题目和监考名单内的提交，重判后自动更新。读取使用本场考试的 HydroOJ 监考插件 API-Key，下方填写官网的推送密钥。官网比赛账号须与监考考号一致，封榜规则请在官网比赛中配置。</p> : null}
     {error ? <div className="exam-editor-error" role="alert">{error}</div> : null}
     <form ref={form} className="form" onSubmit={event => { event.preventDefault(); void save(); }}>
       <fieldset disabled={loading || busy || !state} style={{ border: 0, padding: 0, margin: 0 }} className="form">

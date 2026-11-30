@@ -76,7 +76,7 @@ async function fixture(owner: Actor, label: string, school: string) {
   const exam = await prisma.exam.create({ data: {
     examCode: String(randomInt(1_000_000_000, 10_000_000_000)), name: `System branding TEST ${label}`, startAt: new Date(),
     latestStartAt: new Date(Date.now() + 3600000), endAt: new Date(Date.now() + 3600000), durationMinutes: 60, platform: 'NOVAJUDGE',
-    platformBaseUrl: 'http://127.0.0.1:3001', platformContestId: 'branding-test-no-feed', contestType: 'TEAM', rules: 'Synthetic TEST badge render only', createdById: owner.id
+    platformBaseUrl: 'http://127.0.0.1:3001', platformContestId: 'branding-test-no-feed', contestType: 'TEAM', rules: 'Synthetic TEST badge render only', createdById: owner.id, administrators: { create: { userId: owner.id } }
   } }); createdExams.push(exam.id);
   const teamId = 'branding_' + label;
   const candidate = await prisma.candidate.create({ data: { examId: exam.id, examNumber: teamId, name: '组织徽章 TEST 队伍', teamName: '组织徽章 TEST 队伍', school, password: randomBytes(32).toString('hex'), seatNo: '1' } });

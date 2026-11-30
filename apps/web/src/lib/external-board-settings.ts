@@ -56,7 +56,7 @@ export async function saveExternalBoardSettings(examId: string, input: ExternalB
     appendExternalBoardLog({ examId, status: 'INFO', message: saved.logMessage,
       baseUrl: saved.exam.externalBoardBaseUrl, eventId: saved.exam.externalBoardEventId });
     cancelExternalBoardPush(examId);
-    if (saved.exam.externalBoardEnabled) requestExternalBoardPush();
+    if (saved.exam.externalBoardEnabled) requestExternalBoardPush(examId);
   }
   return saved.exam;
 }

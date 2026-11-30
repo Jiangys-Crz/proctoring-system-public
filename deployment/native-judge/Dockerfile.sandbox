@@ -1,4 +1,4 @@
-FROM node:24-bookworm-slim
+FROM node:24-trixie-slim
 ARG TARGETARCH
 ARG GO_JUDGE_VERSION=1.14.0
 ARG DEBIAN_MIRROR=https://deb.debian.org/debian
@@ -10,7 +10,8 @@ RUN mkdir -p /etc/ssl/certs \
       -e "s#https?://deb\.debian\.org/debian/?([[:space:]]|$)#${DEBIAN_MIRROR%/}\\1#g" \
       /etc/apt/sources.list.d/debian.sources \
     && apt-get -o Acquire::Retries=4 -o APT::Update::Error-Mode=any update \
-    && apt-get -o Acquire::Retries=4 install -y --no-install-recommends ca-certificates curl gcc g++ python3 fp-compiler openjdk-17-jdk-headless rustc golang-go unzip \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
+      ca-certificates curl clang-19 g++-14 libc6-dev pypy3 openjdk-21-jdk-headless unzip \
     && rm -rf /var/lib/apt/lists/* \
     && case "$TARGETARCH" in \
       amd64) sum=b49c711f22dfce6c2d3620ff71eb9bc284de5d474ffe73b286b7ede64d72c634 ;; \
@@ -21,8 +22,10 @@ RUN mkdir -p /etc/ssl/certs \
       "https://github.com/criyle/go-judge/releases/download/v${GO_JUDGE_VERSION}/go-judge_${GO_JUDGE_VERSION}_linux_${TARGETARCH}" -o /usr/local/bin/go-judge \
     && echo "${sum}  /usr/local/bin/go-judge" | sha256sum --check \
     && chmod 0755 /usr/local/bin/go-judge
-RUN apt-get -o Acquire::Retries=4 -o APT::Update::Error-Mode=any update \
-    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=4 install -y --no-install-recommends pypy3 \
-    && rm -rf /var/lib/apt/lists/*
-ENTRYPOINT ["/usr/local/bin/go-judge"]
-CMD ["-http-addr=0.0.0.0:5050","-no-fallback","-parallelism=1","-src-prefix=/judge-data,/dev/null","-file-timeout=10m","-output-limit=8m","-copy-out-limit=16m"]
+# The execution root mounts /usr read-only. Keep the JDK configuration inside it.
+RUN jdk_home=$(dirname "$(dirname "$(readlink -f /usr/bin/javac)")") \
+    && find "$jdk_home" -type l \( -lname '/etc/java-21-openjdk/*' -o -lname '/etc/ssl/certs/java/cacerts' \) \
+      -exec sh -ec 'for link do cp -aLT --remove-destination "$(readlink "$link")" "$link"; done' sh {} +
+COPY deployment/native-judge/sandbox-entrypoint.sh /usr/local/bin/proctor-judge-sandbox
+ENTRYPOINT ["/bin/sh","/usr/local/bin/proctor-judge-sandbox"]
+CMD ["-http-addr=0.0.0.0:5050","-no-fallback","-src-prefix=/judge-data,/dev/null","-file-timeout=10m","-output-limit=8m","-copy-out-limit=16m"]

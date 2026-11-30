@@ -166,14 +166,17 @@ test('initial contest uses the same team scope and optional summary projection',
 });
 
 test('submit response and persisted attribution always belong to the authenticated account', async t => {
-  setup(t, () => ({ ...session, exam: { ...exam, contestRule: 'OI', problems: [{ ...problem, problemType: 'objective' }] } }));
-  replace(t, prisma.contestSubmission, 'create', async ({ data: row }: any) => {
+  const objective = { ...problem, problemType: 'objective', nativeRevisionId: 'objective-revision', sourceDeleted: false };
+  const bound = { ...session, exam: { ...exam, contestRule: 'OI', problems: [objective] } };
+  setup(t, () => bound);
+  replace(t, prisma.contestSubmission, 'create', async ({ data: row, select }: any) => {
     assert.equal(row.candidateId, 'owner'); assert.equal(row.examId, 'exam');
     assert.equal(row.actorKey, `${exam.examCode}:${candidate.examNumber}`);
-    return { ...record('owner'), ...row };
+    assert.equal(select.code, undefined, 'the acknowledgement should reuse the submitted source');
+    assert.equal(row.code, '{"answer":"A"}');
+    const { code: _code, testCases: _testCases, subtasks: _subtasks, ...summary } = { ...record('owner'), ...row };
+    return summary;
   });
-  const objective = { ...problem, problemType: 'objective' };
-  const bound = { ...session, exam: { ...exam, contestRule: 'OI', problems: [objective] } };
   replace(t, prisma.examProblem, 'findMany', async () => [objective]);
   replace(t, prisma, '$transaction', async (work: any) => work({ $queryRaw: async () => [], clientSession: { findUnique: async () => bound }, examProblem: { findFirst: async () => objective }, contestSubmission: { create: prisma.contestSubmission.create } }));
   const response = await submit(request({ pid: 1, lang: '_', code: '{"answer":"A"}', candidateId: 'mate', actorKey: 'mate' }));

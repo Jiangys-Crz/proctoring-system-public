@@ -65,7 +65,8 @@ async function fixture() {
     const old = JSON.parse(await fs.readFile(fixturePath, 'utf8'));
     const exam = await prisma.exam.findUnique({ where: { id: old.examId } });
     if (exam?.name === 'Reaction E2E local acceptance' && exam.platformContestId === String(nova.contestId)) {
-      await prisma.exam.update({ where: { id: exam.id }, data: { startAt: contestStart, endAt: contestEnd, durationMinutes, platformBaseUrl: nova.base } });
+      await prisma.exam.update({ where: { id: exam.id }, data: { startAt: contestStart, endAt: contestEnd, durationMinutes, platformBaseUrl: nova.base,
+        saveFullRecording: false, saveIncidentRecording: false } });
       const admin = await prisma.user.findUniqueOrThrow({ where: { id: old.adminId } });
       assert(admin.username?.startsWith('reaction-e2e-'), 'Fixture administrator must be test-owned');
       if (!await bcrypt.compare(digestPasswordForStorage(old.adminPassword), admin.passwordHash || '')) await prisma.user.update({ where: { id: admin.id }, data: { passwordHash: await bcrypt.hash(digestPasswordForStorage(old.adminPassword), 12) } });
@@ -126,10 +127,17 @@ async function main() {
   await context.addCookies([{ name: 'cwnupaa_proctor_session', value: f.adminToken, url: base, httpOnly: true, sameSite: 'Lax' }]);
   await context.route(base + '/__reaction_e2e', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<!doctype html><html><meta charset="utf-8"><body style="margin:20px;background:#0b1220;color:white"><h1>Reaction E2E - SIMULATED MEDIA</h1></body></html>' }));
   publisher = await context.newPage(); await publisher.goto(base + '/__reaction_e2e');
-  await publisher.addScriptTag({ path: path.resolve('../desktop/src/renderer/recording-controller.js') });
+  await publisher.addScriptTag({ path: path.resolve('../../packages/shared/src/webrtc-codecs.js') });
   await publisher.addScriptTag({ path: path.resolve('tests/reaction-e2e-browser.js') });
-  const connection = await publisher.evaluate((input: any) => (globalThis as any).startReactionPublisher(input), { examId: f.examId, candidateId: f.candidateId, sessionId: f.sessionId, clientToken: f.clientToken });
-  report.clock = connection.clock; check('Two authenticated WHIP publishers', connection.channels);
+  const publicationStartedAt = new Date();
+  await publisher.evaluate((input: any) => (globalThis as any).startReactionPublisher(input), { sessionId: f.sessionId, clientToken: f.clientToken, examNumber: f.nova.teamUsername });
+  type PublishStats = { channel: string; connectionState: string; codec?: string; framesEncoded: number };
+  const publishers = await waitFor(async () => {
+    const stats = await publisher.evaluate('reactionE2E.publisherStats()') as PublishStats[];
+    return stats.every(row => row.connectionState === 'connected' && row.framesEncoded > 5 && row.codec) ? stats : false;
+  }, 20000, 'recordable WHIP video');
+  assert(publishers.every(row => /^video\/(h264|vp9|av1)$/i.test(row.codec!)), 'MediaMTX sources must use a recordable codec');
+  check('Two authenticated WHIP publishers using recordable video', publishers);
   heartbeatCapture = { screenOk: true, desktopCameraOk: true };
   const viewer = await context.newPage(); await viewer.goto(base + '/__reaction_e2e');
   await viewer.addScriptTag({ path: path.resolve('tests/reaction-e2e-browser.js') });
@@ -137,21 +145,47 @@ async function main() {
   const stats = await waitFor(async () => { const values = await viewer.evaluate<any[]>('reactionE2E.readerStats()'); return values.every((v: any) => v.framesDecoded > 5 && v.width > 16) ? values : false; }, 60000, 'WHEP frames');
   check('Camera and Desktop WHEP decoded', stats);
   await viewer.screenshot({ path: path.join(output, 'whep-simulated.png') });
+  const syntheticChannels = ['DESKTOP_SCREEN', 'DESKTOP_CAMERA'] as const;
+  const recordedWhere = {
+    examId: f.examId, candidateId: f.candidateId, sessionId: f.sessionId, reactionCache: true,
+    liveRecordingExpiresAt: { not: null }, startedAt: { gte: publicationStartedAt }, channel: { in: [...syntheticChannels] },
+  };
+  const recordedSegments = () => prisma.mediaSegment.findMany({
+    where: recordedWhere,
+    orderBy: [{ startedAt: 'asc' }, { id: 'asc' }],
+    select: { id: true, channel: true, startedAt: true, endedAt: true, receivedAt: true, deletedAt: true,
+      liveRecordingExpiresAt: true, durationSeconds: true, byteSize: true, objectPath: true, fullRecording: true, incidentRecording: true },
+  });
+  const firstSegments = await waitFor(async () => {
+    const rows = await recordedSegments();
+    return syntheticChannels.every(channel => rows.some(row => row.channel === channel)) ? rows : false;
+  }, 45000, 'server MP4 recordings in MediaSegment (check the shared MediaMTX spool and LIVE_RECORDING_DIR)');
+  assert(firstSegments.every(segment => /^stream_[a-f0-9]{64}$/.test(segment.id) && segment.objectPath.endsWith(`/${segment.id}.mp4`)
+    && segment.byteSize > 0 && Number(segment.durationSeconds) > 0 && segment.endedAt && segment.endedAt > segment.startedAt
+    && segment.liveRecordingExpiresAt?.getTime() === segment.endedAt.getTime() + 15 * 24 * 60 * 60_000
+    && !segment.fullRecording && !segment.incidentRecording), 'Expected native MP4 rows with server retention metadata');
+  const describeSegments = (rows: Awaited<ReturnType<typeof recordedSegments>>) => rows.map(({ objectPath: _objectPath, ...row }) => row);
+  check('MediaMTX server saved both WHIP feeds as Reaction cache MP4s', describeSegments(firstSegments));
   if (mode === 'publish') {
     await delay(Number(process.env.REACTION_E2E_PUBLISH_SECONDS || 120) * 1000);
-    report.uploads = await publisher.evaluate('reactionE2E.uploads'); report.publisherErrors = await publisher.evaluate('reactionE2E.errors'); return;
+    report.serverSegments = describeSegments(await recordedSegments());
+    report.finishedAt = new Date().toISOString(); report.passed = true; return;
   }
-  console.log(mode === 'edge' ? 'Preparing live source segments for interruption/reconnect checks.' : 'Warming 60 second rolling cache (95 seconds for independent segment upload and cleanup).');
-  await delay(mode === 'edge' ? 15000 : 95000);
-  const snapshotAt = new Date();
-  const deleted = await prisma.mediaSegment.count({ where: { examId: f.examId, sessionId: f.sessionId, reactionCache: true, deletedAt: { not: null } } });
-  const active = await prisma.mediaSegment.findMany({ where: { examId: f.examId, sessionId: f.sessionId, reactionCache: true, deletedAt: null, reactionSegments: { none: {} } }, orderBy: { startedAt: 'asc' } });
-  const protectedSegments = await prisma.mediaSegment.count({ where: { examId: f.examId, reactionCache: true, deletedAt: null, reactionSegments: { some: {} } } });
   if (mode !== 'edge') {
-    assert(deleted >= 2, 'Expired ordinary cache must be deleted');
-    assert(active.length >= 10, 'Both channels must retain a recoverable window');
-    assert(active.every(segment => segment.endedAt && segment.endedAt.getTime() >= snapshotAt.getTime() - 64000), 'Unreferenced cache must expire beyond 60 seconds plus the 4 second scheduling allowance');
-    check('60 second cache expiry', { snapshotAt, currentSessionDeletedSegments: deleted, ordinarySegments: active.length, ordinaryOldestStartedAt: active[0]?.startedAt, ordinaryOldestEndedAt: active[0]?.endedAt, protectedSegments });
+    console.log('Warming the 60-second server Reaction cache and observing its first cleanup.');
+    const active = await waitFor(async () => {
+      const rows = await recordedSegments();
+      if (!syntheticChannels.every(channel => rows.some(row => row.channel === channel && row.deletedAt))) return false;
+      return rows.filter(row => !row.deletedAt);
+    }, 90000, 'rolling cache cleanup on both server-recorded channels');
+    const snapshotAt = new Date();
+    for (const channel of syntheticChannels) {
+      const rows = active.filter(row => row.channel === channel);
+      assert(rows.length >= 2 && rows.at(-1)!.endedAt!.getTime() >= +snapshotAt - 25000, 'Both server feeds must retain recent playable segments');
+    }
+    assert(active.every(segment => Math.max(+segment.endedAt!, +segment.receivedAt) >= +snapshotAt - 64000),
+      'Unreferenced cache past both capture and import grace should expire within the scheduling allowance');
+    check('60-second server cache expiry', { snapshotAt, activeSegments: describeSegments(active) });
   }
   const initialCount = await prisma.reaction.count({ where: { examId: f.examId } });
   feedAbort = new AbortController();
@@ -182,6 +216,7 @@ async function main() {
     await delay(3000);
     assert.equal(await prisma.reaction.count({ where: { examId: f.examId } }), initialCount);
     check('Actual CCS reconnect does not duplicate historical reactions', { initialCount, transitions });
+    const interruptedAt = new Date();
     await publisher.evaluate("reactionE2E.stopChannel('DESKTOP_CAMERA')");
     heartbeatCapture.desktopCameraOk = false;
     await delay(4000);
@@ -190,11 +225,14 @@ async function main() {
       const row = await prisma.reaction.findUnique({ where: { examId_submissionId: { examId: f.examId, submissionId: submission.id } } });
       return row?.finalizedAt ? row : false;
     }, 180000, 'real interrupted-source reaction');
-    assert(['PARTIAL', 'MISSING'].includes(partial.status), 'Interrupted camera cannot be COMPLETE: ' + partial.status);
-    assert.equal(partial.verdict, 'WA'); assert(partial.error); assert(partial.desktopPath);
-    const queued = await api(endpoint + '/generate', { method: 'POST', body: JSON.stringify({ reactionIds: [partial.id] }) }); assert.equal(queued.queued, 0);
+    assert.equal(partial.status, 'PARTIAL', 'Desktop footage remains available while the camera is disconnected');
+    assert.equal(partial.verdict, 'WA'); assert(partial.error); assert(partial.desktopPath); assert.equal(partial.cameraPath, null);
+    const segments = await recordedSegments();
+    assert(segments.some(segment => segment.channel === 'DESKTOP_SCREEN' && segment.startedAt > interruptedAt));
+    assert(!segments.some(segment => segment.channel === 'DESKTOP_CAMERA' && segment.startedAt > interruptedAt), 'Camera recording must stop at disconnection');
+    const queued = await api(endpoint + '/generate', { method: 'POST', body: JSON.stringify({ reactionIds: [partial.id] }) }); assert.equal(queued.queued, 1);
     check('Real camera interruption returns explicit incomplete status', { submissionId: submission.id, verdict: partial.verdict, status: partial.status, error: partial.error, desktopSaved: Boolean(partial.desktopPath), generatorQueued: queued.queued });
-    report.uploads = await publisher.evaluate('reactionE2E.uploads');
+    report.serverSegments = describeSegments(segments);
     report.finishedAt = new Date().toISOString(); report.passed = true; return;
   }
   const submissions = [await submit('AC'), await submit('WA')]; report.submissions = submissions;
@@ -217,8 +255,10 @@ async function main() {
   const links = await prisma.reactionSegment.findMany({ where: { reactionId: { in: reactions.map(r => r.id) } } });
   const shared = links.filter((link, index) => links.findIndex(other => other.segmentId === link.segmentId) !== index).length;
   assert(shared > 0); check('Overlapping submissions share source segments', { shared });
-  report.uploads = await publisher.evaluate('reactionE2E.uploads'); report.publisherErrors = await publisher.evaluate('reactionE2E.errors');
-  assert.equal(report.publisherErrors.length, 0, JSON.stringify(report.publisherErrors));
+  const segments = await recordedSegments();
+  const serverIds = new Set(segments.map(segment => segment.id));
+  assert(links.every(link => serverIds.has(link.segmentId)), 'Both Reactions must reference this run’s server-recorded WHIP segments');
+  report.serverSegments = describeSegments(segments);
   assert(!report.heartbeatError, report.heartbeatError);
   await publisher.evaluate('reactionE2E.stop()'); publisher = undefined; await viewer.evaluate('reactionE2E.closeReaders()');
   heartbeatCapture = { screenOk: false, desktopCameraOk: false };
@@ -261,7 +301,7 @@ try { await main(); } catch (error) { report.passed = false; report.error = reda
 finally {
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   feedAbort?.abort(); await feedTask?.catch(() => {});
-  if (publisher) { report.publisherErrors = await publisher.evaluate('reactionE2E.errors').catch(() => []); await publisher.evaluate('reactionE2E.stop?.()').catch(() => {}); }
+  if (publisher) await publisher.evaluate('reactionE2E.stop?.()').catch(() => {});
   await browser?.close(); await prisma.$disconnect();
   await fs.mkdir(output, { recursive: true });
   await fs.writeFile(path.join(output, 'report.json'), redact(JSON.stringify(report, null, 2)));

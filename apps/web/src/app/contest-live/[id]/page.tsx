@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import { ContestLiveBrowser } from '@/contest-live-overlay/ContestLiveBrowser';
 
 export const metadata: Metadata = {
-  title: 'ICPC Live',
+  title: 'XCPC Live',
   referrer: 'no-referrer',
   robots: { index: false, follow: false },
 };

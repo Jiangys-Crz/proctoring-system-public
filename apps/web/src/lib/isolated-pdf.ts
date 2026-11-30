@@ -17,13 +17,19 @@ export async function pdfChromePath() {
 }
 
 /** Untrusted statements never receive a file origin, JavaScript, network access or server environment secrets. */
-export async function renderIsolatedPdf(html: string, pdfPath: string, executablePath?: string) {
+export async function renderIsolatedPdf(html: string, pdfPath: string, executablePath?: string, signal?: AbortSignal) {
   if (process.platform === 'linux' && process.getuid?.() === 0) {
     throw new Error('PDF 浏览器需要在专用非 root 用户和启用沙箱的环境运行，请使用项目提供的容器配置');
   }
+  signal?.throwIfAborted();
   const temporary = await mkdtemp(join(tmpdir(), 'proctor-pdf-browser-'));
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+  let closing: Promise<void> | undefined;
+  const closeBrowser = () => browser ? closing ??= browser.close().catch(() => {}) : undefined;
+  const abort = () => { void closeBrowser(); };
+  signal?.addEventListener('abort', abort, { once: true });
   try {
+    signal?.throwIfAborted();
     // Do not inherit database passwords, signing secrets or application tokens into the renderer process.
     browser = await chromium.launch({
       executablePath: executablePath || await pdfChromePath(),
@@ -34,6 +40,7 @@ export async function renderIsolatedPdf(html: string, pdfPath: string, executabl
         LANG: process.env.LANG || 'C.UTF-8', TZ: 'Asia/Shanghai',
       },
     });
+    signal?.throwIfAborted();
     const context = await browser.newContext({ javaScriptEnabled: false, acceptDownloads: false, serviceWorkers: 'block', offline: true });
     await context.route('**/*', route => route.abort('blockedbyclient'));
     const page = await context.newPage();
@@ -55,7 +62,8 @@ export async function renderIsolatedPdf(html: string, pdfPath: string, executabl
     }
     await context.close();
   } finally {
-    await browser?.close();
+    signal?.removeEventListener('abort', abort);
+    await closeBrowser();
     await rm(temporary, { recursive: true, force: true });
   }
 }

@@ -63,14 +63,14 @@ export function ContestLiveFloatingPreview({ examId, src, close }: { examId: str
   }
 
   if (!position) return null;
-  return <aside className={styles.floatingPreview} aria-label="直播预览" style={{ left: position.x, top: position.y, width: position.width }}>
+  return <aside className={styles.floatingPreview} aria-label="XCPC Live 预览" style={{ left: position.x, top: position.y, width: position.width }}>
     <div className={styles.previewTitle}>
       <div className={styles.previewDrag} onPointerDown={event => start(event, 'move')} onPointerMove={move}
-        onPointerUp={finish} onPointerCancel={finish} onLostPointerCapture={finish}><Grip size={15} aria-hidden />赛事直播预览</div>
-      <button type="button" aria-label="关闭直播预览" onClick={close}><X size={16} aria-hidden /></button>
+        onPointerUp={finish} onPointerCancel={finish} onLostPointerCapture={finish}><Grip size={15} aria-hidden />XCPC Live 预览</div>
+      <button type="button" aria-label="关闭 XCPC Live 预览" onClick={close}><X size={16} aria-hidden /></button>
     </div>
     <div className={styles.previewCanvas}>
-      <iframe src={src} title="赛事直播预览" allow="autoplay; fullscreen" width={1920} height={1080}
+      <iframe src={src} title="XCPC Live 预览" allow="autoplay; fullscreen" width={1920} height={1080}
         style={{ transform: `scale(${position.width / 1920})` }} />
     </div>
     <div className={styles.previewResize} onPointerDown={event => start(event, 'resize')} onPointerMove={move}

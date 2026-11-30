@@ -11,7 +11,7 @@ const main = fs.readFileSync(require.resolve('../src/main/main.ts'), 'utf8');
 function routing(serverUrl) {
   const state = { serverUrl, exam: { platformBaseUrl: 'https://oj.example.test' }, session: { id: 'fixture' }, sessionToken: 'private-test-token' };
   const context = vm.createContext({ URL, URLSearchParams, state, window: {} });
-  vm.runInContext(renderer.slice(renderer.indexOf('function currentServerHosts()'), renderer.indexOf('function mediaRtmpBase()')), context);
+  vm.runInContext(renderer.slice(renderer.indexOf('function currentServerHosts()'), renderer.indexOf('function isNovaJudgeExam()')), context);
   vm.runInContext(renderer.slice(renderer.indexOf('function isNovaJudgeExam()'), renderer.indexOf('function contestWebsiteUrl()')), context);
   vm.runInContext(renderer.slice(renderer.indexOf('function contestWebsiteUrl()'), renderer.indexOf('function browserNavigationAllowed(')), context);
   return context;

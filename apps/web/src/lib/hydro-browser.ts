@@ -22,7 +22,7 @@ export function hydroBrowserTarget(baseUrl: string, contestId: string) {
 export function trustedHydroBrowserTarget(exam: HydroBrowserExam, configuredBase: string) {
   const target = hydroBrowserTarget(exam.platformBaseUrl, exam.platformContestId);
   if (!configuredBase || target.origin !== new URL(configuredBase).origin) {
-    throw new Error('使用其他 HydroOJ 站点时，请填写该考试的监考插件 API-Key；未填写时须与评测服务使用同一站点');
+    throw new Error('请填写本场 HydroOJ 监考插件 API-Key，系统默认密钥仅适用于配置的 HydroOJ 浏览器站点');
   }
   return target;
 }
@@ -54,7 +54,7 @@ async function browserContestRequest(exam: HydroBrowserExam, connection: HydroBr
     | { action: 'restrict'; username: string; examId: string; endAt: string }, sid?: string) {
   connection = hydroBrowserConnection(exam, connection);
   const { base, contestId } = trustedHydroBrowserTarget(exam, connection.baseUrl);
-  if (!connection.apiKey) throw new Error('请先在系统设置中配置 HydroOJ API-Key');
+  if (!connection.apiKey) throw new Error('请先填写本场 HydroOJ 监考插件 API-Key');
   const response = await nativeRequest(`${base}/api/proctor/browser-contest/${contestId}`, {
     method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json',
       'x-proctor-api-key': connection.apiKey, ...(sid ? { cookie: `sid=${sid}` } : {}) },
@@ -66,10 +66,10 @@ async function browserContestRequest(exam: HydroBrowserExam, connection: HydroBr
   }
   if (response.status === 404) throw new Error('HydroOJ 比赛不存在或插件尚未更新，请检查比赛 ID 和监考插件');
   if (response.status === 403 && payload.action === 'bind') {
-    throw new Error('HydroOJ 拒绝监考登录，请检查评测 API-Key 及考生是否以普通选手账号加入本场比赛');
+    throw new Error('HydroOJ 拒绝监考登录，请检查监考插件 API-Key 及考生是否以普通选手账号加入本场比赛');
   }
   if (!response.ok || !result?.ok || result.data?.contestId !== contestId) {
-    throw new Error('HydroOJ 未确认比赛接入，请检查比赛、监考插件和评测 API-Key');
+    throw new Error('HydroOJ 未确认比赛接入，请检查比赛 ID 和监考插件 API-Key');
   }
   return result.data;
 }

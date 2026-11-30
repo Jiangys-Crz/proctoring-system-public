@@ -11,11 +11,11 @@ function context(overrides = {}) {
   const env = { state, URL, FormData, Headers, AbortController, performance, errorMessage: e => e.message, lastPairError: '', resets, calls, showError() {}, async resetWaitingLogin(text) { resets.push(text); state.sessionToken = ''; state.session = null; }, fetch: async (url, options) => { calls.push({ url, options }); return { ok: true, json: async () => ({ ok: true, data: {} }) }; }, window: { proctorApi: { jsonRequest: async (url, path, options) => { calls.push({ url, path, options }); return {}; } } }, ...overrides };
   Object.assign(env.window, { setTimeout, clearTimeout });
   const ctx = vm.createContext(env);
-  vm.runInContext(between('function synchronizeExamClock(', 'function examServerNow(') + between('function clientAuthHeaders(', 'function watchScreenControl(') + between('function shouldFallbackToRendererFetch(', 'async function diagnoseFromRenderer(') + between('async function api(', 'function openUploadDb('), ctx);
+  vm.runInContext(between('function synchronizeExamClock(', 'function examServerNow(') + between('function clientAuthHeaders(', 'function watchScreenControl(') + between('function shouldFallbackToRendererFetch(', 'async function diagnoseFromRenderer(') + between('async function api(', 'let alertDbConnection'), ctx);
   return { ctx, state, resets, calls };
 }
-test('session credentials are sent only to the origin that issued them, including explicit upload destinations', async () => {
-  const h = context(); await h.ctx.fetchJsonFromRenderer('/api/client/upload', { serverUrl: 'https://other.test' }).catch(() => {});
+test('session credentials are sent only to the origin that issued them, including explicit request destinations', async () => {
+  const h = context(); await h.ctx.fetchJsonFromRenderer('/api/client/alerts', { serverUrl: 'https://other.test' }).catch(() => {});
   assert.equal(h.calls[0].options.headers['x-proctor-session-token'], undefined);
   assert.equal(h.calls[0].options.redirect, 'error'); assert.equal(h.calls[0].options.credentials, 'omit');
   h.state.serverUrl = 'https://other.test'; await h.ctx.api('/api/client/heartbeat'); assert.equal(h.calls[1].options.headers['x-proctor-session-token'], undefined);

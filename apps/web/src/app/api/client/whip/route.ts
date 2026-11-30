@@ -1,4 +1,3 @@
-import { prisma } from '@/lib/db';
 import { clientSessionTokenFromRequest, verifyClientTokenForSession } from '@/lib/client-auth';
 import { createMediaPublishToken } from '@/lib/media-publish-token';
 import type { LiveChannel } from '@/lib/media-read-token';
@@ -8,7 +7,10 @@ import { AuthError } from '@/lib/auth';
 import { readContestLiveBody } from '@/lib/contest-live-body';
 import { liveWebRtcResource, liveWebRtcResourceProof, verifyLiveWebRtcResourceProof } from '@/lib/live-webrtc';
 import { liveChannels, mediaStreamPath } from '@/lib/media-read-token';
-import { effectiveEnd } from '@/lib/contest-rules';
+import { readClientMediaSession } from '@/lib/client-media-session';
+import { acquireMediaPublishOffer } from '@/lib/media-signaling-admission';
+import { isRequestAdmissionError } from '@/lib/request-admission';
+import { prepareLiveRecording } from '@/lib/live-recording-worker';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -58,30 +60,20 @@ async function authenticate(request: Request, sessionId: string, channel: string
   if (!liveChannels.includes(channel as LiveChannel)) {
     return { ok: false as const, response: fail('不支持的 WHIP 画面通道', 400) };
   }
-  const session = await prisma.clientSession.findUnique({
-    where: { id: sessionId },
-    include: {
-      exam: { select: { startAt: true, endAt: true, latestStartAt: true, durationMinutes: true, contestRule: true,
-        flexible: true, requireFrontCamera: true, requireMiniProgram: true } },
-      candidate: { select: { startedAt: true } },
-    }
-  });
+  if (!clientSessionTokenFromRequest(request)) {
+    return { ok: false as const, response: fail('客户端会话令牌无效或已过期', 401) };
+  }
+  const session = await readClientMediaSession(sessionId);
   if (!session) return { ok: false as const, response: fail('客户端会话不存在', 404) };
   const side = channel === 'MOBILE_CAMERA' ? 'MINIPROGRAM' : 'DESKTOP';
   if (!verifyClientTokenForSession(request, session, side)) {
     return { ok: false as const, response: fail('客户端会话令牌无效或已过期', 401) };
   }
-  if (request.method !== 'DELETE' && (session.status === 'FINISHED' || effectiveEnd(session.exam, session.candidate?.startedAt || session.startedAt) <= new Date())) {
+  if (request.method !== 'DELETE' && (session.status === 'FINISHED' || session.end <= new Date())) {
     return { ok: false as const, response: fail('考试会话已结束，不能继续推流', 409) };
   }
   if (request.method === 'POST' && channel !== 'DESKTOP_SCREEN') {
-    const room = await prisma.examRoom.findFirst({
-      where: { examId: session.examId, candidates: { some: { candidateId: session.candidateId } } },
-      select: { requireFrontCamera: true, requireSecondCamera: true }
-    });
-    const required = channel === 'DESKTOP_CAMERA'
-      ? room?.requireFrontCamera ?? session.exam.requireFrontCamera
-      : room?.requireSecondCamera ?? session.exam.requireMiniProgram;
+    const required = channel === 'DESKTOP_CAMERA' ? session.requireFrontCamera : session.requireSecondCamera;
     if (!required) return { ok: false as const, response: fail(channel === 'DESKTOP_CAMERA' ? '所在考室不要求前置摄像头推流' : '所在考室不要求第二机位推流', 409) };
   }
   return { ok: true as const, session };
@@ -99,14 +91,17 @@ function upstreamHeaders(response: Response) {
 
 export async function POST(request: Request) {
   let created: { path: string; token: string } | undefined;
+  let release: (() => void) | undefined;
   try {
-    const { sessionId, channel } = requestParams(request);
-    const auth = await authenticate(request, sessionId, channel);
-    if (!auth.ok) return auth.response;
     const contentType = request.headers.get('content-type') || '';
     if (!contentType.toLowerCase().startsWith('application/sdp')) return fail('WHIP 请求体必须是 application/sdp', 415);
+    const { sessionId, channel } = requestParams(request);
     const offer = (await readContestLiveBody(request, 65536)).toString('utf8');
     if (!offer.trim().startsWith('v=0')) return fail('WHIP SDP offer 无效', 400);
+    release = await acquireMediaPublishOffer(request.signal);
+    const auth = await authenticate(request, sessionId, channel);
+    if (!auth.ok) return auth.response;
+    await prepareLiveRecording(sessionId, auth.session.examId, channel as LiveChannel, auth.session);
     const { token } = createMediaPublishToken(auth.session, channel as LiveChannel);
 
     const upstream = await fetch(`${mediaBase()}${publishPath(sessionId, channel)}?token=${encodeURIComponent(token)}`, {
@@ -123,32 +118,39 @@ export async function POST(request: Request) {
       redirect: 'error',
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(15_000)])
     });
-    const body = await upstream.text();
     const headers = upstreamHeaders(upstream);
     const location = upstream.headers.get('location');
     if (upstream.ok && location) {
       const resource = safeResourcePath(location, sessionId, channel, token);
       if (resource) {
         created = { path: resource, token };
-        const current = await authenticate(request, sessionId, channel);
-        if (!current.ok) {
-          await closeUnissuedPublisher(created);
-          created = undefined;
-          return current.response;
-        }
-        const local = new URL(request.url);
-        local.searchParams.set('resource', resource);
-        local.searchParams.set('proof', liveWebRtcResourceProof(resource, clientSessionTokenFromRequest(request)));
-        headers.set('location', `${local.pathname}${local.search}`);
       }
+    }
+    const body = await upstream.text();
+    if (created) {
+      const current = await authenticate(request, sessionId, channel);
+      if (!current.ok) {
+        await closeUnissuedPublisher(created);
+        created = undefined;
+        return current.response;
+      }
+      const local = new URL(request.url);
+      local.searchParams.set('resource', created.path);
+      local.searchParams.set('proof', liveWebRtcResourceProof(created.path, clientSessionTokenFromRequest(request)));
+      headers.set('location', `${local.pathname}${local.search}`);
     }
     return new Response(upstream.ok ? browserIceAnswer(body) : body, { status: upstream.status, headers });
   } catch (error) {
     if (created) await closeUnissuedPublisher(created);
+    if (isRequestAdmissionError(error)) {
+      return Response.json({ ok: false, message: '推流建连繁忙，请稍后重试' }, {
+        status: 503, headers: { ...corsHeaders, 'Retry-After': '2', 'Cache-Control': 'no-store' }
+      });
+    }
     if (error instanceof AuthError) return fail(error.message, error.status);
     const message = toErrorMessage(error);
     return fail(message.includes('fetch') || message.includes('connect') ? 'WHIP 媒体服务不可用，请确认 MediaMTX 已启动' : message, 502);
-  }
+  } finally { release?.(); }
 }
 
 async function closeUnissuedPublisher({ path, token }: { path: string; token: string }) {

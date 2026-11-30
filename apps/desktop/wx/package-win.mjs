@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkWindowsVersion } from './windows-version.mjs';
 import { windowsPackageInput } from './windows-package-input.mjs';
+import { verifyPackagedBackend } from '../scripts/verify-packaged-version.mjs';
 
 const desktop = fileURLToPath(new URL('..', import.meta.url));
 const require = createRequire(path.join(desktop, 'package.json'));
@@ -22,9 +23,7 @@ const { names, directories, target } = windowsPackageInput(args, defaultPayload,
 const payloads = names.map((name, index) => ({
   ...architectures.get(name), name, directory: directories[index] ? path.resolve(directories[index]) : path.join(defaultPayload, name),
 }));
-const channels = payloads.map(({directory}) => /window\.PROCTOR_RELEASE_CHANNEL\s*=\s*['"](unified|public|intranet)['"]/.exec(readFileSync(path.join(directory, 'resources/renderer/config.js'), 'utf8'))?.[1]);
-if (!channels[0] || channels.some(channel => channel !== channels[0])) throw new Error('安装包资源的后台类型不一致');
-const installChannel = channels[0];
+for (const { directory } of payloads) verifyPackagedBackend(readFileSync(path.join(directory, 'resources/renderer/config.js'), 'utf8'));
 const fixedRuntime = 'webview2/109.0.1518.140';
 const binaries = [
   'proctor-desktop.exe',
@@ -118,7 +117,7 @@ try {
     config: {
       afterPack: null,
       directories: { output: target },
-      win: { artifactName: 'proctor-${version}-' + installChannel + '-wx-webview2-109-setup.${ext}' },
+      win: { artifactName: 'proctor-${version}-unified-wx-webview2-109-setup.${ext}' },
       nsis: { include: 'wx/windows-prerequisites.nsh', buildUniversalInstaller: true, differentialPackage: false },
       publish: null,
     },

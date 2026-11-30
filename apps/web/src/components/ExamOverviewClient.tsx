@@ -228,7 +228,7 @@ export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRec
       const next = await api<Submission[]>(`/api/exams/${examId}/submissions`);
       setSubmissions(next);
     } catch {
-      setError(action === 'rejudge' ? '重测失败，请检查评测服务后重试' : '取消成绩失败，请稍后重试');
+      setError(action === 'rejudge' ? '重测失败，请检查判题机节点后重试' : '取消成绩失败，请稍后重试');
     } finally {
       setSubmissionAction(null);
     }
@@ -313,12 +313,12 @@ export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRec
 
       <aside className="exam-overview-sidebar">
         <nav className="exam-overview-actions" aria-label="考试详情操作">
-          {browser ? <>
-            <a href={`${exam.platformBaseUrl}/contest/${exam.platformContestId}`} target="_blank" rel="noreferrer"><Trophy size={19} />{platformName} 比赛</a>
-          </> : <>
-            <Link href={`/dashboard/exams/${examId}/problems`}><List size={19} />题目列表</Link>
-            <Link href={`/dashboard/exams/${examId}/leaderboard`}><BarChart3 size={19} />排行榜</Link>
-          </>}
+          {canManage ? browser
+            ? <a href={`${exam.platformBaseUrl}/contest/${exam.platformContestId}`} target="_blank" rel="noreferrer"><Trophy size={19} />{platformName} 比赛</a>
+            : <>
+              <Link href={`/dashboard/exams/${examId}/problems`}><List size={19} />题目列表</Link>
+              <Link href={`/dashboard/exams/${examId}/leaderboard`}><BarChart3 size={19} />排行榜</Link>
+            </> : null}
           {canManage && ['NOVAJUDGE', 'HYDRO', 'HYDRO_BROWSER'].includes(exam.platform) ? <Link href={`/dashboard/exams/${examId}/reactions`}><Film size={19} />Reaction 录像</Link> : null}
           {canManage ? <>
             <Link href={`/dashboard/exams/${examId}/settings`}><Pencil size={19} />编辑考试</Link>
@@ -340,7 +340,7 @@ export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRec
           <Link href={`/dashboard/exams/${examId}/recordings`}><Film size={19} />历史录像</Link>
         </nav>
         <dl className="exam-overview-facts">
-          <div><dt>状态</dt><dd>{status.text}</dd></div><div><dt>{countdownTitle}</dt><dd>{countdownValue}</dd></div><div><dt>规则</dt><dd>{browser ? platformName : ruleLabels[exam.contestRule]}</dd></div>{!browser ? <div><dt>题目</dt><dd>{exam.problems.length}</dd></div> : null}<div><dt>开始于</dt><dd>{dateTime(exam.startAt)}</dd></div>{latestStartVisible ? <div><dt>最晚开始</dt><dd>{dateTime(exam.latestStartAt)}</dd></div> : null}<div><dt>结束于</dt><dd>{dateTime(exam.endAt)}</dd></div><div><dt>持续时间</dt><dd>{durationLabel(exam.durationMinutes)}</dd></div><div><dt>参与人数</dt><dd>{exam.participantCount}</dd></div>
+          <div><dt>状态</dt><dd>{status.text}</dd></div><div><dt>{countdownTitle}</dt><dd>{countdownValue}</dd></div><div><dt>规则</dt><dd>{browser ? platformName : ruleLabels[exam.contestRule]}</dd></div>{canManage && !browser ? <div><dt>题目</dt><dd>{exam.problems.length}</dd></div> : null}<div><dt>开始于</dt><dd>{dateTime(exam.startAt)}</dd></div>{latestStartVisible ? <div><dt>最晚开始</dt><dd>{dateTime(exam.latestStartAt)}</dd></div> : null}<div><dt>结束于</dt><dd>{dateTime(exam.endAt)}</dd></div><div><dt>持续时间</dt><dd>{durationLabel(exam.durationMinutes)}</dd></div><div><dt>参与人数</dt><dd>{exam.participantCount}</dd></div>
         </dl>
       </aside>
     </div>

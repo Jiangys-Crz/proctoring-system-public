@@ -15,7 +15,7 @@ class Stream {
 }
 function fixture() {
   let resolve, calls = 0, ready = 0;
-  const context = vm.createContext({ MediaStream: Stream, Date, navigator: { mediaDevices: { getUserMedia: options => {
+  const context = vm.createContext({ MediaStream: Stream, Date, performance, setTimeout, clearTimeout, navigator: { mediaDevices: { getUserMedia: options => {
     assert.equal(options.video, false); assert.equal(options.audio.echoCancellation, true); calls++;
     return new Promise(done => { resolve = done; });
   } } } });
@@ -23,8 +23,9 @@ function fixture() {
   const mic = context.createProctorMicrophoneCapture({ onReady: () => { ready++; } });
   return { mic, resolve: value => resolve(value), get calls() { return calls; }, get ready() { return ready; } };
 }
-test('a screen-only exam shares one microphone acquisition, records a screen clone and gives the call its own muteable clone', async () => {
+test('a screen-only exam shares one microphone acquisition, publishes a screen clone and gives the call its own muteable clone', async () => {
   const f = fixture(), first = f.mic.acquire(), second = f.mic.acquire(), original = track('mic');
+  await Promise.resolve();
   assert.equal(f.calls, 1); f.resolve(new Stream([original])); assert.deepEqual(await Promise.all([first, second]), [true, true]);
   const screen = new Stream([{ id: 'video', kind: 'video' }]);
   assert.equal(f.mic.attach(screen), true); assert.equal(f.mic.attach(screen), false);
@@ -35,9 +36,13 @@ test('a screen-only exam shares one microphone acquisition, records a screen clo
   f.mic.stop(); assert.equal(original.readyState, 'ended'); assert.equal(f.ready, 1);
 });
 test('stopping an exam discards late microphone authorization and a new exam can acquire independently', async () => {
-  const f = fixture(), pending = f.mic.acquire(); f.mic.stop();
+  const f = fixture(), pending = f.mic.acquire();
+  await Promise.resolve();
+  f.mic.stop();
   const stale = track('old'); f.resolve(new Stream([stale])); assert.equal(await pending, false);
   assert.equal(stale.readyState, 'ended'); assert.equal(f.mic.available, false);
-  const next = f.mic.acquire(), current = track('new'); f.resolve(new Stream([current]));
+  const next = f.mic.acquire(), current = track('new');
+  await Promise.resolve();
+  f.resolve(new Stream([current]));
   assert.equal(await next, true); assert.equal(f.mic.available, true); f.mic.stop();
 });

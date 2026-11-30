@@ -5,6 +5,8 @@ import { AuthError, requireUser } from '@/lib/auth';
 import { canAccessCandidate } from '@/lib/permissions';
 import { isPublicTestExam } from '@/lib/public-test';
 import { publicObjectUrl, storeBuffer } from '@/lib/storage';
+import { getStorageSettings } from '@/lib/settings';
+import { queueFailedMedia } from '@/lib/unpublished-media';
 import { options, fail, ok, toErrorMessage } from '@/lib/http';
 
 const QuerySchema = z.object({
@@ -61,6 +63,7 @@ export async function POST(request: Request) {
     const sessionId = `${form.get('sessionId') || ''}` || undefined;
     const candidateIdFromForm = `${form.get('candidateId') || ''}` || undefined;
     const durationMs = Number(form.get('durationMs') || 0) || undefined;
+    if (durationMs !== undefined && (!Number.isInteger(durationMs) || durationMs < 0 || durationMs > 2_147_483_647)) return fail('语音时长无效', 400);
     const session = sessionId ? await prisma.clientSession.findUnique({ where: { id: sessionId } }) : null;
     const candidateId = candidateIdFromForm || session?.candidateId;
     if (!candidateId) return fail('缺少 candidateId 或 sessionId', 400);
@@ -74,23 +77,29 @@ export async function POST(request: Request) {
 
     const buffer = Buffer.from(await file.arrayBuffer());
     await accountAuxiliaryUpload(`admin:${user.id}:exam:${candidate.examId}`, buffer.length, 30);
+    const settings = await getStorageSettings();
     const stored = await storeBuffer(buffer, {
       filename: `voice-admin-${Date.now()}-${file.name || 'message.webm'}`,
       contentType: file.type || undefined,
       prefix: `${candidate.examId}/${candidateId}/voice`
-    });
-    const message = await prisma.voiceMessage.create({
-      data: {
+    }, settings);
+    const message = await prisma.$transaction(async tx => {
+      const exams = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM Exam WHERE id = ${candidate.examId} FOR SHARE`;
+      if (!exams.length) throw new AuthError('考试不存在', 404);
+      return tx.voiceMessage.create({ data: {
         examId: candidate.examId,
         candidateId,
         sessionId,
         sender: 'ADMIN',
-        objectPath: stored.url || stored.objectPath,
+        objectPath: stored.objectPath,
         durationMs,
         createdById: user.id
-      }
+      } });
+    }).catch(async error => {
+      await queueFailedMedia([stored.objectPath], settings, candidate.examId, user.id);
+      throw error;
     });
-    return ok(message, { status: 201 });
+    return ok({ ...message, objectPath: stored.url || message.objectPath }, { status: 201 });
   } catch (error) {
     if (error instanceof AuthError) return fail(error.message, error.status);
     if (error instanceof UploadSecurityError) return fail(error.message, error.status);

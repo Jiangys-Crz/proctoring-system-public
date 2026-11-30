@@ -28,7 +28,7 @@ try {
   }));
   const now = new Date();
   const exam = await db.exam.create({ data: {
-    name: prefix, examCode: String(randomInt(1_000_000_000, 10_000_000_000)), createdById: owner.id,
+    name: prefix, examCode: String(randomInt(1_000_000_000, 10_000_000_000)), createdById: owner.id, administrators: { create: { userId: owner.id } },
     startAt: now, latestStartAt: now, endAt: new Date(now.getTime() + 7_200_000), durationMinutes: 120,
     platform: 'HYDRO', platformBaseUrl: 'https://judge.invalid', platformContestId: prefix,
     contestType: 'INDIVIDUAL', rules: 'test', externalBoardApiKey: 'private-api-key',

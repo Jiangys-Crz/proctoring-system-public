@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { statementAttachmentHref, statementDownloadTarget, sanitizeStatementHtml } from '@cwnupaa/proctor-shared';
-import { attachmentDisposition, fetchStatementDownload, statementContainsLink } from '../src/lib/statement-download';
+import { statementAttachmentHref, statementDownloadTarget, statementImageAttachmentName, sanitizeStatementHtml } from '@cwnupaa/proctor-shared';
+import { attachmentDisposition } from '../src/lib/statement-download';
 
 test('Hydro, relative and HTTP download links retain filenames while ordinary links remain references', () => {
   for (const href of ['file://data.zip', 'data.zip', './data.zip', '/d/Problems/p/42/file/data.zip', 'https://judge.example.test/d/Problems/p/42/file/data.zip']) {
@@ -23,25 +23,11 @@ test('HTML and Markdown attachment links can be rewritten before URL sanitizatio
   assert.doesNotMatch(attachmentDisposition('a\r\nb.zip'), /[\r\n]/);
 });
 
-test('declared links include HTML, reference Markdown, autolinks and translated statements', () => {
-  const url = 'https://judge.example.test/file/data.zip?x=1&y=2';
-  for (const content of [`[下载](${url})`, `[下载][data]\n\n[data]: ${url}`, `<${url}>`, `<a href="${url.replace('&', '&amp;')}">下载</a>`, JSON.stringify({ 'zh-CN': `[下载](${url})` })]) {
-    assert.equal(statementContainsLink(content, url), true);
+test('legacy Hydro image URLs and relative paths identify the same imported attachment', () => {
+  for (const source of ['file://figure.svg', './figure.svg', '/d/Problems/p/42/file/figure.svg', 'https://judge.example.test/d/Problems/p/42/file/figure.svg']) {
+    assert.equal(statementImageAttachmentName(source), 'figure.svg');
   }
-  assert.equal(statementContainsLink('https://judge.example.test/file/other.zip', url), false);
-  assert.equal(statementContainsLink(`\`[download](${url})\``, url), false);
-});
-
-test('remote downloads require a declared link and approved origin and never forward session credentials or follow redirects', async t => {
-  const url = 'https://judge.example.test/file/data.zip';
-  let calls = 0;
-  t.mock.method(globalThis, 'fetch', async (_url: unknown, init: RequestInit) => {
-    calls++; assert.equal(init.redirect, 'error'); assert.equal(init.credentials, 'omit'); assert.equal([...new Headers(init.headers)].length, 0);
-    return new Response('fixture-file', { headers: { 'content-type': 'application/zip' } });
-  });
-  await assert.rejects(fetchStatementDownload('', url, 'https://judge.example.test'), /不属于/);
-  await assert.rejects(fetchStatementDownload('[x](http://127.0.0.1/private.zip)', 'http://127.0.0.1/private.zip', 'https://judge.example.test'), /允许的来源/);
-  assert.equal(calls, 0);
-  const result = await fetchStatementDownload(`[下载](${url})`, url, 'https://judge.example.test');
-  assert.equal(await result.text(), 'fixture-file'); assert.equal(calls, 1);
+  for (const source of ['https://example.test/images/figure.svg', '//example.test/figure.svg', 'data:image/png;base64,AAAA', 'blob:fixture']) {
+    assert.equal(statementImageAttachmentName(source), '');
+  }
 });

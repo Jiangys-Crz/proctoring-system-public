@@ -9,6 +9,12 @@ import { fail, ok } from './http';
 import { bindCandidateLoginIp } from './login-ip';
 import { retireDesktopCredential } from './retired-desktop-credential';
 import { stopSessionLiveMedia } from './session-live-media';
+import { createRequestAdmission, isRequestAdmissionError } from './request-admission';
+
+// Reconnect teardown may hold a database connection while it waits on
+// MediaMTX. Leave the rest of the session write capacity for heartbeats.
+const runtime = globalThis as typeof globalThis & { desktopMediaCleanupAdmission?: ReturnType<typeof createRequestAdmission> };
+const acquireMediaCleanup = runtime.desktopMediaCleanupAdmission ??= createRequestAdmission(3, 64, 3000);
 
 /** The still-authenticated phone authorizes a new desktop, keeping its own token and exam clock. */
 export async function reconnectDesktop(request: Request, input: { sessionId?: string; deviceId: string }, pairing: PairingSession) {
@@ -27,9 +33,7 @@ export async function reconnectDesktop(request: Request, input: { sessionId?: st
     if (!currentPair || currentPair.expiresAt <= now || !currentPair.pollTokenHash || !currentPair.recoveryTokenHash
       || currentPair.pollTokenHash !== pairing.pollTokenHash || currentPair.recoveryTokenHash !== pairing.recoveryTokenHash) return { error: 'EXPIRED' as const };
     const publicTest = await isPublicTestExam(session.examId, tx);
-    const requirements = { saveFullRecording: session.exam.saveFullRecording, saveIncidentRecording: session.exam.saveIncidentRecording,
-      reactionEnabled: !publicTest && session.exam.reactionEnabled,
-      requireSecondCamera, requireFrontCamera: room?.requireFrontCamera ?? session.exam.requireFrontCamera,
+    const requirements = { requireSecondCamera, requireFrontCamera: room?.requireFrontCamera ?? session.exam.requireFrontCamera,
       loginMode: room?.loginMode ?? 'CREDENTIALS', isPublicTest: publicTest };
     if (currentPair.purpose === 'DESKTOP_RECOVERY') {
       if (currentPair.recoverySessionId !== session.id || currentPair.desktopDeviceId !== session.desktopDeviceId) return { error: 'EXPIRED' as const };
@@ -69,35 +73,45 @@ export async function reconnectDesktop(request: Request, input: { sessionId?: st
     return fail(result.error === 'EXPIRED' ? '客户端登录二维码已使用或过期，请重新生成' : '原考试会话已结束，请重新登录', result.error === 'EXPIRED' ? 410 : 409);
   }
   if (result.closePreviousMedia) {
-    const completed = await withSessionWrite(result.session.id, async tx => {
-      const [session, pending] = await Promise.all([
-        tx.clientSession.findUnique({ where: { id: result.session.id }, include: {
-          exam: { select: { endAt: true, startAt: true, latestStartAt: true, durationMinutes: true, contestRule: true, flexible: true } },
-          candidate: { select: { startedAt: true, status: true } },
-        } }),
-        tx.pairingSession.findUnique({ where: { id: pairing.id } }),
-      ]);
-      if (!session || session.revokedAt || session.status === 'FINISHED' || !pending ||
-        pending.purpose !== 'DESKTOP_RECOVERY' || pending.recoverySessionId !== session.id ||
-        pending.desktopDeviceId !== session.desktopDeviceId || pending.expiresAt <= new Date() ||
-        pending.recoveryTokenHash !== pairing.recoveryTokenHash || pending.pollTokenHash !== pairing.pollTokenHash) return 'EXPIRED';
-      if (pending.claimedAt) return 'READY';
-      const endAt = effectiveEnd(session.exam, session.candidate.startedAt || session.startedAt);
-      if (session.desktopTokenHash || session.candidate.status === 'FINISHED' || endAt <= new Date()) return 'EXPIRED';
-      try {
-        // This phase borrows the session lock only during the bounded media
-        // operation, while the old token is already retired. That prevents a
-        // cross-process retry from kicking the replacement stream.
-        await stopSessionLiveMedia([session.id], ['DESKTOP_SCREEN', 'DESKTOP_CAMERA'], tx);
-      } catch (error) {
-        console.error('Failed to close previous desktop monitoring streams', error);
-        return 'MEDIA_UNAVAILABLE';
-      }
-      const claimedAt = new Date();
-      if (pending.expiresAt <= claimedAt || endAt <= claimedAt) return 'EXPIRED';
-      await tx.pairingSession.update({ where: { id: pending.id }, data: { claimedAt } });
-      return 'READY';
-    });
+    let completed: 'READY' | 'MEDIA_UNAVAILABLE' | 'EXPIRED';
+    let release: (() => void) | undefined;
+    try {
+      release = await acquireMediaCleanup();
+      completed = await withSessionWrite(result.session.id, async tx => {
+        const [session, pending] = await Promise.all([
+          tx.clientSession.findUnique({ where: { id: result.session.id }, include: {
+            exam: { select: { endAt: true, startAt: true, latestStartAt: true, durationMinutes: true, contestRule: true, flexible: true } },
+            candidate: { select: { startedAt: true, status: true } },
+          } }),
+          tx.pairingSession.findUnique({ where: { id: pairing.id } }),
+        ]);
+        if (!session || session.revokedAt || session.status === 'FINISHED' || !pending ||
+          pending.purpose !== 'DESKTOP_RECOVERY' || pending.recoverySessionId !== session.id ||
+          pending.desktopDeviceId !== session.desktopDeviceId || pending.expiresAt <= new Date() ||
+          pending.recoveryTokenHash !== pairing.recoveryTokenHash || pending.pollTokenHash !== pairing.pollTokenHash) return 'EXPIRED';
+        if (pending.claimedAt) return 'READY';
+        const endAt = effectiveEnd(session.exam, session.candidate.startedAt || session.startedAt);
+        if (session.desktopTokenHash || session.candidate.status === 'FINISHED' || endAt <= new Date()) return 'EXPIRED';
+        try {
+          // This phase borrows the session lock only during the bounded media
+          // operation, while the old token is already retired. That prevents a
+          // cross-process retry from kicking the replacement stream.
+          await stopSessionLiveMedia([session.id], ['DESKTOP_SCREEN', 'DESKTOP_CAMERA'], tx);
+        } catch (error) {
+          console.error('Failed to close previous desktop monitoring streams', error);
+          return 'MEDIA_UNAVAILABLE';
+        }
+        const claimedAt = new Date();
+        if (pending.expiresAt <= claimedAt || endAt <= claimedAt) return 'EXPIRED';
+        await tx.pairingSession.update({ where: { id: pending.id }, data: { claimedAt } });
+        return 'READY';
+      });
+    } catch (error) {
+      if (!isRequestAdmissionError(error)) throw error;
+      const response = fail('旧电脑监控连接清理繁忙，请稍后重试', 503);
+      response.headers.set('Retry-After', '2');
+      return response;
+    } finally { release?.(); }
     if (completed === 'MEDIA_UNAVAILABLE') return fail('旧电脑的监控连接暂未关闭，请稍后重试', 503);
     if (completed !== 'READY') return fail('客户端登录二维码已使用或过期，请重新生成', 410);
   }

@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "audit:storage": "tsx --env-file-if-exists=.env scripts/audit-storage-orphans.ts",
     "reaction:recorder": "tsx --env-file-if-exists=.env scripts/reaction-recorder.ts",
     "test:reaction": "tsx --test tests/reaction-*.test.ts",
     "test:reaction:state": "tsx --env-file-if-exists=.env tests/reaction-state-integration.ts",
@@ -13,7 +14,7 @@
     "build": "prisma generate && next build",
     "start": "next start -p 4031",
     "db:generate": "prisma generate",
-    "db:push": "prisma generate && tsx --env-file-if-exists=.env scripts/migrate-user-identities.ts && tsx --env-file-if-exists=.env scripts/backfill-exam-codes.ts && prisma db push && tsx --env-file-if-exists=.env scripts/normalize-legacy-exam-rules.ts && tsx --env-file-if-exists=.env scripts/backfill-team-member-orders.ts",
+    "db:push": "prisma generate && tsx --env-file-if-exists=.env scripts/migrate-user-identities.ts && tsx --env-file-if-exists=.env scripts/backfill-exam-codes.ts && prisma db push && prisma db execute --file ../../deployment/migrations/20261130-update-recording-retention.sql --schema prisma/schema.prisma && tsx --env-file-if-exists=.env scripts/normalize-legacy-exam-rules.ts && tsx --env-file-if-exists=.env scripts/backfill-team-member-orders.ts",
     "db:seed": "tsx scripts/seed.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test:novajudge": "tsx --test tests/novajudge.test.ts",
@@ -77,6 +78,7 @@
     "@reduxjs/toolkit": "^2.14.0",
     "@zip.js/zip.js": "2.8.21",
     "bcryptjs": "^3.0.3",
+    "busboy": "1.6.0",
     "ffprobe-static": "^3.1.0",
     "hls.js": "^1.7.0",
     "js-yaml": "4.3.2",
@@ -105,6 +107,7 @@
     "zod": "^4.6.6"
   },
   "devDependencies": {
+    "@types/busboy": "1.5.4",
     "@types/js-yaml": "4.0.9",
     "@types/lodash": "^4.17.27",
     "@types/luxon": "^3.7.6",

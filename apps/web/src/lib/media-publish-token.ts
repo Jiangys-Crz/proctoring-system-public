@@ -17,16 +17,25 @@ export function createMediaPublishToken(session: Session, channel: LiveChannel, 
   const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
   return { token: `${payload}.${sign(`media-publish:${payload}`)}`, expiresAt: new Date(claims.expiresAt).toISOString() };
 }
-export function verifyMediaPublishToken(value: string, session: Session, channel: string, now = Date.now()) {
-  if (!value || value.length > 2048 || !liveChannels.includes(channel as LiveChannel)) return false;
+export function readMediaPublishClaims(value: string, sessionId: string, channel: string, now = Date.now()) {
+  if (!value || value.length > 2048 || !liveChannels.includes(channel as LiveChannel)) return null;
   const [payload, signature, extra] = value.split('.');
-  if (!payload || !signature || extra) return false;
+  if (!payload || !signature || extra !== undefined) return null;
   const left = Buffer.from(signature), right = Buffer.from(sign(`media-publish:${payload}`));
-  if (left.length !== right.length || !timingSafeEqual(left, right)) return false;
+  if (left.length !== right.length || !timingSafeEqual(left, right)) return null;
   try {
     const claims = JSON.parse(Buffer.from(payload, 'base64url').toString()) as Claims;
-    return claims.purpose === 'media-publish' && claims.sessionId === session.id && claims.channel === channel &&
+    return claims.purpose === 'media-publish' && claims.sessionId === sessionId && claims.channel === channel &&
       claims.origin === new URL(appBaseUrl()).origin && Number.isSafeInteger(claims.expiresAt) && claims.expiresAt > now &&
-      claims.expiresAt <= now + 5 * 60_000 && claims.binding === binding(session, channel as LiveChannel);
-  } catch { return false; }
+      claims.expiresAt <= now + 5 * 60_000 && typeof claims.binding === 'string' ? claims : null;
+  } catch { return null; }
+}
+
+export function matchMediaPublishSession(claims: Claims, session: Session, now = Date.now()) {
+  return claims.sessionId === session.id && claims.expiresAt > now && claims.binding === binding(session, claims.channel);
+}
+
+export function verifyMediaPublishToken(value: string, session: Session, channel: string, now = Date.now()) {
+  const claims = readMediaPublishClaims(value, session.id, channel, now);
+  return claims !== null && matchMediaPublishSession(claims, session, now);
 }

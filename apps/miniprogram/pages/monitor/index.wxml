@@ -9,10 +9,10 @@
 
     <button class="primary" bindtap="openSecureWeb">复制 HTTPS 第二机位网页地址</button>
 
-    <view class="monitor-tips">小程序不进行明文推流。请使用手机浏览器或原生 App 的加密第二机位。</view>
+    <view class="monitor-tips">请在手机浏览器打开第二机位网页，扫码后开始推流。</view>
 
     <view wx:if="{{locked}}" class="lock-note">当前会话已被锁定，请等待管理员处理。</view>
-    <view wx:if="{{finished}}" class="finish-note">当前考试已结束。监考老师恢复后，小程序会自动继续第二机位监考。</view>
+    <view wx:if="{{finished}}" class="finish-note">当前考试已结束。监考老师恢复后，请在手机浏览器打开第二机位网页。</view>
 
     <view class="monitor-actions">
       <button wx:if="{{canCancelLogin}}" class="danger small" bindtap="cancelLoginRequest">取消请求登录</button>

@@ -3,7 +3,7 @@ import type { PrismaClient } from '@prisma/client';
 import { digestPasswordForStorage } from './password-crypto';
 
 export const BOOTSTRAP_ADMIN_MARKER = 'bootstrap.admin.v1';
-const DEVELOPMENT_ADMIN_PASSWORD = 'LocalDemoOnly403!';
+const DEVELOPMENT_ADMIN_PASSWORD = 'proctor-dev-only-password';
 
 export function bootstrapAdministratorPassword(environment: { NODE_ENV?: string; BOOTSTRAP_ADMIN_PASSWORD?: string } = process.env) {
   const password = environment.BOOTSTRAP_ADMIN_PASSWORD;

@@ -17,11 +17,12 @@ services:
     security_opt: [no-new-privileges:true]
     read_only: true
     tmpfs: [/tmp]
-    mem_limit: 400m
+    mem_limit: ${NATIVE_JUDGE_WORKER_MEMORY_LIMIT:-640m}
     pids_limit: 128
     environment:
       NATIVE_JUDGE_REQUIRE_TOKEN: "1"
       NATIVE_JUDGE_TOKEN: ${NATIVE_JUDGE_TOKEN:?set a unique NATIVE_JUDGE_TOKEN for this judge node}
+      NATIVE_JUDGE_MAX_CONCURRENCY: ${NATIVE_JUDGE_MAX_CONCURRENCY:-4}
     depends_on:
       judge-data-init:
         condition: service_completed_successfully
@@ -31,7 +32,7 @@ services:
       - judge-data:/judge-data
     networks: [judge-api, judge-execution]
     ports:
-      - "127.0.0.1:${NATIVE_JUDGE_HOST_PORT:-4037}:4037"
+      - "${NATIVE_JUDGE_BIND_ADDRESS:-127.0.0.1}:${NATIVE_JUDGE_HOST_PORT:-4037}:4037"
     healthcheck:
       test:
         - CMD
@@ -58,8 +59,10 @@ services:
     restart: unless-stopped
     privileged: true
     cgroup: host
-    shm_size: 128mb
-    mem_limit: 1100m
+    shm_size: ${NATIVE_JUDGE_SANDBOX_SHM_SIZE:-128mb}
+    mem_limit: ${NATIVE_JUDGE_SANDBOX_MEMORY_LIMIT:-1100m}
+    environment:
+      NATIVE_JUDGE_MAX_CONCURRENCY: ${NATIVE_JUDGE_MAX_CONCURRENCY:-4}
     depends_on:
       judge-data-init:
         condition: service_completed_successfully

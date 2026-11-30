@@ -78,7 +78,7 @@ try {
   const ownerCookie = createSessionToken(owner), secondCookie = createSessionToken(second), outsiderCookie = createSessionToken(outsider);
   const now = Date.now();
   const exam = await db.exam.create({ data: { examCode: String(randomInt(1_000_000_000, 10_000_000_000)), name: marker,
-    createdById: owner.id, administrators: { create: { userId: second.id } }, startAt: new Date(now - 600000), latestStartAt: new Date(now),
+    createdById: owner.id, administrators: { create: [{ userId: owner.id }, { userId: second.id }] }, startAt: new Date(now - 600000), latestStartAt: new Date(now),
     endAt: new Date(now + 3600000), durationMinutes: 60, platform: 'HYDRO', platformBaseUrl: 'https://judge.invalid', platformContestId: marker,
     contestType: 'INDIVIDUAL', contestRule: 'XCPC', rules: '', requireFrontCamera: false, requireMiniProgram: false } }); examId = exam.id;
   const candidate = await db.candidate.create({ data: { examId, name: '实时声音测试考生', examNumber: '001', seatNo: '001', password: marker, startedAt: new Date(now - 60000) } });

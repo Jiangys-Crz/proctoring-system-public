@@ -3,7 +3,7 @@
   "cache_dir": "/judge-data",
   "tmp_dir": "/judge-data",
   "parallelism": 1,
-  "concurrency": 1,
+  "concurrency": 32,
   "singleTaskParallelism": 1,
   "testcases_max": 500,
   "total_time_limit": 180,

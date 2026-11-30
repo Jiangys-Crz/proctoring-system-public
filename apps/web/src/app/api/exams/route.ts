@@ -3,6 +3,7 @@ import { publicTestExamId } from '@/lib/public-test';
 import { CreateExamSchema } from '@cwnupaa/proctor-shared';
 import { prisma } from '@/lib/db';
 import { AuthError, requireSuperAdmin, requireUser } from '@/lib/auth';
+import { examAccessScope, monitorCandidateScope } from '@/lib/permissions';
 import { saveExam } from '@/lib/exam-save';
 import { ExamSettingsError } from '@/lib/exam-settings';
 import { options, fail, ok, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
@@ -11,36 +12,23 @@ import { publicDto } from '@/lib/public-dto';
 export async function GET() {
   try {
     const user = await requireUser();
-    const testExamId = await publicTestExamId();
-    const candidateScope = user.role === 'SUPER_ADMIN' ? {} : { OR: [
-      { exam: { createdById: user.id } }, { exam: { administrators: { some: { userId: user.id } } } },
-      { rooms: { some: { room: { proctors: { some: { userId: user.id } } } } } },
-    ] };
+    const [testExamId, candidateScope] = await Promise.all([publicTestExamId(), monitorCandidateScope(user)]);
     const include = { _count: { select: { candidates: { where: candidateScope },
       loginRequests: { where: { candidate: candidateScope } }, alerts: { where: { candidate: candidateScope } }, problems: true } },
       problems: { select: { id: true } }, administrators: { select: { userId: true } } } as const;
-    const exams =
-      user.role === 'SUPER_ADMIN'
-        ? await prisma.exam.findMany({
-            where: { id: { not: testExamId } },
-            orderBy: { startAt: 'desc' },
-            include
-          })
-        : await prisma.exam.findMany({
-            where: {
-              id: { not: testExamId },
-              OR: [
-                { createdById: user.id },
-                { administrators: { some: { userId: user.id } } },
-                { rooms: { some: { proctors: { some: { userId: user.id } } } } }
-              ]
-            },
-            orderBy: { startAt: 'desc' },
-            include
-          });
+    const exams = await prisma.exam.findMany({
+      where: { id: { not: testExamId }, ...examAccessScope(user) },
+      orderBy: { startAt: 'desc' }, include,
+    });
     const now = Date.now();
     exams.sort((a, b) => compareExamStart(a, b, now));
-    return ok(publicDto(exams.map(exam => ({ ...exam, canManage: user.role === 'SUPER_ADMIN' || exam.createdById === user.id || exam.administrators.some(admin => admin.userId === user.id) }))));
+    return ok(publicDto(exams.map(exam => {
+      const canManage = user.role === 'SUPER_ADMIN' || exam.administrators.some(admin => admin.userId === user.id);
+      if (canManage) return { ...exam, canManage };
+      const { id, examCode, name, platform, startAt, latestStartAt, endAt, durationMinutes, contestType, contestRule, published, _count } = exam;
+      return { id, examCode, name, platform, startAt, latestStartAt, endAt, durationMinutes, contestType, contestRule, published,
+        _count: { ..._count, problems: 0 }, problems: [], canManage };
+    })));
   } catch (error) {
     if (error instanceof AuthError) return fail(error.message, error.status);
     return fail(toErrorMessage(error), 500);

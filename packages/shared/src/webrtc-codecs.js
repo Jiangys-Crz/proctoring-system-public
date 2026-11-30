@@ -1,5 +1,5 @@
 (function (root) {
-  function preferCodec(transceiver, mimeType, exclusive) {
+  function preferCodecs(transceiver, mimeTypes, exclusive) {
     if (typeof transceiver.setCodecPreferences !== 'function') return false;
     try {
       // Older browsers validate preferences against receiver capabilities even
@@ -12,11 +12,14 @@
       const codecs = receiver && sender
         ? receiver.filter(codec => sender.some(other => matches(codec, other)))
         : receiver || sender || [];
-      if (!codecs.some(codec => codec.mimeType.toLowerCase() === mimeType)) return false;
-      // A decoder advertised by the browser can still fail at local SDP setup.
-      // The VP8 recovery offer must omit H264 entirely, including other profiles.
-      const candidates = exclusive ? codecs.filter(codec => [mimeType, 'video/rtx'].includes(codec.mimeType.toLowerCase())) : codecs;
-      const ordered = [...candidates].sort((a, b) => Number(b.mimeType.toLowerCase() === mimeType) - Number(a.mimeType.toLowerCase() === mimeType));
+      const mime = codec => codec.mimeType.toLowerCase();
+      if (!codecs.some(codec => mimeTypes.includes(mime(codec)))) return false;
+      const candidates = exclusive ? codecs.filter(codec => mimeTypes.includes(mime(codec)) || mime(codec) === 'video/rtx') : codecs;
+      const rank = codec => {
+        const index = mimeTypes.indexOf(mime(codec));
+        return index < 0 ? mimeTypes.length : index;
+      };
+      const ordered = [...candidates].sort((a, b) => rank(a) - rank(b));
       transceiver.setCodecPreferences(ordered);
       return true;
     } catch {
@@ -27,9 +30,16 @@
     }
   }
   root.proctorPreferH264 = function (transceiver) {
-    return preferCodec(transceiver, 'video/h264', false);
+    return preferCodecs(transceiver, ['video/h264'], false);
   };
   root.proctorPreferVp8 = function (transceiver) {
-    return preferCodec(transceiver, 'video/vp8', true);
+    return preferCodecs(transceiver, ['video/vp8'], true);
+  };
+  root.proctorPreferRecordableVideo = function (transceiver, excludeH264 = false) {
+    const codecs = excludeH264 ? ['video/vp9', 'video/av1'] : ['video/h264', 'video/vp9', 'video/av1'];
+    return preferCodecs(transceiver, codecs, true);
+  };
+  root.proctorHasRecordableFallback = function () {
+    return root.RTCRtpSender?.getCapabilities?.('video')?.codecs.some(codec => ['video/vp9', 'video/av1'].includes(codec.mimeType.toLowerCase())) === true;
   };
 })(globalThis);

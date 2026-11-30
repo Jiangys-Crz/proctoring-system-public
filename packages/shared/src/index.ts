@@ -1,6 +1,8 @@
 export { languageFamily, languageFamilyName, groupJudgeLanguages, resolveJudgeLanguage } from './languages';
+export { NATIVE_SUBMISSION_LANGUAGES, nativeExamLanguageFamily, nativeSubmissionLanguageId } from './languages';
 export { problemTypeLabel } from './problem-types';
-export { statementDownloadTarget, statementAttachmentHref } from './statement-download';
+export { statementDownloadTarget, statementAttachmentHref, statementImageAttachmentName } from './statement-download';
+export { rehypeStatementUnderline } from './statement-underline';
 export { ROOM_VIDEO_MIN_SECONDS, ROOM_VIDEO_MAX_SECONDS, isValidRoomVideoDuration } from './room-video';
 export { ExamBrowserPolicySchema, examBrowserPolicy, type ExamBrowserPolicy } from './exam-browser-policy';
 import { z } from 'zod';

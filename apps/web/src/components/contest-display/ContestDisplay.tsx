@@ -8,8 +8,8 @@ import styles from './ContestDisplay.module.css';
 
 const RECONNECT_MS = 2000;
 const STREAM_FALLBACK_MS = 3500;
-const WAITING = 'Connecting to the presentation…';
-const UNAVAILABLE = 'Presentation unavailable';
+const WAITING = 'Connecting to XCPC 大屏…';
+const UNAVAILABLE = 'XCPC 大屏 unavailable';
 const CONNECTION_MESSAGES = new Map([
   ['大屏链接已失效', 'The presentation link has expired.'],
   ['请使用大屏访问链接或管理员预览', 'Open an authorized presentation link.'],
@@ -23,7 +23,7 @@ const CONNECTION_MESSAGES = new Map([
 ]);
 
 function connectionMessage(message?: string) {
-  return (message && CONNECTION_MESSAGES.get(message)) || UNAVAILABLE;
+  return (message && CONNECTION_MESSAGES.get(message.replace(/ ?XCPC 大屏/g, '大屏'))) || UNAVAILABLE;
 }
 
 function playbackPosition(settings: ContestDisplaySettings, elapsed: number): {
@@ -92,6 +92,7 @@ function useDisplayFeed(examId: string, displayKey: string | undefined) {
     let active = true;
     let polling = false;
     let latestRevision = -1;
+    let validator: string | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const controller = new AbortController();
     const endpoint = new URL(`/api/exams/${encodeURIComponent(examId)}/contest-display`, location.origin);
@@ -111,12 +112,14 @@ function useDisplayFeed(examId: string, displayKey: string | undefined) {
 
     function unavailable(reason: string) {
       if (!active) return;
+      validator = null;
       setSnapshot(null);
       setMessage(reason);
     }
 
     function online() {
       streaming = true;
+      validator = null;
       clearTimeout(timer);
       timer = undefined;
     }
@@ -126,10 +129,22 @@ function useDisplayFeed(examId: string, displayKey: string | undefined) {
       if (polling) return;
       polling = true;
       try {
-        const response = await fetch(endpoint, { signal: controller.signal, cache: 'no-store' });
+        const response = await fetch(endpoint, { signal: controller.signal, cache: 'no-store',
+          ...(validator && { headers: { 'if-none-match': validator } }) });
         if (streaming || !active) return;
+        if (response.status === 304) {
+          const serverTime = Number(response.headers.get('x-contest-server-time'));
+          if (Number.isSafeInteger(serverTime) && serverTime > 0) setClockOffset(serverTime - Date.now());
+          return;
+        }
         const result = await response.json() as { data?: ContestDisplayResponse; message?: string };
-        if (response.ok && result.data) accept(result.data);
+        if (streaming || !active) return;
+        if (response.ok && result.data) {
+          if (result.data.revision >= latestRevision) {
+            validator = response.headers.get('etag');
+            accept(result.data);
+          }
+        }
         else unavailable(connectionMessage(result.message));
       } catch {
         if (!streaming) unavailable('Presentation disconnected. Reconnecting…');
@@ -273,7 +288,7 @@ export function ContestDisplay({ examId, displayKey }: { examId: string; display
   const animation = outgoing && frame && frame.key === outgoing.target && sameFreeze(outgoing.frame.snapshot, frame.snapshot) ? outgoing : null;
   const throughBlack = animation?.transition === 'dissolveBlack';
   const dissolve = animation && (animation.transition === 'dissolve' || throughBlack);
-  return <main ref={root} lang="en" className={styles.display} data-theme={settings?.theme || 'dark'} aria-label="XCPC Presentation">
+  return <main ref={root} lang="en" className={styles.display} data-theme={settings?.theme || 'dark'} aria-label="XCPC 大屏">
     {frame ? <>
       {throughBlack && <div className={styles.hiddenFrame} />}
       {dissolve && <DissolveMasks key={`masks:${frame.key}`} inId={`${maskId}-in`} outId={`${maskId}-out`}

@@ -11,8 +11,9 @@ import type { ChangeEvent } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { Check, ChevronLeft, ChevronRight, Download, FileText, LockOpen, Maximize2, Mic, Minimize2, Phone, Play, Printer, RefreshCw, Save, Search, Square, Trash2, Upload, UserPlus, X } from 'lucide-react';
 import { api } from './api';
-import { createProctorWebRtcReader, isProctorWebRtcPlaying } from '../../public/live-webrtc.js';
+import { playProctorWebRtcVideo, type ProctorWebRtcStatus } from '../../public/live-webrtc.js';
 import { ExamLoginRestrictionsPanel } from './ExamLoginRestrictionsPanel';
+import { LoginRequestHistory } from './LoginRequestHistory';
 import { ExamQAPanel } from './ExamQAPanel';
 import { MarkdownContent } from './MarkdownComposer';
 import { ExamScreenControlPanel } from './ExamScreenControlPanel';
@@ -72,7 +73,7 @@ interface Exam {
   allowTeamSubmissionView: boolean;
   leaderOnlySubmission: boolean;
   scoreboardFrozenAt: string | null;
-  problems?: Array<{ id: string; order: number; label?: string | null; hydroProblemId: string; title: string; problemType: string; hydroScore: number; scorePercent: number; score: number }>;
+  problems?: Array<{ id: string; order: number; label?: string | null; hydroProblemId: string; title: string; problemType: string; hydroScore: number; scorePercent: number; score: number; balloonColor?: string | null }>;
   rules: string;
   requireMiniProgram: boolean;
   requireFrontCamera: boolean;
@@ -318,49 +319,45 @@ function StreamingSegmentVideo({ segments, altFrame, alt }: { segments: MediaSeg
   return <span>无信号</span>;
 }
 
+const streamStatusText: Record<ProctorWebRtcStatus, string> = {
+  connecting: '正在连接 WebRTC',
+  waiting: '等待 WebRTC 首帧',
+  playing: '',
+  stalled: '等待实时画面',
+  retrying: '等待推流',
+  unsupported: '当前浏览器无法播放 WebRTC',
+};
+
 function WebRtcStreamVideo({ sessionId, channel, onPlayingChange, audible = false }: {
   sessionId: string; channel: LiveFrame['channel']; onPlayingChange?: (playing: boolean) => void; audible?: boolean;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const stalledTimerRef = useRef(0);
-  const readerRef = useRef<ReturnType<typeof createProctorWebRtcReader> | null>(null);
-  const hadFramesRef = useRef(false);
-  const restartRef = useRef<() => void>(() => {});
-  const [status, setStatus] = useState('正在连接 WebRTC');
+  const playerRef = useRef<ReturnType<typeof playProctorWebRtcVideo> | null>(null);
+  const [status, setStatus] = useState<ProctorWebRtcStatus>('connecting');
   const [soundBlocked, setSoundBlocked] = useState(false);
-  const audibleRef = useRef(audible); audibleRef.current = audible;
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    video.muted = !audible; setSoundBlocked(false);
-    if (audible) void video.play().catch(() => setSoundBlocked(true));
-  }, [audible]);
-  useEffect(() => {
-    onPlayingChange?.(false); setStatus('正在连接 WebRTC'); hadFramesRef.current = false;
-    const renderedVideo = videoRef.current;
-    const reader = createProctorWebRtcReader({
+    onPlayingChange?.(false);
+    setStatus('connecting');
+    const player = playProctorWebRtcVideo({
       url: `/api/media/whep?sessionId=${encodeURIComponent(sessionId)}&channel=${encodeURIComponent(channel)}`,
-      onTrack: event => {
-        const video = videoRef.current; if (!video) return;
-        const stream = video.srcObject as MediaStream | null || new MediaStream();
-        if (!stream.getTracks().some(track => track.id === event.track.id)) stream.addTrack(event.track);
-        video.srcObject = stream; video.muted = !audibleRef.current;
-        void video.play().catch(() => { if (audibleRef.current) setSoundBlocked(true); });
+      video,
+      audio: channel === 'DESKTOP_SCREEN',
+      onStatus: next => {
+        setStatus(next);
+        onPlayingChange?.(next === 'playing');
       },
-      onReset: () => { window.clearTimeout(stalledTimerRef.current); hadFramesRef.current = false; if (renderedVideo) renderedVideo.srcObject = null; },
-      onError: () => { setStatus('等待推流'); onPlayingChange?.(false); },
-      onConnectionState: state => { if (state === 'connected') { if (isProctorWebRtcPlaying(readerRef.current, videoRef.current)) { hadFramesRef.current = true; setStatus('WebRTC 直播中'); onPlayingChange?.(true); } else setStatus('等待 WebRTC 首帧'); } }
+      onAudioBlocked: setSoundBlocked,
     });
-    readerRef.current = reader;
-    restartRef.current = () => reader.restart();
-    return () => { window.clearTimeout(stalledTimerRef.current); restartRef.current = () => {}; readerRef.current = null; if (renderedVideo) { renderedVideo.muted = true; renderedVideo.pause(); renderedVideo.srcObject = null; } reader.close(); };
+    playerRef.current = player;
+    return () => { playerRef.current = null; player.close(); };
   }, [sessionId, channel, onPlayingChange]);
+  useEffect(() => { playerRef.current?.setAudible(audible); }, [sessionId, channel, onPlayingChange, audible]);
   return <>
-    <video ref={videoRef} autoPlay muted={!audible} playsInline controls={false}
-      onPlaying={() => { if (!isProctorWebRtcPlaying(readerRef.current, videoRef.current)) return; hadFramesRef.current = true; window.clearTimeout(stalledTimerRef.current); setStatus('WebRTC 直播中'); onPlayingChange?.(true); }}
-      onWaiting={() => { setStatus('等待 WebRTC 首帧'); onPlayingChange?.(false); window.clearTimeout(stalledTimerRef.current); if (hadFramesRef.current) stalledTimerRef.current = window.setTimeout(() => restartRef.current(), 15000); }} />
-    {status !== 'WebRTC 直播中' ? <span className="stream-status">{status}</span> : null}
-    {audible && soundBlocked ? <button type="button" className="monitor-audio-unlock" onClick={() => { const video = videoRef.current; if (video) { video.muted = false; void video.play().then(() => setSoundBlocked(false)).catch(() => setSoundBlocked(true)); } }}>点击播放当前考生声音</button> : null}
+    <video ref={videoRef} autoPlay muted playsInline />
+    {status !== 'playing' ? <span className="stream-status">{streamStatusText[status]}</span> : null}
+    {audible && soundBlocked ? <button type="button" className="monitor-audio-unlock" onClick={() => playerRef.current?.setAudible(true)}>点击播放当前考生声音</button> : null}
   </>;
 }
 
@@ -487,7 +484,7 @@ function alertTypeText(type: string) {
     PERIPHERAL_CHANGED: 'USB 外设异常',
     VIRTUAL_MACHINE: '虚拟机',
     MANUAL_NOTE: '人工记录',
-    OJ_LOGIN_FAILED: '评测服务连接异常'
+    OJ_LOGIN_FAILED: '考试浏览器登录失败'
   };
   return labels[type] || type;
 }
@@ -569,6 +566,7 @@ export function ExamDetailClient({
   const [knownLiveSessions, setKnownLiveSessions] = useState<ReadonlySet<string> | null>(null);
   const [selectedCandidateId, setSelectedCandidateId] = useState('');
   const [selectedRoomId, setSelectedRoomId] = useState('__all');
+  const [loginHistoryRefresh, setLoginHistoryRefresh] = useState(0);
   const [selectedSettingsRoomId, setSelectedSettingsRoomId] = useState('');
   const [selectedCandidateIds, setSelectedCandidateIds] = useState<string[]>([]);
   const [candidateRoomFilter, setCandidateRoomFilter] = useState('__all');
@@ -593,6 +591,7 @@ export function ExamDetailClient({
   const roomDetailDialog = useRef<HTMLDialogElement>(null);
   const [problemLabels, setProblemLabels] = useState<Record<string, string>>({});
   const [problemPercents, setProblemPercents] = useState<Record<string, number>>({});
+  const [problemBalloonColors, setProblemBalloonColors] = useState<Record<string, string | null>>({});
   const [roomImportRows, setRoomImportRows] = useState<ReturnType<typeof parseRoomRows>>([]);
   const [roomImportError, setRoomImportError] = useState('');
   const [roomEditorOpen, setRoomEditorOpen] = useState(false);
@@ -1103,6 +1102,7 @@ export function ExamDetailClient({
         body: JSON.stringify({ approved, reason })
       });
       await load();
+      setLoginHistoryRefresh(value => value + 1);
       setActiveLoginRequestId('');
       setSelectedLoginRequestIds((ids) => ids.filter((item) => item !== id));
     });
@@ -1121,6 +1121,7 @@ export function ExamDetailClient({
         )
       );
       await load();
+      setLoginHistoryRefresh(value => value + 1);
       setSelectedLoginRequestIds([]);
     });
   }
@@ -1442,13 +1443,19 @@ export function ExamDetailClient({
   async function saveProblemScores() {
     const problems = state?.exam.problems || [];
     if (!problems.length) return;
+    const allowBalloonColor = state?.exam.contestRule === 'XCPC';
     await runBusy('saveProblemScores', async () => {
       await api(`/api/exams/${examId}/problems`, {
         method: 'PATCH',
-        body: JSON.stringify({ problems: problems.map(problem => ({ id: problem.id, score: problemPercents[problem.id] ?? problem.score, label: problemLabels[problem.id] ?? problem.label ?? problemLabel(problem.order) })) })
+        body: JSON.stringify({ problems: problems.map(problem => ({
+          id: problem.id,
+          score: problemPercents[problem.id] ?? problem.score,
+          label: problemLabels[problem.id] ?? problem.label ?? problemLabel(problem.order),
+          ...(allowBalloonColor && Object.hasOwn(problemBalloonColors, problem.id) ? { balloonColor: problemBalloonColors[problem.id] } : {}),
+        })) }),
       });
-      setProblemPercents({}); setProblemLabels({});
       await load();
+      setProblemPercents({}); setProblemLabels({}); setProblemBalloonColors({});
     });
   }
 
@@ -1555,6 +1562,8 @@ export function ExamDetailClient({
     );
   }
 
+  const showBalloonColor = state.exam.contestRule === 'XCPC';
+  const savingProblemSettings = busyAction === 'saveProblemScores';
   return (
     <div className={tab === 'monitor' ? 'grid monitor-page' : 'grid'}>
       {pendingLock && !usbHandling ? (
@@ -1580,7 +1589,7 @@ export function ExamDetailClient({
                   赛制：{state.exam.contestRule === 'ACM' ? 'XCPC' : state.exam.contestRule} / 题目：{state.exam.problems?.length || 0} 道
           </div>
         </div>
-        <button className="button secondary" onClick={() => void load()}>
+        <button className="button secondary" onClick={() => { void load(); setLoginHistoryRefresh(value => value + 1); }}>
           <RefreshCw size={18} />
           刷新
         </button>
@@ -1698,6 +1707,8 @@ export function ExamDetailClient({
               </div>
             ))}
             {!filteredLoginRequests.length ? <div className="muted">当前筛选下暂无待审核请求</div> : null}
+            <LoginRequestHistory key={`${examId}:${selectedRoomId}`} examId={examId} roomId={selectedRoomId}
+              refresh={loginHistoryRefresh} roomNames={roomNamesByCandidateId} />
           </section>
 
           {activeLoginRequest ? (
@@ -1826,7 +1837,7 @@ export function ExamDetailClient({
             <button className={`button ${tab === 'qa' ? '' : 'secondary'}`} onClick={() => routeTo('qa')}>赛时答疑</button>
             {canManage ? <button className={`button ${tab === 'screen' ? '' : 'secondary'}`} onClick={() => routeTo('screen')}>屏幕控制</button> : null}
             <button className={`button ${tab === 'print' ? '' : 'secondary'}`} onClick={() => routeTo('print')}>打印{state.printJobs.some(job => job.status === 'PENDING') ? <span className="nav-badge">{state.printJobs.filter(job => job.status === 'PENDING').length}</span> : null}</button>
-            {currentUser?.role === 'SUPER_ADMIN' ? <button className="button secondary" onClick={() => router.push(`/dashboard/exams/${examId}/proctor-records`)}>监考记录</button> : null}
+            <button className="button secondary" onClick={() => router.push(`/dashboard/exams/${examId}/proctor-records`)}>监考记录</button>
             <button className="button secondary" onClick={() => router.push(`/dashboard/exams/${examId}/recordings`)}>历史录像</button>
           </nav>
         </div>
@@ -1977,9 +1988,9 @@ export function ExamDetailClient({
                             {busyAction === `unlock-${session.id}` ? '处理中' : '管理解锁'}
                           </button>
                         ) : null}
-                        <button className="button secondary" onClick={() => void retryOj(session.id)}>
-                          {isBrowserExam(state.exam.platform) ? `重新登录 ${browserExamPlatformName(state.exam.platform)}` : '重新连接评测服务'}
-                        </button>
+                        {isBrowserExam(state.exam.platform) ? <button className="button secondary" onClick={() => void retryOj(session.id)}>
+                          重新登录 {browserExamPlatformName(state.exam.platform)}
+                        </button> : null}
                         {showResume ? (
                           <button className="button" onClick={() => void resumeCandidate(candidate)} disabled={!canResume || busyAction === `resume-${candidate.id}`} title={resumeTitle}>
                             <Play size={18} />
@@ -2136,11 +2147,31 @@ export function ExamDetailClient({
             <section className="card grid exam-problem-management">
               <div className="table-toolbar">
                 <div><h2 style={{ margin: 0 }}>题目管理</h2><div className="muted">考试分数即本场题目满分。实际得分按原题得分 ÷ 原题满分 × 考试分数计算。题号最多 6 个字符。</div></div>
-                <button className="button" onClick={() => void saveProblemScores()} disabled={busyAction === 'saveProblemScores'}><Save size={18} />{busyAction === 'saveProblemScores' ? '保存中' : '保存题目分值'}</button>
+                <button className="button" onClick={() => void saveProblemScores()} disabled={savingProblemSettings}><Save size={18} />{savingProblemSettings ? '保存中' : showBalloonColor ? '保存题目设置' : '保存题目分值'}</button>
               </div>
-              <div className="table-scroll"><table className="table exam-problem-score-table"><thead><tr><th>题目编号</th><th>题目名称</th><th>原题满分</th><th>考试分数</th><th>本场满分</th></tr></thead><tbody>
-                {(state.exam.problems || []).map(problem => { const percent = problemPercents[problem.id] ?? problem.score; return <tr key={problem.id}><td><input aria-label={`${problem.title} 题号`} maxLength={6} value={problemLabels[problem.id] ?? problem.label ?? problemLabel(problem.order)} onChange={event => setProblemLabels(current => ({ ...current, [problem.id]: event.target.value }))} /></td><td>{problem.title}</td><td>{formatScore(problem.hydroScore)}</td><td><input aria-label={`${problem.title} 考试分数`} type="number" min={0} max={100000} step={1} value={percent} onChange={event => setProblemPercents(current => ({ ...current, [problem.id]: Math.min(100000, Math.max(0, Number(event.target.value))) }))} /></td><td><strong>{percent}</strong></td></tr>; })}
-                {!(state.exam.problems || []).length ? <tr><td colSpan={5} className="muted">当前考试暂无题目，请先在编辑考试中选择题目。</td></tr> : null}
+              <div className="table-scroll"><table className={`table exam-problem-score-table${showBalloonColor ? ' has-balloon-color' : ''}`}>
+                <thead><tr><th>题目编号</th><th>题目名称</th><th>原题满分</th><th>考试分数</th><th>本场满分</th>{showBalloonColor ? <th>气球颜色</th> : null}</tr></thead>
+                <tbody>{(state.exam.problems || []).map(problem => {
+                  const percent = problemPercents[problem.id] ?? problem.score;
+                  const balloonColor = Object.hasOwn(problemBalloonColors, problem.id) ? problemBalloonColors[problem.id] : problem.balloonColor;
+                  return <tr key={problem.id}>
+                    <td><input aria-label={`${problem.title} 题号`} maxLength={6} disabled={savingProblemSettings}
+                      value={problemLabels[problem.id] ?? problem.label ?? problemLabel(problem.order)}
+                      onChange={event => setProblemLabels(current => ({ ...current, [problem.id]: event.target.value }))} /></td>
+                    <td>{problem.title}</td><td>{formatScore(problem.hydroScore)}</td>
+                    <td><input aria-label={`${problem.title} 考试分数`} type="number" min={0} max={100000} step={1} value={percent} disabled={savingProblemSettings}
+                      onChange={event => setProblemPercents(current => ({ ...current, [problem.id]: Math.min(100000, Math.max(0, Number(event.target.value))) }))} /></td>
+                    <td><strong>{percent}</strong></td>
+                    {showBalloonColor ? <td><div className="exam-balloon-color">
+                      <input type="color" aria-label={`${problem.title} 气球颜色`} value={balloonColor?.toLowerCase() || '#808080'} disabled={savingProblemSettings}
+                        onChange={event => setProblemBalloonColors(current => ({ ...current, [problem.id]: event.target.value.toUpperCase() }))} />
+                      <span>{balloonColor || '默认'}</span>
+                      <button type="button" className="button secondary compact-button" aria-label={`${problem.title} 恢复默认气球颜色`}
+                        disabled={!balloonColor || savingProblemSettings} onClick={() => setProblemBalloonColors(current => ({ ...current, [problem.id]: null }))}>恢复默认</button>
+                    </div></td> : null}
+                  </tr>;
+                })}
+                {!(state.exam.problems || []).length ? <tr><td colSpan={showBalloonColor ? 6 : 5} className="muted">当前考试暂无题目，请先在编辑考试中选择题目。</td></tr> : null}
               </tbody></table></div>
             </section>
           ) : null}
@@ -2203,7 +2234,7 @@ export function ExamDetailClient({
               <div className="settings-checks">
                 {!isBrowserExam(examForm.platform) ? <TeamSubmissionViewSetting contestType={examForm.contestType} teamAccountMode={examForm.teamAccountMode} enabled={examForm.allowTeamSubmissionView} onChange={enabled => updateExamForm({ ...examForm, allowTeamSubmissionView: enabled })} helpClassName="muted" /> : null}
                 <label><span>保存完整考试录像 <input type="checkbox" role="switch" className="settings-switch" checked={examForm.saveFullRecording ?? false} onChange={(event) => updateExamForm({ ...examForm, saveFullRecording: event.target.checked })} /></span></label>
-                <label><span>保存异常前后各 20 秒录像 <input type="checkbox" role="switch" className="settings-switch" checked={examForm.saveIncidentRecording ?? false} onChange={(event) => updateExamForm({ ...examForm, saveIncidentRecording: event.target.checked })} /></span></label>
+                <label><span>保存异常前后各 30 秒录像 <input type="checkbox" role="switch" className="settings-switch" checked={examForm.saveIncidentRecording ?? false} onChange={(event) => updateExamForm({ ...examForm, saveIncidentRecording: event.target.checked })} /></span></label>
                 {!isBrowserExam(examForm.platform) ? <><label><span>展示通过测试点数目 <input type="checkbox" role="switch" className="settings-switch" checked={examForm.contestRule === 'KS' || examForm.showTestCaseCount} disabled={examForm.contestRule === 'KS'} onChange={(event) => updateExamForm({ ...examForm, showTestCaseCount: event.target.checked })} />{examForm.contestRule === 'KS' ? '（KS 固定开启）' : ''}</span></label>
                 <label><span>展示客观题成绩 <input type="checkbox" role="switch" className="settings-switch" checked={examForm.contestRule !== 'KS' && examForm.showObjectiveScore} disabled={examForm.contestRule === 'KS'} onChange={(event) => updateExamForm({ ...examForm, showObjectiveScore: event.target.checked })} />{examForm.contestRule === 'KS' ? '（KS 不显示得分）' : ''}</span></label>
                 <label><span>打印方式 <select value={examForm.printMode} onChange={(event) => updateExamForm({ ...examForm, printMode: event.target.value as Exam['printMode'], allowPrint: event.target.value !== 'DISABLED' })}><option value="DISABLED">不允许打印</option><option value="VIRTUAL">虚拟打印</option><option value="PHYSICAL">真实打印</option></select></span></label>

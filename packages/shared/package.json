@@ -16,10 +16,6 @@
       "types": "./src/webrtc-codecs.d.ts",
       "default": "./src/webrtc-codecs.js"
     },
-    "./recording-buffer": {
-      "types": "./src/recording-buffer.d.ts",
-      "default": "./src/recording-buffer.js"
-    },
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"

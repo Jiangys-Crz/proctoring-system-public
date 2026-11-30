@@ -34,12 +34,14 @@ function fixture(manager = false, allowOverviewRead = false) {
   const db: any = {
     systemSetting: { findUnique: async () => null },
     exam: {
-      findFirst: async () => manager ? { id: 'exam' } : null,
+      findFirst: async () => ({ id: 'exam', _count: { administrators: Number(manager) } }),
       findMany: async (q: any) => { queries.exams = q; return [{ id: 'exam', createdById: 'other-admin', administrators: [], _count: { candidates: 1 } }]; },
       findUnique: async (q: any) => { queries.exam = q; return { id: 'exam', endAt: new Date(Date.now() + 60_000), problems: [], candidates: [], rooms: [
         { id: 'room-a', proctors: [{ user: { id: user.id, passwordHash: 'synthetic-admin-hash' } }], candidates: [{ candidate }] },
       ], _count: { candidates: 1, submissions: 1 } }; },
     },
+    examAdministrator: { findUnique: async () => manager ? { examId: 'exam' } : null },
+    $queryRaw: async () => [{ candidateId: candidate.id }],
     candidate: { findUnique: async (q: any) => q.include ? { ...candidate, exam: { startAt: new Date(Date.now() - 60_000), endAt: new Date(Date.now() + 60_000) } } : ({ examId: 'exam' }),
       findMany: async (q: any) => q.where?.teamName ? [candidate, { ...candidate, id: 'candidate-b' }] : [candidate] },
     clientSession: {
@@ -89,23 +91,28 @@ test('exam managers can save only the Reaction logo mode without editing the con
   const user = { id: 'exam-admin', role: 'ADMIN' };
   const exams = new Map([['exam', 'SCHOOL'], ['other-exam', 'SCHOOL']]);
   let manageable = true;
+  let assignmentRevoked = false;
   let publicTest = false;
   let writes = 0;
-  class AuthError extends Error {}
+  class AuthError extends Error {
+    constructor(message: string, readonly status: number) { super(message); }
+  }
+  const tx = { $queryRaw: async () => [], exam: {
+    update: async ({ where, data }: { where: { id: string }; data: { reactionLogoMatchBy: string } }) => {
+      assert.deepEqual(Object.keys(data), ['reactionLogoMatchBy']);
+      if (!exams.has(where.id)) throw new Prisma.PrismaClientKnownRequestError('Exam not found', { code: 'P2025', clientVersion: 'test' });
+      writes++;
+      exams.set(where.id, data.reactionLogoMatchBy);
+      return data;
+    },
+  } };
   const load = loader({
     '@/lib/auth': { AuthError, requireUser: async () => user },
-    '@/lib/permissions': { canManageExam: async () => manageable },
+    '@/lib/permissions': { canManageExam: async (_user: unknown, _examId: string, locked?: typeof tx) =>
+      manageable && !(locked && assignmentRevoked) },
     '@/lib/public-test': { isPublicTestExam: async () => publicTest },
     '@/lib/exam-save': { saveExam: () => assert.fail('logo-only save must not call the contest editor') },
-    '@/lib/db': { prisma: { exam: {
-      update: async ({ where, data }: { where: { id: string }; data: { reactionLogoMatchBy: string } }) => {
-        assert.deepEqual(Object.keys(data), ['reactionLogoMatchBy']);
-        if (!exams.has(where.id)) throw new Prisma.PrismaClientKnownRequestError('Exam not found', { code: 'P2025', clientVersion: 'test' });
-        writes++;
-        exams.set(where.id, data.reactionLogoMatchBy);
-        return data;
-      },
-    } } },
+    '@/lib/db': { prisma: { $transaction: async (operation: (transaction: typeof tx) => unknown) => operation(tx) } },
   });
   const route = load('app/api/exams/[id]/route.ts');
   const change = (value: string, id = 'exam') => route.PATCH(new Request('http://localhost:4031/api/exams/' + id, {
@@ -122,6 +129,9 @@ test('exam managers can save only the Reaction logo mode without editing the con
   manageable = false;
   assert.equal((await change('SCHOOL')).status, 403);
   manageable = true;
+  assignmentRevoked = true;
+  assert.equal((await change('SCHOOL')).status, 403);
+  assignmentRevoked = false;
   publicTest = true;
   assert.equal((await change('SCHOOL')).status, 403);
   assert.equal(writes, 1);
@@ -176,10 +186,12 @@ test('print list and mutation enforce room ownership; unauthorized task never wr
   assert.deepEqual(f.queries.printUpdate.where.candidate.rooms.some.room.proctors.some, { userId: 'proctor-a' });
 });
 
-test('overview identities, submissions and counts use identical proctor room scope', async () => {
-  const f = fixture(false, true); const response = await f.load('app/api/exams/[id]/overview/route.ts').GET(request(), context);
+test('only assigned managers can view the exam leaderboard and its data', async () => {
+  const proctor = fixture();
+  assert.equal((await proctor.load('app/api/exams/[id]/overview/route.ts').GET(request(), context)).status, 403);
+  const f = fixture(true, true); const response = await f.load('app/api/exams/[id]/overview/route.ts').GET(request(), context);
   assert.equal(response.status, 200);
-  const scope = { rooms: { some: { room: { proctors: { some: { userId: 'proctor-a' } } } } } };
+  const scope = { examId: 'exam' };
   assert.deepEqual(f.queries.exam.include.candidates.where, scope);
   assert.deepEqual(f.queries.exam.include._count.select.candidates.where, scope);
   assert.deepEqual(f.queries.exam.include._count.select.submissions.where.candidate, scope);
@@ -192,6 +204,7 @@ test('room proctors cannot broadcast globally or see other-room targeted announc
   assert.ok(f.queries.announcements.where.OR.some((scope: any) => scope.candidateId === null));
   assert.deepEqual(f.queries.announcements.where.OR[1].candidate.rooms.some.room.proctors.some, { userId: 'proctor-a' });
   assert.equal((await route.POST(request({ action: 'announce', content: 'broadcast' }), context)).status, 403);
+  assert.equal((await route.POST(request({ action: 'publish', questionId: 'question-a', published: true }), context)).status, 403);
   assert.equal(f.writes(), 0);
   const managed = fixture(true); assert.equal((await managed.load('app/api/exams/[id]/qa/route.ts').POST(request({ action: 'announce', content: 'broadcast' }), context)).status, 201);
 });
@@ -200,7 +213,7 @@ test('exam list aggregate counts obey candidate room scope for ordinary proctors
   const f = fixture(); const response = await f.load('app/api/exams/route.ts').GET();
   assert.equal(response.status, 200);
   const candidateScope = f.queries.exams.include._count.select.candidates.where;
-  assert.deepEqual(candidateScope.OR[2].rooms.some.room.proctors.some, { userId: 'proctor-a' });
+  assert.deepEqual(candidateScope.OR, [{ exam: { administrators: { some: { userId: 'proctor-a' } } } }, { id: { in: ['candidate-a'] } }]);
   assert.deepEqual(f.queries.exams.include._count.select.loginRequests.where.candidate, candidateScope);
   assert.deepEqual(f.queries.exams.include._count.select.alerts.where.candidate, candidateScope);
 });

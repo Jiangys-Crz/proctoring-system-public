@@ -20,7 +20,7 @@ export function signContestLiveTarget(examId: string, teamId: string, sessionId:
 }
 
 export function assertContestLiveTarget(provided: string, examId: string, teamId: string, sessionId: string, channel: ContestLiveChannel, access: string) {
-  if (!validSignature(provided, signContestLiveTarget(examId, teamId, sessionId, channel, access))) throw new AuthError('无权查看该赛事直播画面', 403);
+  if (!validSignature(provided, signContestLiveTarget(examId, teamId, sessionId, channel, access))) throw new AuthError('无权查看本场 XCPC Live 画面', 403);
 }
 
 export function signContestLivePhotoTarget(examId: string, teamId: string, photoId: string, access: string) {
