@@ -6,7 +6,7 @@ import { AuthError, requireUser } from '@/lib/auth';
 import { canManageExam, getExamAccess } from '@/lib/permissions';
 import { isPublicTestExam } from '@/lib/public-test';
 import { saveExam } from '@/lib/exam-save';
-import { ExamSettingsError, normalizeExamSettings } from '@/lib/exam-settings';
+import { ExamSettingsError } from '@/lib/exam-settings';
 import { options, fail, ok, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 import { publicDto, PUBLIC_USER_SELECT } from '@/lib/public-dto';
 import { deleteExam } from '@/lib/exam-deletion';
@@ -31,7 +31,7 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
     const exam = await prisma.exam.findUnique({
       where: { id },
       include: {
-        ...(manageable ? { problems: { orderBy: { order: 'asc' } },
+        ...(manageable ? { problems: { orderBy: { order: 'asc' } }, candidates: { take: 1, select: { id: true } },
           administrators: { select: { user: { select: { id: true, username: true, realName: true, numberId: true } } } } } as const : {}),
         rooms: {
           ...(manageable ? {} : { where: { proctors: { some: { userId: user.id } } } }),
@@ -47,7 +47,8 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
       const { id, examCode, name, platform, startAt, latestStartAt, endAt, durationMinutes, contestType, contestRule, published, rooms } = exam;
       return ok(publicDto({ id, examCode, name, platform, startAt, latestStartAt, endAt, durationMinutes, contestType, contestRule, published, rooms, problems: [], administrators: [] }));
     }
-    return ok(publicDto({ ...exam, novaJudgeApiKeyConfigured: Boolean(exam.novaJudgeApiKey?.trim()), hydroBrowserApiKeyConfigured: Boolean(exam.hydroBrowserApiKey?.trim()), hydroBrowserEventFeedApiKeyConfigured: Boolean(exam.hydroBrowserEventFeedApiKey?.trim()) }));
+    const { candidates, ...settings } = exam;
+    return ok(publicDto({ ...settings, candidateRosterExists: Boolean(candidates?.length), novaJudgeApiKeyConfigured: Boolean(exam.novaJudgeApiKey?.trim()), hydroBrowserApiKeyConfigured: Boolean(exam.hydroBrowserApiKey?.trim()), hydroBrowserEventFeedApiKeyConfigured: Boolean(exam.hydroBrowserEventFeedApiKey?.trim()) }));
   } catch (error) {
     if (error instanceof AuthError) return fail(error.message, error.status);
     return fail(toErrorMessage(error), 500);
@@ -81,11 +82,6 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     const merged = EditableExamSchema.parse({ ...current, ...input,
       hydroBrowserApiKey: input.hydroBrowserApiKey?.trim() || current.hydroBrowserApiKey,
       hydroBrowserEventFeedApiKey: input.hydroBrowserEventFeedApiKey?.trim() || current.hydroBrowserEventFeedApiKey });
-    const normalized = normalizeExamSettings(merged);
-    if ((normalized.teamAccountMode !== current.teamAccountMode || normalized.contestType !== current.contestType)
-      && await prisma.candidate.count({ where: { examId: id } })) {
-      return fail('已有考生后不能切换比赛类型或团队账号方式，请先清空考生名单', 400);
-    }
     const exam = await saveExam({ ...merged, reactionLogoMatchBy }, user, id, input.novaJudgeApiKey,
       input.hydroBrowserApiKey, input.hydroBrowserEventFeedApiKey, current.updatedAt);
     return ok(exam);

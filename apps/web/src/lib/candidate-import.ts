@@ -1,3 +1,6 @@
+import { browserExamPlatformName, isBrowserExam, type CandidateImportRowSchema, type ExamPlatform } from '@cwnupaa/proctor-shared';
+import type { z } from 'zod';
+
 export function parseCsvLine(line: string) {
   const cells: string[] = [];
   let current = '';
@@ -44,9 +47,21 @@ export function parseCsvRecords(text: string) {
   return records.filter(cells => cells.some(cell => cell !== ''));
 }
 
-export function parseCandidateCsv(text: string) {
+export function candidateCredentialHeaders(platform: ExamPlatform = 'HYDRO') {
+  const name = isBrowserExam(platform) ? browserExamPlatformName(platform) : '';
+  const account = ['考号', '比赛账号', 'examNumber'];
+  const password = ['密码', '比赛密码', 'password'];
+  if (name) {
+    account.unshift(`${name} 账号`, `${name}账号`);
+    password.unshift(`${name} 密码`, `${name}密码`);
+  }
+  return [account, password] as const;
+}
+
+export function parseCandidateCsv(text: string, platform?: ExamPlatform) {
   const [headers, ...records] = parseCsvRecords(text);
   if (!headers) return [];
+  const [accountHeaders, passwordHeaders] = candidateCredentialHeaders(platform);
   const rows = records.map((cells) => {
     const row: Record<string, string> = {};
     headers.forEach((header, index) => {
@@ -68,8 +83,8 @@ export function parseCandidateCsv(text: string) {
       teamMembers: row['队伍成员姓名'] || row['队伍成员'] || row.teamMembers || undefined,
       teamMemberStudentIds: row['队伍成员学号'] || row['队伍成员对应学号'] || row.teamMemberStudentIds || undefined,
       memberOrder: memberOrderText?.trim() ? Number(memberOrderText) : undefined,
-      examNumber: row['考号'] || row['比赛账号'] || row.examNumber || '',
-      password: row['密码'] || row['比赛密码'] || row.password || '',
+      examNumber: accountHeaders.map(header => row[header]).find(Boolean) || '',
+      password: passwordHeaders.map(header => row[header]).find(Boolean) || '',
       seatNo: row['座位号'] || row.seatNo || '',
       roomName: row['考室'] || row['考室名称'] || row.roomName || undefined,
       isTeamLeader: ['是', 'true', '1'].includes((row['是否队长'] || row.isTeamLeader || '').toLowerCase()),
@@ -89,11 +104,12 @@ export function parseCandidateCsv(text: string) {
 }
 
 /** Team-account imports may contain one row per member in legacy exports. */
-export function mergeTeamCandidateRows(rows: ReturnType<typeof parseCandidateCsv>) {
+export function mergeTeamCandidateRows(rows: z.infer<typeof CandidateImportRowSchema>[]) {
   const groups = new Map<string, typeof rows>();
   for (const row of rows) {
     const key = row.teamName || row.examNumber;
-    groups.set(key, [...(groups.get(key) || []), row]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(row);
   }
   const split = (value: string) => value.split(/[、,，;；\s]+/).map(item => item.trim()).filter(Boolean);
   return [...groups.values()].map(unsorted => {

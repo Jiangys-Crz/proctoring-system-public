@@ -30,16 +30,19 @@ type ExamData = {
   allowedLanguages: string[]; showTestCaseCount: boolean; showObjectiveScore: boolean; allowPrint: boolean; printMode: PrintMode; allowTeamSubmissionView: boolean; leaderOnlySubmission: boolean;
   contestType: 'INDIVIDUAL' | 'TEAM'; teamAccountMode: 'MEMBER_ACCOUNTS' | 'TEAM_ACCOUNT'; requireMiniProgram: boolean; requireFrontCamera: boolean; saveFullRecording: boolean; saveIncidentRecording: boolean;
   reactionLogoMatchBy: ReactionLogoMatchBy;
+  candidateRosterExists: boolean;
   problems: Array<{ hydroProblemId: string; title: string }>;
   administrators: Array<{ user: { id: string; username: string | null; realName: string | null; numberId: string | null } }>;
 };
 export function ExamEditor({ examId }: { examId?: string }) {
   const router = useRouter();
   const [examCode, setExamCode] = useState('');
+  const [candidateRosterExists, setCandidateRosterExists] = useState(false);
   const [form, setForm] = useState(initialForm);
   const nova = form.platform === 'NOVAJUDGE';
   const hydroBrowser = form.platform === 'HYDRO_BROWSER';
   const browser = isBrowserExam(form.platform);
+  const browserFormatLocked = browser && candidateRosterExists;
   const legacyRule = !NATIVE_CONTEST_RULES.some(rule => rule === form.contestRule);
   const selectedLanguages = form.allowedLanguages.map(nativeExamLanguageFamily);
   const [problems, setProblems] = useState<SearchOption[]>([]);
@@ -80,6 +83,7 @@ export function ExamEditor({ examId }: { examId?: string }) {
     const controller = new AbortController();
     void request<ExamData>(`/api/exams/${examId}`, { signal: controller.signal }).then(exam => {
       setExamCode(exam.examCode);
+      setCandidateRosterExists(exam.candidateRosterExists);
       const start = toDatetimeLocalValue(exam.startAt).split('T');
       const printMode = exam.printMode === 'DISABLED' && exam.allowPrint ? 'PHYSICAL' : exam.printMode;
       setForm(normalizeContestFormat({ platform: exam.platform, platformBaseUrl: exam.platformBaseUrl, platformContestId: exam.platformContestId, hydroBrowserApiKey: '', hydroBrowserApiKeyConfigured: exam.hydroBrowserApiKeyConfigured ?? false, hydroBrowserEventFeedApiKey: '', hydroBrowserEventFeedApiKeyConfigured: exam.hydroBrowserEventFeedApiKeyConfigured ?? false, novaJudgeApiKey: '', novaJudgeTimezone: exam.novaJudgeTimezone || 'Asia/Shanghai', novaJudgeApiKeyConfigured: exam.novaJudgeApiKeyConfigured ?? false, name: exam.name, contestRule: exam.contestRule === 'ACM' ? 'XCPC' : exam.contestRule, startDate: start[0], startTime: start[1], durationMinutes: exam.durationMinutes,
@@ -195,14 +199,33 @@ export function ExamEditor({ examId }: { examId?: string }) {
             <h2>考试信息</h2>
           </div>
           <div className="exam-section-body">
-          <label>考试类型<select aria-label="考试类型" value={form.platform} disabled={Boolean(examId)} onChange={event => setForm({ ...form, platform: event.target.value as ExamPlatform, ...(event.target.value === 'NOVAJUDGE' ? { contestRule: 'XCPC', latestStartAt: '', freezeMinutes: 0 } : event.target.value === 'HYDRO_BROWSER' ? { contestRule: 'XCPC', contestType: 'INDIVIDUAL', teamAccountMode: 'MEMBER_ACCOUNTS', latestStartAt: '', freezeMinutes: 0, allowTeamSubmissionView: false, leaderOnlySubmission: false } : {}) })}><option value="HYDRO">本平台答题</option><option value="NOVAJUDGE">NovaJudge（监考与浏览器）</option><option value="HYDRO_BROWSER">HydroOJ（监考与浏览器）</option></select></label>
+          <label>考试类型<select aria-label="考试类型" value={form.platform} disabled={Boolean(examId)} onChange={event => {
+            const platform = event.target.value as ExamPlatform;
+            setForm(normalizeContestFormat({ ...form, platform, ...(isBrowserExam(platform) ? { contestRule: 'XCPC', latestStartAt: '', freezeMinutes: 0 } : {}) }));
+          }}><option value="HYDRO">本平台答题</option><option value="NOVAJUDGE">NovaJudge（监考与浏览器）</option><option value="HYDRO_BROWSER">HydroOJ（监考与浏览器）</option></select></label>
           {browser ? <div className="exam-time-preview"><span>赛制</span><strong>XCPC</strong></div> : null}
-          <div className="exam-time-preview"><span>考试编号</span><strong>{examCode || (form.startDate ? `${form.startDate.replaceAll('-', '')}XX（保存后自动生成）` : '保存后自动生成 10 位唯一编号')}</strong></div>{!hydroBrowser ? <div className="exam-form-columns">
-          {!nova ? <label>赛制<select aria-label="规则" value={form.contestRule} onChange={event => { const rule = event.target.value as Rule; setForm(normalizeContestFormat({ ...form, contestRule: rule })); }}>
-            {legacyRule ? <option value={form.contestRule} disabled>{form.contestRule}（历史赛制）</option> : null}
-            {NATIVE_CONTEST_RULES.map(rule => <option value={rule} key={rule}>{rule}</option>)}
-          </select></label> : null}
-          <label>比赛类型<select aria-label="比赛类型" value={form.contestType} disabled={!nova && !isXcpc(form.contestRule)} onChange={event => { const contestType = event.target.value as 'INDIVIDUAL' | 'TEAM'; setForm(normalizeContestFormat({ ...form, contestType })); }}>{nova || form.contestRule !== 'GPLT' ? <option value="INDIVIDUAL">个人赛</option> : null}{nova || isXcpc(form.contestRule) || form.contestRule === 'GPLT' ? <option value="TEAM">团队赛</option> : null}</select></label>{form.contestType === 'TEAM' ? <label>团队账号方式<select aria-label="团队账号方式" value={form.teamAccountMode} disabled={!nova && form.contestRule === 'GPLT'} onChange={event => { const teamAccountMode = event.target.value as 'MEMBER_ACCOUNTS' | 'TEAM_ACCOUNT'; setForm(normalizeContestFormat({ ...form, teamAccountMode })); }}><option value="MEMBER_ACCOUNTS">每个成员一个账号</option>{nova || form.contestRule !== 'GPLT' ? <option value="TEAM_ACCOUNT">一个队伍一个账号</option> : null}</select></label> : null}</div> : null}
+          <div className="exam-time-preview"><span>考试编号</span><strong>{examCode || (form.startDate ? `${form.startDate.replaceAll('-', '')}XX（保存后自动生成）` : '保存后自动生成 10 位唯一编号')}</strong></div>
+          <div className="exam-form-columns">
+            {!browser ? <label>赛制<select aria-label="规则" value={form.contestRule} onChange={event => { const rule = event.target.value as Rule; setForm(normalizeContestFormat({ ...form, contestRule: rule })); }}>
+              {legacyRule ? <option value={form.contestRule} disabled>{form.contestRule}（历史赛制）</option> : null}
+              {NATIVE_CONTEST_RULES.map(rule => <option value={rule} key={rule}>{rule}</option>)}
+            </select></label> : null}
+            <label>比赛类型<select aria-label="比赛类型" value={form.contestType} disabled={browserFormatLocked || (!browser && !isXcpc(form.contestRule))} onChange={event => {
+              const contestType = event.target.value as 'INDIVIDUAL' | 'TEAM';
+              setForm(normalizeContestFormat({ ...form, contestType }));
+            }}>
+              {browser || form.contestRule !== 'GPLT' ? <option value="INDIVIDUAL">个人赛</option> : null}
+              {browser || isXcpc(form.contestRule) || form.contestRule === 'GPLT' ? <option value="TEAM">团队赛</option> : null}
+            </select></label>
+            {form.contestType === 'TEAM' ? <label>团队账号方式<select aria-label="团队账号方式" value={form.teamAccountMode} disabled={browserFormatLocked || (!browser && form.contestRule === 'GPLT')} onChange={event => {
+              const teamAccountMode = event.target.value as 'MEMBER_ACCOUNTS' | 'TEAM_ACCOUNT';
+              setForm(normalizeContestFormat({ ...form, teamAccountMode }));
+            }}>
+              <option value="MEMBER_ACCOUNTS">每名成员一个账号</option>
+              {browser || form.contestRule !== 'GPLT' ? <option value="TEAM_ACCOUNT">全队共用一个账号</option> : null}
+            </select></label> : null}
+          </div>
+          {browserFormatLocked ? <p className="muted">清空考生名单后可修改比赛类型和团队账号方式。</p> : null}
           <label>标题<input required maxLength={200} placeholder="输入考试名称" value={form.name} onChange={event => setForm({ ...form, name: event.target.value })} /></label>
           <div className="exam-form-columns"><label>开始日期<input required type="date" value={form.startDate} onChange={event => setForm({ ...form, startDate: event.target.value })} /></label><label>开始时间<input required type="time" value={form.startTime} onChange={event => setForm({ ...form, startTime: event.target.value })} /></label><label>考试时长（分钟）<input required type="number" min={1} max={525600} step={1} value={form.durationMinutes || ''} onChange={event => setForm({ ...form, durationMinutes: Number(event.target.value) })} /></label></div>
           {!browser && (isXcpc(form.contestRule) ? <label>封榜时间（剩余分钟数）<input type="number" required min={0} max={Math.max(0, form.durationMinutes - 1)} step={1} value={form.freezeMinutes} onChange={event => setForm({ ...form, freezeMinutes: Number(event.target.value) })} /></label> : <label>最晚开始时间<input type="datetime-local" min={form.startDate && form.startTime ? `${form.startDate}T${form.startTime}` : undefined} value={form.latestStartAt} onChange={event => setForm({ ...form, latestStartAt: event.target.value })} /></label>)}

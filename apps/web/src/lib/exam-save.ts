@@ -52,12 +52,13 @@ export async function saveExam(input: ExamSettingsInput & { reactionLogoMatchBy?
       if (typeof actor !== 'string' && !await canManageExam(actor, examId, tx)) {
         throw new ExamSettingsError('无权编辑该考试', 403);
       }
-      if (!nativeRule) {
-        const { contestRule } = await tx.exam.findUniqueOrThrow({ where: { id: examId }, select: { contestRule: true } });
-        if (contestRule !== input.contestRule) throw new ExamSettingsError('历史赛制仅适用于原有考试');
+      const current = await tx.exam.findUniqueOrThrow({ where: { id: examId } });
+      if (!nativeRule && current.contestRule !== input.contestRule) throw new ExamSettingsError('历史赛制仅适用于原有考试');
+      if ((settings.contestType !== current.contestType || settings.teamAccountMode !== current.teamAccountMode)
+        && await tx.candidate.count({ where: { examId } })) {
+        throw new ExamSettingsError('已有考生后不能切换比赛类型或团队账号方式，请先清空考生名单');
       }
       if (browser) {
-        const current = await tx.exam.findUniqueOrThrow({ where: { id: examId } });
         if (expectedUpdatedAt && +current.updatedAt !== +expectedUpdatedAt) {
           throw new ExamSettingsError('考试配置已更新，请刷新后重试', 409);
         }

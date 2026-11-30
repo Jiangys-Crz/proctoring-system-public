@@ -142,30 +142,38 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     const user = await requireUser(request); const { id } = await context.params;
     if (!(await canManageExam(user, id))) return fail('无权管理该考试的考生', 403);
     const input = await parseBody(request, ImportSchema);
-    const exam = await prisma.exam.findUnique({ where: { id } });
-    if (!exam) return fail('考试不存在', 404);
-    let importRows = input.rows;
-    if (exam.contestType === 'TEAM' && exam.teamAccountMode === 'TEAM_ACCOUNT') {
-      try {
+    const result = await prisma.$transaction(async tx => {
+      // Read the format and existing team members under the same lock as exam edits and other imports.
+      await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${id} FOR UPDATE`;
+      const exam = await tx.exam.findUnique({ where: { id }, select: { platform: true, contestRule: true, contestType: true, teamAccountMode: true } });
+      if (!exam) return null;
+      let importRows = input.rows;
+      if (exam.contestType === 'TEAM' && exam.teamAccountMode === 'TEAM_ACCOUNT') {
+        const teams = new Map<string, CandidateImportRow[]>();
+        for (const row of input.rows) {
+          const teamName = clean(row.teamName);
+          if (!teamName) throw new RequestParseError('团队赛必须填写队伍名称');
+          if (!teams.has(teamName)) teams.set(teamName, []);
+          teams.get(teamName)!.push({ ...row, teamName });
+        }
         const expanded: CandidateImportRow[] = [];
-        for (const teamName of new Set(input.rows.map(r => r.teamName).filter(Boolean))) {
-          const incoming = input.rows.filter(r => r.teamName === teamName);
-          const existing = await prisma.candidate.findFirst({ where: { examId: id, teamName } });
+        for (const [teamName, incoming] of teams) {
+          const existing = await tx.candidate.findFirst({ where: { examId: id, teamName } });
           const roster = existing?.teamRoster;
           const names = (existing?.teamMembers || existing?.name || '').split(/[、,，;；\s]+/).filter(Boolean), ids = (existing?.teamMemberStudentIds || existing?.studentId || '').split(/[、,，;；\s]+/).filter(Boolean);
           const previous = Array.isArray(roster) && roster.length ? roster.map(r => CandidateImportRowSchema.parse(r)) : existing ? names.map((name, index) => CandidateImportRowSchema.parse({ ...existing, teamRoster: undefined, teamMembers: undefined, teamMemberStudentIds: undefined, name, studentId: ids[index], memberOrder: index + 1, examNumber: index ? '' : existing.examNumber, password: index ? '' : existing.password, isTeamLeader: index === 0 })) : [];
-          const orders = new Set(incoming.map(r => r.memberOrder || 1));
-          expanded.push(...previous.filter(r => !orders.has(r.memberOrder || 1)), ...incoming);
+          const orders = new Set(incoming.map(row => row.memberOrder || 1));
+          expanded.push(...previous.filter(row => !orders.has(row.memberOrder || 1)).map(row => ({ ...row, teamName })), ...incoming);
         }
-        if (input.rows.some(r => !r.teamName)) return fail('团队赛必须填写队伍名称', 400);
-        importRows = mergeTeamCandidateRows(expanded as unknown as Parameters<typeof mergeTeamCandidateRows>[0]).map(row => CandidateImportRowSchema.parse(row));
-      } catch (error) { return fail(error instanceof Error ? error.message : '队伍成员信息不正确', 400); }
-    }
-    const rows = importRows.map(row => normalizeRow(row, exam.contestRule, exam.contestType));
-    const errors = validateRows(exam.contestRule, exam.contestType, exam.teamAccountMode, rows);
-    if (errors.length) return fail(errors.join('；'), 400, errors);
-    const result = await prisma.$transaction(async tx => {
-      await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${id} FOR UPDATE`;
+        try {
+          importRows = mergeTeamCandidateRows(expanded).map(row => CandidateImportRowSchema.parse(row));
+        } catch (error) {
+          throw new RequestParseError(error instanceof Error ? error.message : '队伍成员信息不正确');
+        }
+      }
+      const rows = importRows.map(row => normalizeRow(row, exam.contestRule, exam.contestType));
+      const errors = validateRows(exam.contestRule, exam.contestType, exam.teamAccountMode, rows);
+      if (errors.length) throw new RequestParseError(errors.join('；'), errors);
       const roomNames = [...new Set(importRows.map(row => clean(row.roomName)).filter((name): name is string => Boolean(name)))];
       const rooms = roomNames.length ? await tx.examRoom.findMany({ where: { examId: id, name: { in: roomNames } } }) : [];
       const roomIds = new Map(rooms.map(room => [room.name, room.id]));
@@ -202,10 +210,11 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
         await tx.examRoomCandidate.deleteMany({ where: { candidateId: { in: [...assignments.keys()] }, room: { examId: id } } });
         await tx.examRoomCandidate.createMany({ data: [...assignments].map(([candidateId, roomId]) => ({ candidateId, roomId })) });
       }
-      return saved;
+      return { exam, saved };
     }, { timeout: 60_000 });
-    if (isContestLiveSupported(exam.platform, exam.contestRule)) await pruneContestLiveRosterConnections(id);
-    return ok({ imported: result.length, candidates: result });
+    if (!result) return fail('考试不存在', 404);
+    if (isContestLiveSupported(result.exam.platform, result.exam.contestRule)) await pruneContestLiveRosterConnections(id);
+    return ok({ imported: result.saved.length, candidates: result.saved });
   } catch (error) {
     if (error instanceof AuthError) return fail(error.message, error.status);
     if (error instanceof RequestParseError) return fail(error.message, 400, error.details);

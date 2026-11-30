@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as XLSX from 'xlsx';
 import { CandidateImportRowSchema } from '@cwnupaa/proctor-shared';
-import { readCandidateImportFile } from '../src/lib/candidate-import-file';
+import { candidateImportTemplateRows, readCandidateImportFile } from '../src/lib/candidate-import-file';
 import { mergeTeamCandidateRows } from '../src/lib/candidate-import';
 
 function spreadsheet(rows: unknown[][], bookType: 'xlsx' | 'xls' = 'xlsx', formatIds = false) {
@@ -63,4 +63,36 @@ test('legacy per-member Excel exports can still be consolidated for team account
   assert.equal(combined.length, 1);
   assert.equal(combined[0].teamMembers, '张三、李四');
   assert.equal(combined[0].roomName, '第一考室');
+});
+
+test('browser exam templates import account credentials for each configured contest format', async () => {
+  for (const [platform, name] of [['NOVAJUDGE', 'NovaJudge'], ['HYDRO_BROWSER', 'HydroOJ']] as const) {
+    const individual = { platform, contestRule: 'XCPC', contestType: 'INDIVIDUAL', teamAccountMode: 'MEMBER_ACCOUNTS' } as const;
+    const personalTemplate = candidateImportTemplateRows(individual);
+    assert.deepEqual(personalTemplate[0].slice(1, 3), [`${name} 账号`, `${name} 密码`]);
+    assert.ok(!personalTemplate[0].includes('队伍名称'));
+    const { rows: individuals } = await readCandidateImportFile(spreadsheet(personalTemplate), individual);
+    assert.deepEqual(individuals.map(row => [row.examNumber, row.password]), [['1001', 'pass001']]);
+
+    const team = { ...individual, contestType: 'TEAM' } as const;
+    const { rows: members } = await readCandidateImportFile(spreadsheet(candidateImportTemplateRows(team)), team);
+    assert.deepEqual(members.map(row => [row.teamName, row.memberOrder, row.examNumber, row.password]), [
+      ['一队', 1, '1001', 'pass001'], ['一队', 2, '1002', 'pass002']
+    ]);
+
+    const shared = { ...team, teamAccountMode: 'TEAM_ACCOUNT' } as const;
+    const { rows } = await readCandidateImportFile(spreadsheet(candidateImportTemplateRows(shared)), shared);
+    assert.deepEqual(rows.map(row => [row.examNumber, row.password]), [['1001', 'pass001'], ['', '']]);
+    const [account] = mergeTeamCandidateRows(rows);
+    assert.equal(account.examNumber, '1001');
+    assert.equal(account.teamMembers, '张三、李四');
+  }
+});
+
+test('browser exam imports accept legacy credentials and check platform and team headers', async () => {
+  const format = { platform: 'HYDRO_BROWSER', contestType: 'TEAM' } as const;
+  const legacy = spreadsheet([['队伍名称', '比赛账号', '比赛密码', '座位号'], ['一队', 'T001', 'pw', 'A01']]);
+  assert.equal((await readCandidateImportFile(legacy, format)).rows[0].examNumber, 'T001');
+  await assert.rejects(readCandidateImportFile(spreadsheet([['NovaJudge 账号', 'NovaJudge 密码', '座位号', '队伍名称']]), format), /表头缺少.*HydroOJ 账号/);
+  await assert.rejects(readCandidateImportFile(spreadsheet([['HydroOJ账号', 'HydroOJ密码', '座位号']]), format), /表头缺少.*队伍名称/);
 });

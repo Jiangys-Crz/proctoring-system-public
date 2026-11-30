@@ -20,9 +20,9 @@ import { ExamScreenControlPanel } from './ExamScreenControlPanel';
 import { ExternalBoardSettings } from './ExternalBoardSettings';
 import { VoiceCallPanel } from './VoiceCallPanel';
 import { AlertEvidencePlayer, type AlertEvidence } from './AlertEvidencePlayer';
-import { parseCandidateCsv, mergeTeamCandidateRows } from '@/lib/candidate-import';
+import { candidateCredentialHeaders, type parseCandidateCsv } from '@/lib/candidate-import';
 import { participationOptions, normalizeParticipationGroup, participationGroupLabel, isXcpcLeaderboard } from '@cwnupaa/proctor-shared/leaderboard';
-import { readCandidateImportFile } from '@/lib/candidate-import-file';
+import { candidateImportTemplateRows, readCandidateImportFile } from '@/lib/candidate-import-file';
 import { datetimeLocalToIso, toDatetimeLocalValue } from '@/lib/datetime-local';
 import { candidateStartDeadline, effectiveEnd, problemLabel } from '@/lib/contest-rules';
 import { monitorCandidates, monitorCandidatePage, type MonitorSearchField } from './monitor-candidates';
@@ -575,7 +575,6 @@ export function ExamDetailClient({
   const [candidateDraft, setCandidateDraft] = useState<CandidateDraft>(candidateToDraft());
   const [candidateEditorOpen, setCandidateEditorOpen] = useState(false);
   const [candidateDraftRoomId, setCandidateDraftRoomId] = useState('__none');
-  const [candidateCsv, setCandidateCsv] = useState('');
   const [candidateImportRows, setCandidateImportRows] = useState<ReturnType<typeof parseCandidateCsv>>([]);
   const [candidateImportFileName, setCandidateImportFileName] = useState('');
   const [candidateImportReading, setCandidateImportReading] = useState(false);
@@ -607,6 +606,8 @@ export function ExamDetailClient({
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [monitorSound, setMonitorSound] = useState(true);
   const [examForm, setExamForm] = useState<Exam | null>(null);
+  const browserExamForm = examForm !== null && isBrowserExam(examForm.platform);
+  const browserFormatLocked = browserExamForm && Boolean(state?.candidates.length);
   const legacyRule = examForm !== null && !NATIVE_CONTEST_RULES.some(rule => rule === examForm.contestRule);
   const [examFormDirty, setExamFormDirty] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
@@ -972,7 +973,6 @@ export function ExamDetailClient({
     setCandidateDraft(candidateToDraft(candidate));
     setCandidateDraftRoomId(candidate ? state?.rooms.find((room) => room.candidates.some(({ candidate: item }) => item.id === candidate.id))?.id || '__none' : '__none');
     if (!candidate) {
-      setCandidateCsv('');
       setCandidateImportRows([]);
       setCandidateImportFileName('');
       setCandidateImportError('');
@@ -1237,10 +1237,9 @@ export function ExamDetailClient({
     setCandidateImportError('');
     await runBusy('importCandidates', async () => {
       try {
-        const rows = parseCandidateCsv(candidateCsv);
         await api(`/api/exams/${examId}/candidates`, {
           method: 'POST',
-          body: JSON.stringify({ rows })
+          body: JSON.stringify({ rows: candidateImportRows })
         });
         setCandidateEditorOpen(false);
         await load();
@@ -1476,14 +1475,14 @@ export function ExamDetailClient({
   }
 
   async function downloadTemplate() {
+    if (!state) return;
+    const { exam } = state;
     const XLSX = await import('xlsx');
-    const headers = ['姓名', '考号', '密码', '考室', '座位号', '组别', '学校', '学院', '年级', '学号', '是否排名', '专业', '班级'];
-    const sample = ['张三', '1001', 'pass001', '', 'A01', participationOptions(state?.exam.contestRule || '')[0]?.label || '', '西华师范大学', '计算机学院', '2026', '20260001', '是', '', ''];
-    if (state?.exam.contestType === 'TEAM') { headers.push('队伍名称', '成员次序'); sample.push('一队', '1'); }
-    const sheet = XLSX.utils.aoa_to_sheet([headers, sample]);
+    const sheet = XLSX.utils.aoa_to_sheet(candidateImportTemplateRows(exam));
     const book = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(book, sheet, '考生导入模板');
-    XLSX.writeFile(book, `${state?.exam.name || '考试'}-考生导入模板.xlsx`);
+    const format = isBrowserExam(exam.platform) ? `-${exam.contestType === 'TEAM' ? '团队赛' : '个人赛'}` : '';
+    XLSX.writeFile(book, `${exam.name || '考试'}${format}-考生导入模板.xlsx`);
   }
 
   async function readCandidateFile(event: ChangeEvent<HTMLInputElement>) {
@@ -1493,11 +1492,9 @@ export function ExamDetailClient({
     setCandidateImportReading(true);
     setCandidateImportFileName(file.name);
     setCandidateImportError('');
-    setCandidateCsv('');
     setCandidateImportRows([]);
     try {
-      const { text, rows } = await readCandidateImportFile(file);
-      setCandidateCsv(text);
+      const { rows } = await readCandidateImportFile(file, state?.exam);
       setCandidateImportRows(rows);
     } catch (err) {
       input.value = '';
@@ -1564,6 +1561,9 @@ export function ExamDetailClient({
 
   const showBalloonColor = state.exam.contestRule === 'XCPC';
   const savingProblemSettings = busyAction === 'saveProblemScores';
+  const browserRoster = isBrowserExam(state.exam.platform);
+  const teamRosterImport = state.exam.contestType === 'TEAM';
+  const [[candidateAccountLabel], [candidatePasswordLabel]] = candidateCredentialHeaders(state.exam.platform);
   return (
     <div className={tab === 'monitor' ? 'grid monitor-page' : 'grid'}>
       {pendingLock && !usbHandling ? (
@@ -2195,21 +2195,28 @@ export function ExamDetailClient({
                   考试名称
                   <input value={examForm.name} onChange={(event) => updateExamForm({ ...examForm, name: event.target.value })} />
                 </label>
-                {examForm.platform !== 'HYDRO_BROWSER' ? <><label>
+                <label>
                   比赛类型
-                  <select value={examForm.contestType} disabled={examForm.platform !== 'NOVAJUDGE' && examForm.contestRule !== 'XCPC'} onChange={(event) => updateExamForm({ ...examForm, contestType: event.target.value as 'INDIVIDUAL' | 'TEAM' })}>
-                    {examForm.platform === 'NOVAJUDGE' || examForm.contestRule !== 'GPLT' ? <option value="INDIVIDUAL">个人赛</option> : null}
-                    {examForm.platform === 'NOVAJUDGE' || ['XCPC', 'GPLT'].includes(examForm.contestRule) ? <option value="TEAM">团队赛</option> : null}
+                  <select aria-label="比赛类型" value={examForm.contestType} disabled={browserFormatLocked || (!browserExamForm && examForm.contestRule !== 'XCPC')} onChange={(event) => updateExamForm({ ...examForm, contestType: event.target.value as 'INDIVIDUAL' | 'TEAM' })}>
+                    {browserExamForm || examForm.contestRule !== 'GPLT' ? <option value="INDIVIDUAL">个人赛</option> : null}
+                    {browserExamForm || ['XCPC', 'GPLT'].includes(examForm.contestRule) ? <option value="TEAM">团队赛</option> : null}
                   </select>
                 </label>
-                {examForm.platform === 'HYDRO' ? <label>
+                {!browserExamForm ? <label>
                   赛制
                   <select value={examForm.contestRule} onChange={(event) => { const contestRule = event.target.value as Exam['contestRule']; updateExamForm({ ...examForm, contestRule, flexible: contestRule !== 'XCPC' && examForm.flexible }); }}>
                     {legacyRule ? <option value={examForm.contestRule} disabled>{examForm.contestRule}（历史赛制）</option> : null}
                     {NATIVE_CONTEST_RULES.map(rule => <option value={rule} key={rule}>{rule}</option>)}
                   </select>
-                </label> : null}</> : null}
-                {examForm.platform !== 'HYDRO_BROWSER' && examForm.contestType === 'TEAM' ? <label>团队账号方式<select value={examForm.teamAccountMode} disabled={examForm.platform !== 'NOVAJUDGE' && examForm.contestRule === 'GPLT'} onChange={(event) => updateExamForm({ ...examForm, teamAccountMode: event.target.value as 'MEMBER_ACCOUNTS' | 'TEAM_ACCOUNT' })}><option value="MEMBER_ACCOUNTS">每名成员一个账号</option>{examForm.platform === 'NOVAJUDGE' || examForm.contestRule !== 'GPLT' ? <option value="TEAM_ACCOUNT">全队共用一个账号</option> : null}</select></label> : null}
+                </label> : null}
+                {examForm.contestType === 'TEAM' ? <label>
+                  团队账号方式
+                  <select aria-label="团队账号方式" value={examForm.teamAccountMode} disabled={browserFormatLocked || (!browserExamForm && examForm.contestRule === 'GPLT')} onChange={(event) => updateExamForm({ ...examForm, teamAccountMode: event.target.value as 'MEMBER_ACCOUNTS' | 'TEAM_ACCOUNT' })}>
+                    <option value="MEMBER_ACCOUNTS">每名成员一个账号</option>
+                    {browserExamForm || examForm.contestRule !== 'GPLT' ? <option value="TEAM_ACCOUNT">全队共用一个账号</option> : null}
+                  </select>
+                </label> : null}
+                {browserFormatLocked ? <p className="muted">清空考生名单后可修改比赛类型和团队账号方式。</p> : null}
                 <label>
                   开始时间
                   <input type="datetime-local" value={examForm.startAt} onChange={(event) => updateExamForm({ ...examForm, startAt: event.target.value })} />
@@ -2301,11 +2308,11 @@ export function ExamDetailClient({
                     <thead>
                       <tr>
                         <th className="check-col"><input type="checkbox" checked={allFilteredCandidatesSelected} onChange={(event) => setSelectedCandidateIds(event.target.checked ? Array.from(new Set([...selectedCandidateIds, ...filteredCandidates.map((candidate) => candidate.id)])) : selectedCandidateIds.filter((id) => !filteredCandidates.some((candidate) => candidate.id === id)))} /></th>
-                        <th>考号</th>
+                        <th>{candidateAccountLabel}</th>
                         {state.exam.contestType === 'TEAM' ? <th>队伍名</th> : null}
                         <th>组别</th>
                         <th>{state.exam.contestType === 'TEAM' && state.exam.teamAccountMode === 'TEAM_ACCOUNT' ? '队伍成员姓名' : '姓名'}</th>
-                        <th>密码</th>
+                        <th>{candidatePasswordLabel}</th>
                         <th>学校</th>
                         {state.exam.contestType === 'TEAM' && state.exam.teamAccountMode === 'TEAM_ACCOUNT' ? null : <th>学院</th>}
                         {state.exam.contestType === 'TEAM' && state.exam.teamAccountMode === 'TEAM_ACCOUNT' ? null : <th>专业</th>}
@@ -2372,8 +2379,8 @@ export function ExamDetailClient({
                       <label>参赛组别{participationOptions(state.exam.contestRule).length ? <select aria-label="参赛组别" value={normalizeParticipationGroup(state.exam.contestRule, candidateDraft.groupName)} onChange={event => setCandidateDraft({ ...candidateDraft, groupName: event.target.value, ...(isXcpcLeaderboard(state.exam.contestRule) ? { ranked: event.target.value !== 'star' } : {}) })}><option value="" disabled>请选择参赛组别</option>{participationOptions(state.exam.contestRule).map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select> : <input value={candidateDraft.groupName} onChange={event => setCandidateDraft({ ...candidateDraft, groupName: event.target.value })} />}</label>
                       <label>姓名<input value={candidateDraft.name} onChange={(event) => setCandidateDraft({ ...candidateDraft, name: event.target.value })} /></label>
                       <label>学号<input value={candidateDraft.studentId} onChange={(event) => setCandidateDraft({ ...candidateDraft, studentId: event.target.value })} /></label>
-                      <label>考号<input value={candidateDraft.examNumber} onChange={(event) => setCandidateDraft({ ...candidateDraft, examNumber: event.target.value })} /></label>
-                      <label>密码<input value={candidateDraft.password} onChange={(event) => setCandidateDraft({ ...candidateDraft, password: event.target.value })} /></label>
+                      <label>{candidateAccountLabel}<input value={candidateDraft.examNumber} onChange={(event) => setCandidateDraft({ ...candidateDraft, examNumber: event.target.value })} /></label>
+                      <label>{candidatePasswordLabel}<input value={candidateDraft.password} onChange={(event) => setCandidateDraft({ ...candidateDraft, password: event.target.value })} /></label>
                       <label>学校<input value={candidateDraft.school} onChange={(event) => setCandidateDraft({ ...candidateDraft, school: event.target.value })} /></label>
                       <label>学院<input value={candidateDraft.college} onChange={(event) => setCandidateDraft({ ...candidateDraft, college: event.target.value })} /> </label>
                       <label>专业<input value={candidateDraft.major} onChange={(event) => setCandidateDraft({ ...candidateDraft, major: event.target.value })} /></label>
@@ -2403,30 +2410,32 @@ export function ExamDetailClient({
                     {!candidateDraft.id && candidateAddMode === 'batch' ? (
                       <section className="candidate-import-box form">
                         <div className="modal-title">
-                          <h3 style={{ margin: 0 }}>批量导入</h3>
+                          <h3 style={{ margin: 0 }}>{browserRoster ? teamRosterImport ? '团队赛批量导入' : '个人赛批量导入' : '批量导入'}</h3>
                           <button className="button secondary" type="button" onClick={() => void downloadTemplate()}>
                             <Download size={18} />
                             下载模板
                           </button>
                         </div>
-                        {state.exam.contestType === 'TEAM' ? <div className="muted">
-                          {state.exam.teamAccountMode === 'TEAM_ACCOUNT' ? '每名成员一行，按队伍名称匹配、成员次序排序；仅 1 号队长填写考号和密码，其余成员留空。' : '每名成员一行，每人填写考号和密码；按队伍名称匹配，成员次序 1 为队长。'}
-                        </div> : null}
+                        {teamRosterImport ? <div className="muted">
+                          每名成员一行。同队成员填写相同的队伍名称，成员次序 1 为队长。{state.exam.teamAccountMode === 'TEAM_ACCOUNT'
+                            ? `全队共用一个账号，只在队长一行填写${candidateAccountLabel}、${candidatePasswordLabel}和座位号。`
+                            : `每名成员填写自己的${candidateAccountLabel}、${candidatePasswordLabel}和座位号。`}
+                        </div> : browserRoster ? <div className="muted">每位考生一行，填写本人在该比赛中使用的{candidateAccountLabel}和{candidatePasswordLabel}。</div> : null}
                         <label>
                           选择模板表格
                           <input type="file" accept=".xlsx,.xls,.csv" disabled={candidateImportReading || busyAction === 'importCandidates'} onChange={(event) => void readCandidateFile(event)} />
                         </label>
                         <div role="status" aria-live="polite">
-                          {candidateImportReading ? `正在读取 ${candidateImportFileName}…` : candidateImportRows.length ? `${candidateImportFileName}：已识别 ${candidateImportRows.length} 条考生数据，请点击“批量导入考生”完成导入。` : candidateImportFileName || '请选择填写好的模板文件'}
+                          {candidateImportReading ? `正在读取 ${candidateImportFileName}…` : candidateImportRows.length ? `${candidateImportFileName}：已识别 ${candidateImportRows.length} ${browserRoster ? '行' : '条考生数据'}，请点击“批量导入考生”完成导入。` : candidateImportFileName || '请选择填写好的模板文件'}
                         </div>
                         {candidateImportError ? <div role="alert" style={{ color: 'var(--danger)' }}>{candidateImportError}</div> : null}
                         {candidateImportRows.length ? (
                           <div style={{ overflowX: 'auto' }}>
                             <table className="table">
-                              <thead><tr><th>考号</th><th>姓名 / 队伍</th><th>学号</th><th>考室</th></tr></thead>
+                              <thead><tr><th>{candidateAccountLabel}</th><th>姓名</th>{teamRosterImport ? <><th>队伍名称</th><th>成员次序</th></> : null}<th>学号</th><th>考室</th></tr></thead>
                               <tbody>
                                 {candidateImportRows.slice(0, 5).map((row, index) => (
-                                  <tr key={index}><td>{row.examNumber || '—'}</td><td>{row.teamName || row.name || '—'}</td><td>{row.teamMemberStudentIds || row.studentId || '—'}</td><td>{row.roomName || '未分配'}</td></tr>
+                                  <tr key={index}><td>{row.examNumber || '—'}</td><td>{row.teamMembers || row.name || '—'}</td>{teamRosterImport ? <><td>{row.teamName || '—'}</td><td>{row.memberOrder ?? '—'}</td></> : null}<td>{row.teamMemberStudentIds || row.studentId || '—'}</td><td>{row.roomName || '未分配'}</td></tr>
                                 ))}
                               </tbody>
                             </table>
