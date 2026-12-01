@@ -2,15 +2,15 @@
 
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type { ContestDisplayResponse } from '@/lib/contest-display-contract';
-import type { ContestLiveProblem } from '@/lib/contest-live-contract';
+import { broadcastOrganizationId, type ContestLiveProblem } from '@/lib/contest-live-contract';
 import { normalizeReactionOrganizationName } from '@/lib/reaction-branding-contract';
 import styles from './AdditionalDisplayScenes.module.css';
 
 type AdditionalScene = 'problemColors' | 'logoWall' | 'fadingLogos' | 'slidingLogos' | 'photoSlideshow' | 'polarCountdown';
 type Size = { width: number; height: number };
 type Area = Size & { x: number; y: number };
-type Logo = { name: string; src: string };
-type Photo = Logo & { id: string };
+type Logo = { id: string; name: string; src: string };
+type Photo = Logo;
 
 const baseSize = { width: 1920, height: 1080 };
 const balloonAspect = 115 / 170;
@@ -137,7 +137,7 @@ function LogoWall({ logos, size }: { logos: Logo[]; size: Size }) {
   let side = Math.max(1, Math.floor(Math.min(size.height, size.width, Math.sqrt(size.width * size.height / logos.length))));
   let tiles = wallTiles(size, side);
   while (tiles.length < logos.length && side > 1) tiles = wallTiles(size, --side);
-  return logos.slice(0, tiles.length).map((logo, index) => <LogoTile key={logo.name} logo={logo} area={tiles[index]} />);
+  return logos.slice(0, tiles.length).map((logo, index) => <LogoTile key={logo.id} logo={logo} area={tiles[index]} />);
 }
 
 function FadingLogos({ logos, size, elapsed }: { logos: Logo[]; size: Size; elapsed: number }) {
@@ -291,7 +291,8 @@ export function AdditionalDisplayScene({ scene, data, elapsed, now = data.server
       const logos = new Map<string, Logo>();
       for (const team of teams) {
         const name = normalizeReactionOrganizationName(team.organization);
-        if (name && team.organizationLogoUrl) logos.set(name, { name, src: team.organizationLogoUrl });
+        const id = broadcastOrganizationId(team);
+        if (name && team.organizationLogoUrl) logos.set(id, { id, name, src: team.organizationLogoUrl });
       }
       const list = [...logos.values()];
       content = list.length === 0 ? empty('No organization logos')

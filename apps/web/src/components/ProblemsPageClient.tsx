@@ -3,9 +3,8 @@
 import { formatScore } from '@cwnupaa/proctor-shared';
 
 import Link from 'next/link';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ArrowRight, Database, LoaderCircle, Plus, RefreshCw, Search, Upload, X } from 'lucide-react';
-import { ProblemCreateDialog } from './ProblemCreateDialog';
 import { api } from './api';
 import { problemTypeLabel } from '@cwnupaa/proctor-shared';
 
@@ -21,10 +20,6 @@ export function ProblemsPageClient() {
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const [cursors, setCursors] = useState<string[]>([]);
   const [revision, setRevision] = useState(0);
-  const [creating, setCreating] = useState(false);
-  const [importing, setImporting] = useState(false);
-  const [importNotice, setImportNotice] = useState<{ text: string; error: boolean } | null>(null);
-  const packageInput = useRef<HTMLInputElement>(null);
   const before = cursors.at(-1);
 
   useEffect(() => {
@@ -55,41 +50,15 @@ export function ProblemsPageClient() {
   const setSearch = (value: string) => { setQuery(value); setCursors([]); };
   const rows = items.slice(0, pageSize);
 
-  async function importPackage(file: File) {
-    if (importing) return;
-    setImporting(true);
-    setImportNotice(null);
-    try {
-      const body = new FormData();
-      body.set('file', file);
-      const result = await api<{ count: number }>('/api/problems/import', { method: 'POST', body, timeoutMs: 240000 });
-      setImportNotice({ text: `已导入 ${result.count} 道题`, error: false });
-      refresh();
-    } catch (cause) {
-      setImportNotice({ text: cause instanceof Error ? cause.message : '题包导入失败', error: true });
-    } finally {
-      setImporting(false);
-    }
-  }
-
   return <div className="problems-page grid management-page">
     <div className="management-actions management-page-actions">
       <button className="button secondary" onClick={refresh} disabled={loading}>
         <RefreshCw size={15} className={loading ? 'spin' : ''} />{loading ? '刷新中…' : '刷新'}
       </button>
-      <input ref={packageInput} hidden type="file" accept=".zip,application/zip" onChange={event => {
-        const [file] = event.currentTarget.files ?? [];
-        event.currentTarget.value = '';
-        if (file) void importPackage(file);
-      }} />
-      <button className="button secondary" disabled={importing} onClick={() => packageInput.current?.click()}>
-        {importing ? <LoaderCircle size={16} className="spin" /> : <Upload size={16} />}
-        {importing ? '正在导入题包…' : '导入 HydroOJ 题包'}
-      </button>
-      <button className="button" onClick={() => setCreating(true)}><Plus size={16} />创建题目</button>
+      <Link className="button secondary" href="/dashboard/problems/import"><Upload size={16} />导入 HydroOJ 题包</Link>
+      <Link className="button" href="/dashboard/problems/new"><Plus size={16} />创建题目</Link>
     </div>
     {error ? <div className="card problem-error" role="status">{error}</div> : null}
-    {importNotice ? <div className={`card${importNotice.error ? ' problem-error' : ''}`} role={importNotice.error ? 'alert' : 'status'}>{importNotice.text}</div> : null}
     <section className="card problems-browser">
       <div className="problems-browser-toolbar">
         <div className={`problems-search${query ? ' has-value' : ''}${loading ? ' is-loading' : ''}`}>
@@ -129,6 +98,5 @@ export function ProblemsPageClient() {
         }}>下一页</button>
       </div> : null}
     </section>
-    <ProblemCreateDialog open={creating} onClose={() => setCreating(false)} onSaved={refresh} />
   </div>;
 }

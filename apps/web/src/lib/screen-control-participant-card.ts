@@ -8,7 +8,7 @@ import { processMedia } from './media-processing';
 import { normalizeReactionOrganizationName } from './reaction-branding-contract';
 import { readBuiltinReactionBadge, resolveReactionBrandingLogo } from './reaction-branding';
 import { readReactionAsset } from './reaction-presentation';
-import { reactionLogoOrganizationName } from './reaction-render-settings';
+import { reactionLogoOrganizationName, type OrganizationContext } from './reaction-render-settings';
 import {
   SCREEN_CONTROL_PARTICIPANT_HEIGHT as HEIGHT,
   SCREEN_CONTROL_PARTICIPANT_WIDTH as WIDTH,
@@ -24,6 +24,7 @@ type ParticipantCard = {
   name: string;
   members: string[];
   organization: string;
+  organizationContext?: OrganizationContext;
 };
 
 const memberSelect = { name: true, isTeamLeader: true, memberOrder: true } as const;
@@ -85,6 +86,7 @@ async function participantCard(examId: string, candidateId: string): Promise<Par
     isTeam,
     name: (isTeam ? candidate.teamName : candidate.name)?.trim() || candidate.examNumber,
     members,
+    organizationContext: { matchBy: exam.reactionLogoMatchBy, school: candidate.school },
     organization: organization ? normalizeReactionOrganizationName(organization) : '',
   };
 }
@@ -146,7 +148,7 @@ export async function renderScreenControlParticipantCard(source: Buffer, logo: B
 
 export async function getScreenControlParticipantCard(examId: string, candidateId: string) {
   const card = await participantCard(examId, candidateId);
-  const badge = await resolveReactionBrandingLogo(card.organization || null);
+  const badge = await resolveReactionBrandingLogo(card.organization || null, card.organizationContext);
   const key = createHash('sha256').update(JSON.stringify(['participant-card', card, badge.path])).digest('hex');
   return cachedScreenControlBuffer(key, async () => {
     const logo = badge.path ? await readReactionAsset('logo-library', badge.path) : await readBuiltinReactionBadge();

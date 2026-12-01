@@ -52,7 +52,7 @@ Its Nimbus fonts retain `fonts/nimbus/LICENSE.OFL`. The upstream `example/README
 credits the CC0 sounds `notify.wav` and `critical_fail.wav` by martcraft
 ([success](https://freesound.org/s/651629/), [failure](https://freesound.org/s/651626/)).
 The background, default badge, and missing-camera placeholder in this repository
-are repository-owned SVG assets; organization badges are supplied by administrators.
+are repository-owned SVG assets. Organization logos are synchronized from the association website.
 Fonts installed on the host are not copied into the repository.
 
 ## ZIP and media tools

@@ -1,0 +1,73 @@
+.panel { display: grid; gap: 14px; min-width: 0; }
+.toolbar, .tools, .header, .actions, .meta, .toggle { display: flex; align-items: center; }
+.toolbar { flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; }
+.tools { flex-wrap: wrap; gap: 6px; margin-inline-start: auto; }
+.count, .meta, .address { color: var(--nova-muted); font-size: 12px; line-height: 1.5; }
+.count, .meta { margin: 0; }
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 238px), 1fr));
+  align-items: start;
+  gap: 12px;
+}
+.card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  min-width: 0;
+  margin: 0;
+  padding: 14px;
+  border: 1px solid var(--nova-border);
+  border-radius: 12px;
+  background: var(--nova-surface);
+  box-shadow: var(--nova-shadow);
+}
+.card:focus-within { border-color: var(--nova-blue-border); }
+.header { justify-content: space-between; gap: 8px; }
+.header h3, .address { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.header h3 { margin: 0; font-size: 16px; line-height: 1.45; }
+.header > span { flex: none; }
+.address { font-family: var(--nova-mono); }
+.meta { flex-wrap: wrap; gap: 2px 12px; }
+.actions { flex-wrap: wrap; gap: 2px; }
+.toggle { gap: 5px; margin-inline-end: auto; color: var(--nova-body); font-size: 12px; cursor: pointer; }
+.check, .iconButton, .remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--nova-muted);
+  cursor: pointer;
+}
+.iconButton, .remove { min-width: 28px; }
+.check { gap: 4px; color: var(--nova-blue-hover); font: 500 12px/1.4 var(--nova-sans); }
+.actions button:hover:enabled { background: var(--nova-blue-soft); color: var(--nova-blue-hover); }
+.actions .remove:hover:enabled { color: #a4271c; background: #fff1ef; }
+.actions button:disabled { opacity: .5; cursor: default; }
+.actions button:focus-visible, .editor summary:focus-visible, .fields input:focus-visible {
+  outline: 2px solid var(--nova-blue);
+  outline-offset: 2px;
+}
+.editor { border-top: 1px solid var(--nova-line); }
+.editor summary { padding-top: 8px; color: var(--nova-blue-hover); font-size: 13px; cursor: pointer; }
+.fields { display: grid; gap: 10px; padding-top: 12px; }
+.fields label { display: grid; gap: 4px; font-size: 13px; }
+.fields input {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--nova-control-border);
+  border-radius: 7px;
+  background: var(--nova-surface);
+  color: var(--nova-text);
+  font: inherit;
+}
+.notice, .error, .empty { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.notice, .error { padding: 7px 10px; border-radius: 6px; }
+.notice { color: #146444; background: #edf8f2; }
+.error { color: #a4271c; background: #fff1ef; }
+.empty { padding: 24px; border: 1px dashed var(--nova-control-border); border-radius: 12px; color: var(--nova-muted); text-align: center; }

@@ -99,6 +99,8 @@ test('pending incidents retry with the original time and event ID after the sess
   });
   await context.flushPendingAlerts();
   await context.flushPendingAlerts();
+  assert.equal(calls.length, 1, 'a failed event waits for its backoff deadline');
+  await context.flushPendingAlerts(true);
   assert.equal(calls.length, 2);
   assert.equal(calls[0].body, calls[1].body);
   assert.equal(JSON.parse(calls[1].body).eventId, 'event-1');
@@ -145,10 +147,10 @@ test('offline alert replay shares one flush and caps in-flight requests at three
       occurredAt: '2026-10-15T10:00:00.000Z' } }));
   const pendingAlertReports = new Map(pending.map(item => [item.id, item]));
   const calls = [], active = [];
-  let inFlight = 0, peak = 0, reads = 0;
+  let inFlight = 0, peak = 0, reads = 0, now = Date.now();
   const context = rendererFunctions(['sendPendingAlert', 'flushPendingAlerts'], {
     state: { session: { id: 'a' }, sessionToken: 'renewed', serverUrl: 'https://exam.test' },
-    pendingAlertReports, alertRequests: new Set(), lastAlertReports: new Map(), AbortController,
+    Date: class extends Date { static now() {return now;} }, pendingAlertReports, alertRequests: new Set(), lastAlertReports: new Map(), AbortController,
     window: { setTimeout, clearTimeout },
     withAlertStore: async (mode) => { if (mode === 'readonly') { reads++; return pending; } },
     fetchJsonFromRenderer: async (_path, request) => {
@@ -160,8 +162,19 @@ test('offline alert replay shares one flush and caps in-flight requests at three
   await tick();
   assert.equal(reads, 1);
   assert.equal(calls.length, 3);
-  for (let batch = 0; batch < 8; batch++) { active.splice(0).forEach(response => response.resolve()); await tick(); }
-  await Promise.all(flushes);
+  for (let batch = 0; batch < 4; batch++) {
+    if (batch) {
+      now += 10_000;
+      flushes.push(context.flushPendingAlerts());
+      await tick();
+    }
+    for (let wave = 0; wave < 2; wave++) { active.splice(0).forEach(response => response.resolve()); await tick(); }
+    await Promise.all(flushes);
+    assert.equal(calls.length, 6 * (batch + 1));
+    await context.flushPendingAlerts();
+    assert.equal(calls.length, 6 * (batch + 1), 'heartbeats cannot accelerate backlog drain');
+  }
+  assert.equal(reads, 1, 'idle heartbeat flushes reuse the loaded durable queue');
   assert.equal(peak, 3);
   assert.equal(calls.length, 24);
   assert.equal(new Set(calls).size, 24);

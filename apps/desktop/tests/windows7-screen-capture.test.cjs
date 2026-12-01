@@ -6,7 +6,7 @@ const vm=require('node:vm'),fs=require('node:fs');
 const {Windows7ScreenCapture,JpegFrameReader,windows7ScreenArgs}=require('../dist/main/windows7-screen-capture');
 const bounds={x:-1280,y:0,width:1280,height:1024};
 const jpeg=value=>Buffer.from([0xff,0xd8,0x01,value,0xff,0xd9]);
-function harness(){const children=[],calls=[];return {children,calls,capture:new Windows7ScreenCapture(()=>'/trusted/ffmpeg.exe',(...args)=>{calls.push(args);const c=new EventEmitter();c.stdout=new PassThrough();c.stderr=new PassThrough();c.killed=0;c.kill=()=>{c.killed++;return true;};children.push(c);return c;})};}
+function harness(preferred){const children=[],calls=[];return {children,calls,capture:new Windows7ScreenCapture(()=>'/trusted/ffmpeg.exe',(...args)=>{calls.push(args);const c=new EventEmitter();c.stdout=new PassThrough();c.stderr=new PassThrough();c.killed=0;c.kill=()=>{c.killed++;return true;};children.push(c);return c;},preferred)};}
 
 test('Windows 7 captures physical display bounds including taskbars without a window or work-area crop',()=>{
  const args=windows7ScreenArgs(bounds),value=flag=>args[args.indexOf(flag)+1];
@@ -36,6 +36,42 @@ test('capture recovery shares one producer until both old and replacement tracks
  const a=capture.read(old,0),b=capture.read(next,0);children[0].stdout.write(jpeg(1));assert.equal((await a).sequence,(await b).sequence);
  capture.stop(old);assert.equal(children[0].killed,0);const pending=capture.read(next,1);capture.stop(old);assert.equal(children[0].killed,0);
  capture.stop(next);await assert.rejects(pending,/已结束/);assert.equal(children[0].killed,1);
+});
+
+test('Win7 prefers the flicker-free source and preserves both readers across fallback', async () => {
+  const { capture, children, calls } = harness(() => '/trusted/screen-capture.exe');
+  const old = capture.start(bounds);
+  const next = capture.start(bounds);
+  assert.equal(calls[0][0], '/trusted/screen-capture.exe');
+  assert.deepEqual(calls[0][1], ['-1280', '0', '1280', '1024']);
+  const first = capture.read(old, 0);
+  children[0].stdout.write(jpeg(1));
+  assert.equal((await first).sequence, 1);
+  const reads = [capture.read(old, 1), capture.read(next, 1)];
+  children[0].emit('exit', 1);
+  assert.equal(calls[1][0], '/trusted/ffmpeg.exe');
+  assert.deepEqual(calls[1][1], windows7ScreenArgs(bounds));
+  children[0].emit('error', Error('late error'));
+  children[0].stdout.write(jpeg(7));
+  children[1].stdout.write(jpeg(2));
+  for (const result of await Promise.all(reads)) {
+    assert.equal(result.sequence, 2);
+    assert.deepEqual(Buffer.from(result.jpeg), jpeg(2));
+  }
+  capture.stop(old);
+  capture.stop(next);
+  assert.equal(children.length, 2);
+  assert.equal(children[1].killed, 1);
+});
+
+test('stopping before the first frame prevents late errors from starting fallback', async () => {
+  const { capture, children } = harness(() => '/trusted/screen-capture.exe');
+  const id = capture.start(bounds);
+  const pending = capture.read(id, 0);
+  capture.stopAll();
+  children[0].emit('error', Error('late error'));
+  await assert.rejects(pending, /已结束/);
+  assert.equal(children.length, 1);
 });
 
 test('capture failures reject waiting readers and late old-child events cannot affect a new capture',async()=>{

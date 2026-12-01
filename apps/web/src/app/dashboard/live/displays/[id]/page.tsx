@@ -19,5 +19,5 @@ export default async function ContestDisplayAdminPage({ params }: { params: Prom
   if (!exam) notFound();
   if (!isContestLiveSupported(exam.platform, exam.contestRule)) redirect('/dashboard/live/displays');
   const historyOptions = await contestDisplayHistoryOptions(id, user);
-  return <ContestDisplayAdmin examId={exam.id} examName={exam.name} historyOptions={historyOptions} />;
+  return <ContestDisplayAdmin key={exam.id} examId={exam.id} examName={exam.name} historyOptions={historyOptions} />;
 }

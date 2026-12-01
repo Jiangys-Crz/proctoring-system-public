@@ -1,0 +1,44 @@
+:global(.hydro-top-shell):has(> :global(.hydro-main) > .workspace) { min-height: 0; }
+:global(.hydro-top-shell):has(> :global(.hydro-main) > .workspace) > :global(.hydro-header) { display: none; }
+:global(.hydro-top-shell) > :global(.hydro-main):has(> .workspace) { width: 100%; min-height: 0; margin: 0; padding: 0; }
+.workspace {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100vh;
+  height: 100dvh;
+  min-width: 0;
+  background: var(--nova-subtle);
+  color: var(--nova-text);
+}
+:global(.hydro-main) > .workspace { animation: none; }
+.header, .heading, .back, .jump { display: none; }
+.workspace :is(button, a, select, input, textarea):focus-visible { outline: 2px solid var(--nova-blue); outline-offset: 2px; }
+.scrollArea { min-width: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.form { width: min(100%, 1120px); margin-inline: auto; padding: 24px clamp(16px, 3vw, 48px) 44px; }
+.form :global(.exam-editor-section) {
+  gap: 16px;
+  margin-bottom: 16px;
+  padding: clamp(16px, 2.3vw, 30px);
+  border-radius: 14px;
+  box-shadow: 0 4px 18px -14px rgb(17 39 67 / 25%);
+  scroll-margin-top: 16px;
+}
+.form :global(.exam-section-title) { padding-bottom: 10px; border-bottom: 1px solid var(--nova-line); }
+.form :global(.exam-section-body) { gap: 16px; }
+.form :global(.exam-section-body) :is(input:not([type="checkbox"]), select, textarea) { border-radius: 7px; }
+.dangerZone { display: flex; justify-content: flex-end; padding: 8px 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .form { animation: enter .18s ease-out; }
+}
+@keyframes enter { from { opacity: .55; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@media (max-width: 760px) {
+  .header { min-height: 56px; padding: 8px 12px; }
+  .layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .nav { display: none; }
+  .jump { display: block; min-width: 0; margin: 6px 12px; height: 38px; padding-inline: 10px; border: 1px solid var(--nova-control-border); border-radius: 7px; background: var(--nova-surface); color: var(--nova-text); font: inherit; }
+  .form { padding: 12px 12px 28px; }
+}
+@media (max-width: 440px) {
+  .heading { gap: 8px; }
+  .heading h1 { padding-left: 8px; }
+}

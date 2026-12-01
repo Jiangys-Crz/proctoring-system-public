@@ -1,14 +1,44 @@
-import { prisma } from './db';
 import type { Prisma } from '@prisma/client';
-import { evidenceChannel, EVIDENCE_WINDOW_MS } from './evidence-window';
+import { createEvidenceLookup, EVIDENCE_WINDOW_MS, type EvidenceInterval } from './evidence-window';
 import { isLiveRecordingObjectPath } from './storage';
 import type { LiveChannel } from './media-read-token';
 
-export async function isIncidentRecording(sessionId: string, channel: string, startedAt: Date, endedAt: Date, db: Pick<Prisma.TransactionClient, 'alert'> = prisma) {
-  const events = await db.alert.findMany({ where: { sessionId, evidenceDeletedAt: null,
-    createdAt: { gt: new Date(startedAt.getTime() - EVIDENCE_WINDOW_MS), lt: new Date(endedAt.getTime() + EVIDENCE_WINDOW_MS) }
-  }, select: { id: true, type: true, message: true } });
-  return events.some(event => evidenceChannel(event.type, event) === channel);
+/** Scope reads to the union of the requested windows in each login session.
+ * Adjacent segments share a query, then use the evidence index to assign each
+ * alert to its exact recording channel and open time interval. */
+export async function incidentAlertsForSegments(db: Pick<Prisma.TransactionClient, 'alert'>, segments: EvidenceInterval[], collect: 'first' | 'all') {
+  const complete = segments.filter((s): s is EvidenceInterval & { sessionId: string; endedAt: Date } => Boolean(s.sessionId && s.endedAt));
+  const findSegments = createEvidenceLookup(complete);
+  const windows: { sessionId: string; start: number; end: number }[] = [];
+  complete.sort((a, b) => {
+    if (a.sessionId === b.sessionId) return +a.startedAt - +b.startedAt;
+    return a.sessionId < b.sessionId ? -1 : 1;
+  });
+  for (const segment of complete) {
+    const start = +segment.startedAt - EVIDENCE_WINDOW_MS;
+    const end = +segment.endedAt + EVIDENCE_WINDOW_MS;
+    const previous = windows.at(-1);
+    if (previous && previous.sessionId === segment.sessionId && start < previous.end) previous.end = Math.max(previous.end, end);
+    else windows.push({ sessionId: segment.sessionId, start, end });
+  }
+
+  const matches = new Map<string, string[]>();
+  for (let offset = 0; offset < windows.length; offset += 100) {
+    const alerts = await db.alert.findMany({
+      where: { evidenceDeletedAt: null, OR: windows.slice(offset, offset + 100).map(({ sessionId, start, end }) => ({
+        sessionId, createdAt: { gt: new Date(start), lt: new Date(end) },
+      })) },
+      select: { id: true, type: true, message: true, sessionId: true, createdAt: true },
+    });
+    for (const alert of alerts) {
+      for (const segment of findSegments(alert)) {
+        const ids = matches.get(segment.id);
+        if (!ids) matches.set(segment.id, [alert.id]);
+        else if (collect === 'all') ids.push(alert.id);
+      }
+    }
+  }
+  return matches;
 }
 
 /** New alerts may only attach a current server recording from their own

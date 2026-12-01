@@ -5,7 +5,7 @@ import { isPublicTestExam } from './public-test';
 import { LoginFlowError } from './room-login-policy';
 import { stopTerminalSessionMedia } from './session-media-lifecycle';
 
-export async function resumeCandidateExam(candidateId: string, actor: User, sessionId?: string) {
+export async function resumeCandidateExam(candidateId: string, actor: Pick<User, 'id' | 'realName' | 'username' | 'numberId'>, sessionId?: string) {
   for (let attempt = 0; ; attempt++) {
     try {
       const { result, closedSessionIds } = await prisma.$transaction(async tx => {

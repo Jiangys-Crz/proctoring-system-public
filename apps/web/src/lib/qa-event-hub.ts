@@ -1,11 +1,13 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from './db';
 import { localQaContent, qaAnnouncementVisibility } from './qa-thread';
-import { verifyClientTokenValueForSession } from './client-auth';
+import { hashClientSessionToken, verifyClientTokenHashForAnySide } from './client-auth';
 import { createRequestAdmission } from './request-admission';
 
 export const QA_EVENT_LOOKBACK_MS = 5 * 60_000;
 export const QA_EVENT_OVERLAP_MS = 2_000;
+// Contest pages use a 15-second silence window before falling back to HTTP polls.
+const QA_KEEPALIVE_MS = 5_000;
 const QA_EVENT_BATCH_LIMIT = 200;
 const QA_EVENT_RECEIPT_LIMIT = 4000;
 const MAX_SUBSCRIPTIONS = 4096;
@@ -24,7 +26,7 @@ export type QaAnnouncement = { id: string; candidateId: string | null; content: 
 export type QaReply = { id: string; questionId: string; content: string; createdAt: Date; deliveredAt?: Date | null; question: { candidateId: string } };
 export type QaQuestionChange = { id: string; updatedAt: Date };
 type Subscription = {
-  sessionId: string; candidateId: string; token: string; since: number; cursor: number;
+  sessionId: string; candidateId: string; tokenHash: string; since: number; cursor: number; lastKeepalive: number;
   seen: Map<string, number>; closed: boolean; send: (chunk: string) => void; close: () => void;
 };
 type ExamScan = { examId: string; subscribers: Set<Subscription>; scanning: boolean; stop: () => void; closed: boolean };
@@ -122,8 +124,7 @@ export function createQaEventHub(dependencies: Dependencies) {
         if (subscription.closed) continue;
         const session = currentSessions.get(subscription.sessionId);
         if (!session || session.examId !== group.examId || session.candidateId !== subscription.candidateId
-          || !(verifyClientTokenValueForSession(subscription.token, session, 'DESKTOP')
-            || verifyClientTokenValueForSession(subscription.token, session, 'MINIPROGRAM'))) {
+          || !verifyClientTokenHashForAnySide(subscription.tokenHash, session)) {
           close(group, subscription);
         }
       }
@@ -133,12 +134,21 @@ export function createQaEventHub(dependencies: Dependencies) {
         const time = +timestamp, cutoff = Math.max(subscription.since, subscription.cursor - QA_EVENT_OVERLAP_MS, earliest);
         return time > subscription.since && time >= cutoff && time <= +upper && !subscription.seen.has(key);
       };
+      const byCandidate = new Map<string, Subscription[]>();
+      const hasTargetedEvents = !overflow && (replies.length > 0 || announcements.some(announcement => announcement.candidateId !== null));
+      if (hasTargetedEvents) for (const subscriber of subscribers) {
+        if (subscriber.closed) continue;
+        const own = byCandidate.get(subscriber.candidateId);
+        if (own) own.push(subscriber);
+        else byCandidate.set(subscriber.candidateId, [subscriber]);
+      }
+      const readers = (announcement: QaAnnouncement) => announcement.candidateId === null
+        ? subscribers : byCandidate.get(announcement.candidateId) ?? [];
+
       const receiptCandidates = new Set<string>(), receiptAnnouncements = new Set<string>();
-      if (!overflow && dependencies.receipts) for (const subscription of subscribers) {
-        if (subscription.closed) continue;
-        for (const announcement of announcements) {
-          if ((announcement.candidateId === null || announcement.candidateId === subscription.candidateId)
-            && wouldBeNew(subscription, `announcement:${announcement.id}`, announcement.deliveredAt || announcement.createdAt)) {
+      if (!overflow && dependencies.receipts) for (const announcement of announcements) {
+        for (const subscription of readers(announcement)) {
+          if (!subscription.closed && wouldBeNew(subscription, `announcement:${announcement.id}`, announcement.deliveredAt || announcement.createdAt)) {
             receiptCandidates.add(subscription.candidateId); receiptAnnouncements.add(announcement.id);
           }
         }
@@ -147,58 +157,54 @@ export function createQaEventHub(dependencies: Dependencies) {
         ? await dependencies.receipts(group.examId, [...receiptAnnouncements], [...receiptCandidates]) : [];
       const receiptOverflow = receipts.length > QA_EVENT_RECEIPT_LIMIT;
       const confirmed = new Set(receipts.map(row => `${row.announcementId}:${row.candidateId}`));
-      // One global notice can have thousands of eligible readers. Serialize
-      // once per batch, after each reader's fresh scope/receipt checks below.
-      const eventChunks = new Map<string, string>();
-      const eventChunk = (key: string, build: () => string) => {
-        let chunk = eventChunks.get(key);
-        if (chunk === undefined) { chunk = build(); eventChunks.set(key, chunk); }
-        return chunk;
+      const changed = new Set<Subscription>();
+      const isNew = (subscription: Subscription, key: string, timestamp: Date) => {
+        if (subscription.closed || !wouldBeNew(subscription, key, timestamp)) return false;
+        if (+timestamp >= +upper - QA_EVENT_OVERLAP_MS) subscription.seen.set(key, +timestamp);
+        return true;
       };
+
+      if (!overflow) {
+        // Traverse events in database order. Only a public announcement fans
+        // out to everyone. Private notices and replies visit the owner's tabs.
+        for (const announcement of announcements) {
+          const key = `announcement:${announcement.id}`;
+          let chunk: string | undefined;
+          for (const subscription of readers(announcement)) {
+            if (confirmed.has(`${announcement.id}:${subscription.candidateId}`)
+              || !isNew(subscription, key, announcement.deliveredAt || announcement.createdAt)) continue;
+            if (receiptOverflow) { changed.add(subscription); continue; }
+            chunk ??= qaSseEvent('announcement', { ...announcement, content: localQaContent(announcement.content) }, announcement.id);
+            send(group, subscription, chunk);
+          }
+        }
+        for (const reply of replies) {
+          const key = `reply:${reply.id}`;
+          let chunk: string | undefined;
+          for (const subscription of byCandidate.get(reply.question.candidateId) ?? []) {
+            if (!isNew(subscription, key, reply.deliveredAt || reply.createdAt)) continue;
+            if (chunk === undefined) {
+              const { question: _owner, ...payload } = reply;
+              chunk = qaSseEvent('reply', { ...payload, content: localQaContent(payload.content) }, reply.id);
+            }
+            send(group, subscription, chunk);
+          }
+        }
+      }
+      const refresh = qaSseEvent('refresh', { reason: 'question' });
+      const keepalive = `: keepalive ${upper.toISOString()}\n\n`;
       for (const subscription of subscribers) {
         if (subscription.closed) continue;
-        const isNew = (key: string, timestamp: Date) => {
-          const time = +timestamp;
-          if (!wouldBeNew(subscription, key, timestamp)) return false;
-          // Old catch-up rows fall outside the next overlap automatically.
-          if (time >= +upper - QA_EVENT_OVERLAP_MS) subscription.seen.set(key, time);
-          return true;
-        };
-        if (overflow) {
-          // The normal QA endpoint drains durable unread batches. A large
-          // reconnect window needs one opaque invalidation, not an unbounded
-          // payload/query fan-out; no receipt or persisted sync cursor changes.
-          if (!send(group, subscription, qaSseEvent('refresh', { reason: 'question' }))) continue;
-        } else {
-          let changed = false;
-          for (const announcement of announcements) {
-            if ((announcement.candidateId === null || announcement.candidateId === subscription.candidateId)
-              && !confirmed.has(`${announcement.id}:${subscription.candidateId}`) && isNew(`announcement:${announcement.id}`, announcement.deliveredAt || announcement.createdAt)) {
-              // An incomplete receipt set is not proof of an unread notice.
-              // Refresh only eligible readers, rather than the whole exam.
-              if (receiptOverflow) { changed = true; continue; }
-              if (!send(group, subscription, eventChunk(`announcement:${announcement.id}`,
-                () => qaSseEvent('announcement', { ...announcement, content: localQaContent(announcement.content) }, announcement.id)))) break;
-            }
-          }
-          if (subscription.closed) continue;
-          for (const reply of replies) {
-            if (reply.question.candidateId === subscription.candidateId && isNew(`reply:${reply.id}`, reply.deliveredAt || reply.createdAt)) {
-              const { question: _owner, ...payload } = reply;
-              if (!send(group, subscription, eventChunk(`reply:${reply.id}`,
-                () => qaSseEvent('reply', { ...payload, content: localQaContent(payload.content) }, reply.id)))) break;
-            }
-          }
-          if (subscription.closed) continue;
-          // A withdrawal no longer has isPublished=true. Broadcast an opaque
-          // invalidation so readers drop previously public text on refresh;
-          // private IDs, authors and content are never pushed to peers.
-          for (const question of questions) {
-            if (isNew(`question:${question.id}:${+question.updatedAt}`, question.updatedAt)) changed = true;
-          }
-          if (changed && !send(group, subscription, qaSseEvent('refresh', { reason: 'question' }))) continue;
+        // Publication and withdrawal invalidate the view without exposing any
+        // question IDs, authors or private content. Overflow goes to durable QA.
+        if (!overflow) for (const question of questions) {
+          if (isNew(subscription, `question:${question.id}:${+question.updatedAt}`, question.updatedAt)) changed.add(subscription);
         }
-        if (!send(group, subscription, `: keepalive ${upper.toISOString()}\n\n`)) continue;
+        if ((overflow || changed.has(subscription)) && !send(group, subscription, refresh)) continue;
+        if (+upper - subscription.lastKeepalive >= QA_KEEPALIVE_MS) {
+          if (!send(group, subscription, keepalive)) continue;
+          subscription.lastKeepalive = +upper;
+        }
         subscription.cursor = +upper;
         for (const [key, timestamp] of subscription.seen) {
           if (timestamp < +upper - QA_EVENT_OVERLAP_MS) subscription.seen.delete(key);
@@ -221,7 +227,7 @@ export function createQaEventHub(dependencies: Dependencies) {
       const requested = input.since && Number.isFinite(+input.since) ? +input.since : currentTime;
       const since = Math.min(currentTime, Math.max(currentTime - QA_EVENT_LOOKBACK_MS, requested));
       const subscription: Subscription = {
-        sessionId: input.session.id, candidateId: input.session.candidateId, token: input.token, since, cursor: since,
+        sessionId: input.session.id, candidateId: input.session.candidateId, tokenHash: input.token ? hashClientSessionToken(input.token) : '', since, cursor: since, lastKeepalive: -Infinity,
         seen: new Map(), closed: false, send: input.send, close: input.close,
       };
       let group = groups.get(input.session.examId);

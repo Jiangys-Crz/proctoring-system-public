@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import ts from 'typescript';
 import { ClientApiError, isExpiredClientSessionError, restoreBoundSession } from '../src/lib/api';
 import { readWithDeadline } from '../src/lib/contest-polling';
+import { MobileAlertDelivery } from '../src/lib/mobile-alert-delivery';
 
 // Execute the component's callbacks with controllable requests and state setters.
 // These tests intentionally deliver old responses after the replacement login.
@@ -49,7 +50,7 @@ function harness(request: (path: string, token: string, init?: RequestInit) => P
     localStorage: { setItem: (key: string, value: string) => storage.set(key, value), removeItem: (key: string) => storage.delete(key) },
     stopPublisher: async () => { stops++; await stop?.(); },
     clearSession: () => { clears++; state.session = null; state.sessionToken = ''; },
-    flushClipUploads() {}, reportAlert: async () => {},
+    alertDelivery: new MobileAlertDelivery(), reportAlert: async () => {},
   };
   for (const name of ['ApiBase', 'SessionId', 'SessionToken', 'Session', 'RoomRequirements', 'PairCode', 'ConnectionLost',
     'CapturePermissionBlocked', 'CaptureIssue', 'StreamState', 'CaptureMode', 'Step', 'Message', 'Busy', 'PendingReconnectCode',

@@ -171,14 +171,15 @@ test('LANQIAO keeps separate groups, rounded latest scores and private submissio
   assert.deepEqual(result.groups, ['C/C++程序设计', 'Python程序设计', 'Java软件开发']);
   assert.equal(submissionVisibility({ ...exam, showTestCaseCount: true, showObjectiveScore: true }, 'default', new Date('2026-09-25T09:00:00Z')).result, false);
 });
-test('language families intersect live Hydro languages with exam and problem restrictions', () => {
-  const available = ['c', 'cc.cc17o2', 'cc.cc20o2', 'py.py3', 'py.pypy3', 'java', 'rust'].map(id => ({ id, name: id }));
+test('native judge versions intersect available languages with exam and problem restrictions', () => {
+  const available = ['cc.cc20o2', 'cc.cc23', 'c.c23', 'py.py3', 'py.pypy3', 'java.java21', 'rust'].map(id => ({ id, name: id }));
   assert.equal(languageFamily('cc.cc17o2'), 'cpp');
   assert.equal(languageFamily('c.c11'), 'c');
-  assert.deepEqual(allowedProblemLanguages({ problemType: 'default', languages: ['cc.cc20o2', 'rust'] }, ['cpp'], available), ['cc.cc20o2']);
+  assert.deepEqual(allowedProblemLanguages({ problemType: 'default', languages: ['cc.cc23', 'rust'] }, ['cpp'], available), ['cc.cc23']);
+  assert.deepEqual(allowedProblemLanguages({ problemType: 'default', languages: [] }, ['cpp'], available.filter(language => language.id !== 'cc.cc23')), []);
   assert.deepEqual(allowedProblemLanguages({ problemType: 'default', languages: ['rust'] }, ['cpp'], available), []);
-  assert.deepEqual(allowedProblemLanguages({ problemType: 'default', languages: [] }, ['c', 'python'], available), ['c', 'py.py3', 'py.pypy3']);
-  assert.deepEqual(allowedProblemLanguages({ problemType: 'default', languages: [] }, [], available), available.map(language => language.id));
+  assert.deepEqual(allowedProblemLanguages({ problemType: 'default', languages: [] }, ['c', 'python'], available), ['c.c23', 'py.pypy3']);
+  assert.deepEqual(allowedProblemLanguages({ problemType: 'default', languages: [] }, [], available), ['cc.cc23', 'c.c23', 'py.pypy3', 'java.java21']);
   assert.deepEqual(allowedProblemLanguages({ problemType: 'objective', languages: [] }, ['cpp'], available), ['_']);
 });
 test('KS exposes verdicts and test counts only for programming problems and never scores', () => {

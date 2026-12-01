@@ -7,5 +7,5 @@ export default async function ProblemRecordPage({ params, searchParams }: { para
   const user = await getCurrentUser();
   if (!user) redirect('/login');
   if (user.role !== 'SUPER_ADMIN') redirect('/dashboard/exams');
-  return <ProblemRecordPageClient problemId={id} recordId={recordId} examId={query.examId} />;
+  return <ProblemRecordPageClient key={recordId} problemId={id} recordId={recordId} examId={query.examId} />;
 }

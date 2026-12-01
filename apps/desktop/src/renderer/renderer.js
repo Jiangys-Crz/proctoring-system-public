@@ -417,15 +417,15 @@ async function fetchJsonFromRenderer(path, options = {}) {
     if (!clientRequestIsCurrent(context, path)) throw new Error('服务器或会话已切换，请重试');
     if (body?.code === 'CLIENT_SESSION_REVOKED') {
       if (usesSession && currentTokenRequest && token === state.sessionToken) await handleRevokedClientSession();
-      throw new Error('会话已注销，请重新登录');
+      throw Object.assign(new Error('会话已注销，请重新登录'), { status: 410 });
     }
     if (body?.code === 'CLIENT_DESKTOP_REPLACED') {
       if (usesSession && currentTokenRequest && token === state.sessionToken) await handleRevokedClientSession('当前电脑连接已被新电脑替换，请在新电脑继续考试。');
-      throw new Error('当前电脑连接已被替换');
+      throw Object.assign(new Error('当前电脑连接已被替换'), { status: 410 });
     }
     if (body?.code === 'OJ_LOGIN_REJECTED') throw new Error(`[OJ_LOGIN_REJECTED] ${body.message || '考试平台拒绝登录，请联系监考老师'}`);
     if (['PAIRING_EXPIRED', 'PAIRING_INVALID'].includes(body?.code)) throw new Error(`[${body.code}] ${body.message || '登录二维码已失效，请重新生成'}`);
-    if (!response.ok || !body.ok) throw new Error(body.message || '请求失败');
+    if (!response.ok || !body.ok) throw Object.assign(new Error(body.message || '请求失败'), { status: response.status });
     synchronizeExamClock(body.data, serverUrl);
     return body.data;
   } finally { window.clearTimeout(timer); options.signal?.removeEventListener('abort', abort); }
@@ -931,6 +931,12 @@ async function reportAlert(type, severity, message, observation = {}) {
   if (state.requirements?.isPublicTest) return false;
   if (!state.session || state.session.status === 'FINISHED' || state.finishedScreenVisible) return false;
   const sessionId = state.session.id;
+  if (type === 'SCREEN_CAPTURE_LOST' || type === 'CLIENT_OFFLINE') {
+    const scope = state.serverUrl + ':' + sessionId;
+    if (state.deliveryConditions?.scope !== scope) state.deliveryConditions = { scope };
+    if (!observeLocalCondition(state.deliveryConditions, type, true, severity, performance.now())) return false;
+    observation = { ...observation, transition: true };
+  }
   const cooldownKey = `${state.serverUrl}:${sessionId}:${type}${observation.key ? `:${observation.key}` : ''}`;
   const now = Date.now();
   const lastAt = lastAlertReports.get(cooldownKey) || 0;
@@ -953,9 +959,10 @@ async function reportAlert(type, severity, message, observation = {}) {
   return sendPendingAlert(pending);
 }
 
-async function sendPendingAlert(pending) {
+async function sendPendingAlert(pending, reconnected = false) {
   const key = pending.id;
-  if (pending.serverUrl !== state.serverUrl || alertRequests.has(key)) return false;
+  if (pending.serverUrl !== state.serverUrl || alertRequests.has(key) || window.navigator?.onLine === false) return false;
+  if (!reconnected && pending.retryAt > Date.now()) return false;
   alertRequests.add(key);
   const abort = new AbortController();
   const timeout = window.setTimeout(() => abort.abort(), 30_000);
@@ -972,7 +979,16 @@ async function sendPendingAlert(pending) {
     pendingAlertReports.delete(key);
     await withAlertStore('readwrite', (store) => store.delete(key)).catch(() => {});
     return true;
-  } catch {
+  } catch (error) {
+    if (error.status === 410 || (error.status === 409 && error.message.includes('考试会话已结束'))) {
+      pendingAlertReports.delete(key);
+      await withAlertStore('readwrite', store => store.delete(key)).catch(() => {});
+    } else {
+      pending.failures = Math.min((pending.failures || 0) + 1, 6);
+      const delay = Math.min(300_000, 15_000 * 2 ** (pending.failures - 1));
+      pending.retryAt = Date.now() + Math.round(delay * (0.8 + Math.random() * 0.2));
+      await withAlertStore('readwrite', store => store.put(pending)).catch(() => {});
+    }
     return false;
   } finally {
     window.clearTimeout(timeout);
@@ -980,17 +996,34 @@ async function sendPendingAlert(pending) {
   }
 }
 
-async function flushPendingAlerts() {
+async function flushPendingAlerts(reconnected = false) {
   if (state.alertFlushRequest) return state.alertFlushRequest;
+  const now = Date.now();
+  if (window.navigator?.onLine === false) return;
+  const resume = reconnected && !(state.alertResumeAfter > now);
+  if (resume) state.alertResumeAfter = now + 15_000;
+  if (!resume && state.alertBatchAfter > now) return;
   const request = (async () => {
-    const saved = await withAlertStore('readonly', (store) => store.getAll()).catch(() => []);
-    for (const item of saved) if (!pendingAlertReports.has(item.id)) pendingAlertReports.set(item.id, item);
-    const pending = [...pendingAlertReports.values()].filter(item => item.serverUrl === state.serverUrl);
+    // The renderer owns all new writes. Periodically reconcile with the durable
+    // store for crash recovery and legacy imports, instead of scanning on every heartbeat.
+    if (!(state.alertStoreReadAfter > now)) {
+      state.alertStoreReadAfter = now + 300_000;
+      const saved = await withAlertStore('readonly', store => store.getAll()).catch(() => {
+        state.alertStoreReadAfter = now + 30_000;
+        return [];
+      });
+      for (const item of saved) if (!pendingAlertReports.has(item.id)) pendingAlertReports.set(item.id, item);
+    }
+    const pending = [];
+    for (const item of pendingAlertReports.values()) {
+      if (item.serverUrl !== state.serverUrl || alertRequests.has(item.id) || (!resume && item.retryAt > now)) continue;
+      pending.push(item);
+      if (pending.length === 6) break;
+    }
+    if (pending.length) state.alertBatchAfter = now + 10_000;
     let next = 0;
-    // Reconnecting a whole room must not release every persisted alert in one
-    // request burst. Parallel flush callers share these same three workers.
     await Promise.all(Array.from({ length: Math.min(3, pending.length) }, async () => {
-      while (next < pending.length) await sendPendingAlert(pending[next++]);
+      while (next < pending.length) await sendPendingAlert(pending[next++], resume);
     }));
   })();
   state.alertFlushRequest = request;
@@ -2521,7 +2554,7 @@ async function clearWaitingLogin(message) {
   state.candidate = null;
   state.exam = null;
   state.requirements = null;
-  state.monitorPreviewHidden = false;
+  state.monitorPreviewHidden = captureProfile.nativeWindows7;
   state.contestPageLoaded = false;
   state.contestPageLoading = false;
   state.contestPageRetryAt = 0;
@@ -2564,7 +2597,7 @@ async function showFinishedScreen(message) {
   await window.proctorApi.stopRtmpPipes().catch(() => {});
   state.loginRequest = null;
   state.requirements = null;
-  state.monitorPreviewHidden = false;
+  state.monitorPreviewHidden = captureProfile.nativeWindows7;
   state.contestPageLoaded = false;
   state.contestPageLoading = false;
   state.contestPageRetryAt = 0;
@@ -3243,11 +3276,11 @@ function installWebviewGuards(view = $('ojView')) {
     }
     event.preventDefault?.();
     if (isBrowserExam() && state.browserTabs.length) {
-      void reportAlert('NETWORK_POLICY', 4, '内置浏览器尝试访问未授权页面');
+      void reportAlert('NETWORK_POLICY', 4, '内置浏览器尝试访问未授权页面', { key: 'navigation' });
       return;
     }
     state.contestPageLoaded = false;
-    void reportAlert('NETWORK_POLICY', 4, `内置浏览器尝试访问非考试范围页面：${url}`);
+    void reportAlert('NETWORK_POLICY', 4, `内置浏览器尝试访问非考试范围页面：${url}`, { key: 'navigation' });
     openContestHome();
   };
   const updateVisibleUrl = (event) => {
@@ -3710,7 +3743,7 @@ function stopExamConnectionDisplay() {
 function setOfflineStatus(error) {
   examConnection.disconnected();
   if (!state.networkOfflineSince) state.networkOfflineSince = Date.now();
-  const queuedText = '录屏片段正在本地保存，恢复连接后会自动补传';
+  const queuedText = '恢复连接后会重新推流并补报待发送的异常';
   $('examStatus').textContent = `网络连接异常，已断开 ${offlineDurationText()}，正在第 ${state.reconnectAttempts + 1} 次重连；${queuedText}。`;
 }
 
@@ -3753,7 +3786,8 @@ async function heartbeatTick() {
     await sendHeartbeat();
     if (generation !== state.monitoringGeneration || state.finishedScreenVisible) return;
     state.heartbeatRetryAt = 0;
-    void flushPendingAlerts();
+    if (state.deliveryConditions?.CLIENT_OFFLINE) observeLocalCondition(state.deliveryConditions, 'CLIENT_OFFLINE', false, 4, performance.now());
+    void flushPendingAlerts(Boolean(state.networkOfflineSince));
     if (state.reconnectTimer || state.networkOfflineSince) {
       stopReconnectLoop();
       warnCandidate('网络已恢复，正在恢复直播连接。');
@@ -3764,7 +3798,7 @@ async function heartbeatTick() {
     state.reconnectAttempts += 1;
     const delay = Math.min(15_000, 1000 * 2 ** Math.min(state.reconnectAttempts - 1, 4));
     state.heartbeatRetryAt = performance.now() + delay * (0.75 + Math.random() * 0.5);
-    if (!state.networkOfflineSince) void reportAlert('CLIENT_OFFLINE', 4, '客户端网络连接中断');
+    void reportAlert('CLIENT_OFFLINE', 4, '客户端网络连接中断');
     setOfflineStatus(error);
     startReconnectLoop();
   } finally {
@@ -3942,6 +3976,9 @@ async function sendHeartbeat() {
   // A pending connection is unknown until WebRTC connects. In particular,
   // negotiation after an outage must not acknowledge a capture-loss alert.
   const screenOk = !screenCaptureOk ? false : state.whipStartingChannels.has('DESKTOP_SCREEN') ? undefined : state.rtmpStreamingChannels.has('DESKTOP_SCREEN');
+  if (state.deliveryConditions?.scope === state.serverUrl + ':' + sessionId && state.deliveryConditions.SCREEN_CAPTURE_LOST) {
+    observeLocalCondition(state.deliveryConditions, 'SCREEN_CAPTURE_LOST', screenOk === true && !state.monitoringStarting ? false : undefined, 5, observedAt);
+  }
   const desktopCameraOk = !cameraCaptureOk ? false : state.whipStartingChannels.has('DESKTOP_CAMERA') ? undefined : state.rtmpStreamingChannels.has('DESKTOP_CAMERA');
   // The authenticated heartbeat owns peripheral decisions.
   // A separate direct alert can race a fingerprint-format migration or a proctor
@@ -4424,13 +4461,14 @@ function stopMonitoringTimers() {
 
 window.addEventListener('online', () => {
   state.heartbeatRetryAt = 0;
-  void flushPendingAlerts();
+  void flushPendingAlerts(true);
   void heartbeatTick();
   if (!state.session && !state.loginResetting) void checkServerConnection().catch(() => {});
 });
 
 window.addEventListener('offline', () => {
   if (!state.session || state.session.status === 'FINISHED' || state.finishedScreenVisible) return;
+  void reportAlert('CLIENT_OFFLINE', 4, '客户端网络连接中断');
   setOfflineStatus(new Error('本地网络已断开'));
   startReconnectLoop();
 });
@@ -4565,6 +4603,7 @@ async function initializeDesktopRenderer(launch, reportReady) {
   });
   state.desktopInfo = await window.proctorApi.getDesktopInfo();
   configureCaptureProfile(state.desktopInfo.os);
+  state.monitorPreviewHidden = captureProfile.nativeWindows7;
   const saved = await window.proctorApi.getRendererRecovery?.();
   if (saved) {
     setOnly('waitingPanel');

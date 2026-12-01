@@ -5,7 +5,7 @@ import { publicTestExamId } from './public-test';
 import { ingestLiveRecordings, liveRecordingDirectory, liveRecordingMode } from './live-recordings';
 import { listLiveRecordingPaths, removeLiveRecordingPath, setLiveRecording } from './media-recording-control';
 import { withMediaSegmentWrite } from './media-segment-write';
-import { isIncidentRecording } from './recording-policy';
+import { incidentAlertsForSegments } from './recording-policy';
 import { expireRecordingSegments } from './recording-expiry-storage';
 import { expireReactionRecordings } from './reaction-retention';
 import type { LiveChannel } from './media-read-token';
@@ -89,13 +89,9 @@ export async function expireLiveReactionCache(now = new Date(), examId?: string)
       id: { in: ids }, deletedAt: null, reactionCache: true,
       endedAt: { lt: new Date(+now - config.bufferSeconds * 1000) }, reactionSegments: { none: {} },
     }, select: { id: true, sessionId: true, channel: true, objectPath: true, incidentRecording: true, startedAt: true, endedAt: true } });
-    const kept: string[] = [];
-    const expired = [];
-    for (const segment of stale) {
-      if (segment.incidentRecording && segment.sessionId && segment.endedAt
-        && await isIncidentRecording(segment.sessionId, segment.channel, segment.startedAt, segment.endedAt, tx)) kept.push(segment.id);
-      else expired.push(segment);
-    }
+    const incidents = await incidentAlertsForSegments(tx, stale.filter(segment => segment.incidentRecording), 'first');
+    const kept = [...incidents.keys()];
+    const expired = stale.filter(segment => !incidents.has(segment.id));
     if (kept.length) await tx.mediaSegment.updateMany({ where: { id: { in: kept } }, data: { reactionCache: false } });
     return expired;
   });

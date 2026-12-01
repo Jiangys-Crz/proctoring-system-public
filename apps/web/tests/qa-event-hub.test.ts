@@ -9,7 +9,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-function fixture() {
+function fixture(confirmed: Array<{ announcementId: string; candidateId: string }> = []) {
   let clock = 1_800_000_000_000;
   const sessions = new Map<string, QaEventSession>();
   const announcements: Array<QaAnnouncement & { examId: string }> = [];
@@ -19,11 +19,12 @@ function fixture() {
   const counts = { sessions: 0, announcements: 0, replies: 0, questions: 0 };
   const windows: Array<{ examId: string; lower: number; upper: number }> = [];
   const idsRead: string[][] = [];
+  const firstSessionRead = deferred();
   let held: Promise<void> | undefined, fail = false;
   const hub = createQaEventHub({
     now: () => clock,
     schedule: task => { tasks.add(task); return () => tasks.delete(task); },
-    sessions: async ids => { counts.sessions++; idsRead.push(ids); await held; return ids.flatMap(id => sessions.has(id) ? [{ ...sessions.get(id)! }] : []); },
+    sessions: async ids => { counts.sessions++; idsRead.push(ids); firstSessionRead.resolve(); await held; return ids.flatMap(id => sessions.has(id) ? [{ ...sessions.get(id)! }] : []); },
     announcements: async (examId, lower, upper) => {
       counts.announcements++; windows.push({ examId, lower: +lower, upper: +upper });
       if (fail) throw new Error('private database diagnostic');
@@ -31,6 +32,7 @@ function fixture() {
         .map(({ examId: _exam, ...item }) => item);
     },
     replies: async (examId, lower, upper) => { counts.replies++; return replies.filter(item => item.examId === examId && item.createdAt >= lower && item.createdAt <= upper).map(({ examId: _exam, ...item }) => item); },
+    receipts: async (_examId, noticeIds, candidateIds) => confirmed.filter(row => noticeIds.includes(row.announcementId) && candidateIds.includes(row.candidateId)),
     questions: async (examId, lower, upper) => { counts.questions++; return questions.filter(item => item.examId === examId && item.updatedAt >= lower && item.updatedAt <= upper).map(({ examId: _exam, ...item }) => item); },
   });
   const subscribe = (index: number, since = clock - 1000, examId = 'exam', side: 'desktop' | 'phone' = 'desktop') => {
@@ -45,6 +47,7 @@ function fixture() {
     return { session, chunks, stop, get closed() { return closed; }, reject() { rejectWrites = true; } };
   };
   return { hub, sessions, announcements, replies, questions, tasks, counts, windows, idsRead, subscribe,
+    firstSessionRead: firstSessionRead.promise,
     get now() { return clock; }, tick(ms = 1000) { clock += ms; }, hold(promise?: Promise<void>) { held = promise; }, fail(value: boolean) { fail = value; },
     scan: () => Promise.all([...tasks].map(task => task())),
   };
@@ -83,6 +86,7 @@ test('joining during an in-flight scan waits for the next shared batch and catch
   f.announcements.push({ examId: 'exam', id: 'older', candidateId: null, content: 'catch-up only', createdAt: new Date(f.now - 60_000) });
   const gate = deferred(); f.hold(gate.promise);
   const running = f.scan();
+  await f.firstSessionRead;
   const second = f.subscribe(1, f.now - 120_000);
   await f.scan();
   assert.equal(f.counts.sessions, 1, 'a second tick cannot overlap an in-flight batch');
@@ -154,13 +158,14 @@ test('canceling the final subscriber during a failed scan prevents late writes a
   f.hold(); f.fail(false);
   const next = f.subscribe(1); assert.equal(f.tasks.size, 1);
   await f.scan(); assert.match(next.chunks.join(''), /keepalive/);
-  next.reject(); await f.scan(); assert.equal(next.closed, 1); assert.equal(f.tasks.size, 0);
+  next.reject(); f.tick(5000); await f.scan(); assert.equal(next.closed, 1); assert.equal(f.tasks.size, 0);
 });
 
 test('reconnecting after the last subscriber cancels cannot overlap an unfinished previous group scan', async () => {
   const f = fixture(), held = deferred(), first = f.subscribe(0);
   f.hold(held.promise);
   const pending = f.scan();
+  await f.firstSessionRead;
   first.stop();
   assert.equal(f.tasks.size, 0);
   const second = f.subscribe(1);
@@ -184,4 +189,41 @@ test('different exams stay isolated and untrusted since values cannot request un
   assert.doesNotMatch(future.chunks.join(''), /only exam one/);
   assert.deepEqual(f.counts, { sessions: 2, announcements: 2, replies: 2, questions: 2 });
   past.stop(); future.stop();
+});
+
+test('idle connections send fewer keepalives while authorizing and delivering notices each second', async () => {
+  const f = fixture();
+  const first = f.subscribe(1), revoked = f.subscribe(2);
+  for (let second = 0; second < 60; second++) {
+    if (second === 1) {
+      revoked.session.revokedAt = new Date(f.now);
+      f.announcements.push({ id: 'live', examId: 'exam', content: 'immediate', candidateId: null, createdAt: new Date(f.now) });
+    }
+    await f.scan();
+    if (second === 1) {
+      assert.match(first.chunks.join(''), /immediate/);
+      assert.equal(revoked.closed, 1);
+      assert.doesNotMatch(revoked.chunks.join(''), /immediate/);
+    }
+    f.tick();
+  }
+  assert.equal(f.counts.sessions, 60);
+  assert.equal(first.chunks.filter(chunk => chunk.startsWith(': keepalive')).length, 12);
+  first.stop();
+});
+
+test('mixed global and targeted messages retain ordering, per-candidate receipts and multi-tab delivery', async () => {
+  const confirmed = [{ announcementId: 'read', candidateId: 'exam-candidate-1' }];
+  const f = fixture(confirmed), first = f.subscribe(1), secondTab = f.subscribe(1, f.now - 1000, 'exam', 'phone'), other = f.subscribe(2);
+  const date = new Date(f.now);
+  for (const [id, target] of [['before', null], ['target', first.session.candidateId], ['read', null], ['after', null]] as const) {
+    f.announcements.push({ id, examId: 'exam', content: id, candidateId: target, createdAt: date });
+  }
+  f.replies.push({ id: 'reply', examId: 'exam', questionId: 'q', question: { candidateId: first.session.candidateId }, content: 'answer', createdAt: date });
+  await f.scan();
+  const ids = (chunks: string[]) => chunks.filter(chunk => chunk.startsWith('id: ')).map(chunk => chunk.split('\n')[0].slice(4));
+  assert.deepEqual(ids(first.chunks), ['before', 'target', 'after', 'reply']);
+  assert.deepEqual(ids(secondTab.chunks), ids(first.chunks));
+  assert.deepEqual(ids(other.chunks), ['before', 'read', 'after']);
+  first.stop(); secondTab.stop(); other.stop();
 });

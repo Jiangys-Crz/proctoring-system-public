@@ -31,7 +31,7 @@ export async function updateReactionConfig(examId: string, input: unknown) {
     if (presentation.teamLogos.length) {
       const teams = await prisma.candidate.findMany({ where: { examId, examNumber: { in: presentation.teamLogos.map(item => item.teamId) } }, select: { examNumber: true } });
       const exact = new Set(teams.map(team => team.examNumber));
-      if (presentation.teamLogos.some(item => !exact.has(item.teamId))) throw new UploadSecurityError('校徽必须绑定本场考试中准确匹配的队伍账号');
+      if (presentation.teamLogos.some(item => !exact.has(item.teamId))) throw new UploadSecurityError('组织 LOGO 必须绑定本场考试中准确匹配的队伍账号');
     }
     await validateReactionPresentationAssets(examId, presentation);
   }

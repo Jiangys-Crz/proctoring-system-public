@@ -60,13 +60,11 @@ async function readMonitorData(examId: string, userId: string, manageable: boole
     prisma.candidate.findMany({ where: candidateScope, orderBy: [{ seatNo: 'asc' }, { examNumber: 'asc' }], omit: { password: true } }),
     prisma.loginRequest.findMany({
       where: { examId, status: 'REQUESTING', candidate: candidateScope },
-      include: { candidate: { omit: { password: true } } },
       orderBy: { createdAt: 'asc' }
     }),
     prisma.clientSession.findMany({ where: { examId, candidate: candidateScope }, orderBy: { updatedAt: 'desc' }, omit: { desktopTokenHash: true, miniProgramTokenHash: true, monitoringAlertState: true } }),
     prisma.alert.findMany({
       where: { examId, candidate: candidateScope },
-      include: { candidate: { omit: { password: true } } },
       // MySQL sorts NULL first, so old unresolved incidents remain actionable.
       orderBy: [{ acknowledgedAt: 'asc' }, { createdAt: 'desc' }],
       take: 80
@@ -80,45 +78,65 @@ async function readMonitorData(examId: string, userId: string, manageable: boole
       orderBy: { startedAt: 'desc' },
       take: 300
     }),
-    manageable
-      ? prisma.examRoom.findMany({
-          where: { examId },
-          include: {
-            proctors: { include: { user: { select: PUBLIC_USER_SELECT } } },
-            candidates: { where: { candidate: { examId } }, include: { candidate: { omit: { password: true } } } }
-          },
-          orderBy: { createdAt: 'asc' }
-        })
-      : prisma.examRoom.findMany({
-          where: { examId, proctors: { some: { userId } } },
-          include: {
-            proctors: { include: { user: { select: PUBLIC_USER_SELECT } } },
-            candidates: { where: { candidate: { examId } }, include: { candidate: { omit: { password: true } } } }
-          },
-          orderBy: { createdAt: 'asc' }
-        }),
+    prisma.examRoom.findMany({
+      where: { examId, ...(manageable ? {} : { proctors: { some: { userId } } }) },
+      include: {
+        proctors: { include: { user: { select: PUBLIC_USER_SELECT } } },
+        candidates: { where: { candidate: { examId } } }
+      },
+      orderBy: { createdAt: 'asc' }
+    }),
     prisma.cheatingRecord.findMany({
       where: { examId, candidate: candidateScope },
       include: {
         markedBy: { select: PUBLIC_USER_SELECT },
-        canceledBy: { select: PUBLIC_USER_SELECT },
-        candidate: { omit: { password: true } }
+        canceledBy: { select: PUBLIC_USER_SELECT }
       },
       orderBy: { createdAt: 'desc' }
     }),
     prisma.printJob.findMany({ where: { examId, candidate: candidateScope }, orderBy: { createdAt: 'desc' }, omit: { content: true } })
   ]);
-  const candidateIds = candidates.map((candidate) => candidate.id);
-  const liveFrames = candidateIds.length
+  // These relations all reference the same scoped roster. Reuse its rows
+  // instead of fetching a candidate's full team profile for each collection.
+  const candidateById = new Map(candidates.map(candidate => [candidate.id, candidate]));
+  const missing = new Set<string>();
+  function checkCandidate(row: { candidateId: string | null }) {
+    if (row.candidateId && !candidateById.has(row.candidateId)) missing.add(row.candidateId);
+  }
+  loginRequests.forEach(checkCandidate);
+  alerts.forEach(checkCandidate);
+  cheatingRecords.forEach(checkCandidate);
+  rooms.forEach(room => room.candidates.forEach(checkCandidate));
+
+  // The parallel reads can straddle an import or a room reassignment. Resolve
+  // any new references together, rechecking their room permissions.
+  if (missing.size) {
+    const added = await prisma.candidate.findMany({
+      where: { ...candidateScope, id: { in: [...missing] } }, omit: { password: true },
+    });
+    for (const candidate of added) candidateById.set(candidate.id, candidate);
+  }
+  function withCandidates<T extends { candidateId: string | null }>(rows: T[]) {
+    return rows.flatMap(row => {
+      const candidate = row.candidateId && candidateById.get(row.candidateId);
+      return candidate ? [{ ...row, candidate }] : [];
+    });
+  }
+
+  const activeSessionIds = sessions.filter(session => !session.revokedAt && session.status !== 'FINISHED').map(session => session.id);
+  const liveFrames = activeSessionIds.length
     ? await prisma.liveFrame.findMany({
         where: {
           examId,
-          candidateId: { in: candidateIds },
+          sessionId: { in: activeSessionIds },
+          candidate: candidateScope,
           channel: { in: ['DESKTOP_SCREEN', 'DESKTOP_CAMERA', 'MOBILE_CAMERA'] }
         },
         orderBy: { capturedAt: 'desc' }
       })
     : [];
 
-  return { candidates, loginRequests, sessions, alerts, mediaSegments, rooms, cheatingRecords, printJobs, liveFrames };
+  return { candidates, loginRequests: withCandidates(loginRequests), sessions, alerts: withCandidates(alerts), mediaSegments,
+    rooms: rooms.map(room => ({ ...room, candidates: withCandidates(room.candidates) })),
+    cheatingRecords: withCandidates(cheatingRecords), printJobs, liveFrames };
 }

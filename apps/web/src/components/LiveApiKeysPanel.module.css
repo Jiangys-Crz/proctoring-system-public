@@ -1,0 +1,88 @@
+.panel { display: grid; min-width: 0; gap: 20px; }
+.toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.toolbar h2 { margin: 0; font-size: 20px; line-height: 1.4; color: var(--nova-text); }
+.toolbar p, .date, .legacy { color: var(--nova-muted); font-size: 12px; }
+.toolbar p { margin: 5px 0 0; }
+.toolbar button { flex-shrink: 0; }
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 218px), 1fr));
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  min-width: 0;
+  padding: 16px 16px 10px;
+  border: 1px solid var(--nova-border);
+  border-radius: 12px;
+  background: var(--nova-surface);
+  box-shadow: var(--nova-shadow);
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+.card:focus-within { border-color: var(--nova-blue-border); }
+@media (hover: hover) {
+  .card:hover { border-color: var(--nova-blue-border); box-shadow: 0 5px 16px rgb(39 70 124 / 8%); }
+}
+.cardTop, .cardActions { display: flex; align-items: center; gap: 6px; }
+.cardTop { justify-content: space-between; }
+.keyIcon {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  place-items: center;
+  border-radius: 10px;
+  color: var(--nova-blue);
+  background: var(--nova-blue-soft);
+}
+.card h3 { margin: 14px 0 6px; color: var(--nova-text); font-size: 16px; line-height: 1.45; overflow-wrap: anywhere; }
+.prefix { align-self: flex-start; color: var(--nova-body); font: 13px/1.45 var(--nova-mono); }
+.date { margin: auto 0 0; padding: 14px 0 12px; font-size: 11px; }
+.cardActions { border-top: 1px solid var(--nova-line); padding-top: 8px; }
+.cardActions > :first-child { margin-right: auto; }
+.switch, .action, .copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--nova-muted);
+  cursor: pointer;
+  transition: color 140ms, background 140ms;
+}
+.switch:disabled, .action:disabled, .copy:disabled { cursor: default; opacity: .6; }
+.switch:focus-visible, .action:focus-visible, .copy:focus-visible { outline: 2px solid var(--nova-blue); outline-offset: 2px; }
+.switch { gap: 6px; min-height: 32px; padding: 2px; font-size: 12px; }
+.switch > span { display: flex; align-items: center; width: 25px; height: 15px; padding: 2px; border-radius: 9px; background: #747d8b; transition: background 150ms; }
+.switch > span::after { content: ''; width: 11px; height: 11px; border-radius: 50%; background: white; transition: transform 150ms; }
+.switch[aria-checked="true"] > span { background: #13795b; }
+.switch[aria-checked="true"] > span::after { transform: translateX(10px); }
+.action { width: 32px; height: 32px; }
+.copy { min-height: 32px; padding: 0 5px; gap: 6px; color: var(--nova-blue-hover); font-size: 13px; }
+.copy:hover:not(:disabled), .action:hover:not(:disabled) { background: var(--nova-blue-soft); color: var(--nova-blue-hover); }
+.danger:hover:not(:disabled) { background: #fff1f0; color: #ac281d; }
+.empty { display: grid; place-items: center; justify-content: center; align-content: center; padding: 32px 12px; gap: 9px; min-height: 140px; border: 1px dashed var(--nova-control-border); border-radius: 12px; background: var(--nova-subtle); color: var(--nova-muted); }
+.empty p { margin: 0; font-size: 13px; }
+
+.notice, .error { margin: 0; padding: 9px 12px; border-radius: 7px; font-size: 13px; }
+.notice { color: #146444; background: #edf8f2; }
+.error { color: #a4271c; background: #fff1ef; }
+.dialog { width: min(430px, calc(100% - 32px)); }
+.dialog[open] { animation: appear 160ms ease-out; }
+.fields, .field { display: grid; gap: 16px; min-width: 0; }
+.field { gap: 7px; font-size: 13px; }
+.field input { display: block; width: 100%; padding: 10px 12px; border: 1px solid var(--nova-control-border); border-radius: 7px; background: white; color: var(--nova-text); }
+.field input:focus-visible { outline: 2px solid var(--nova-blue-border); outline-offset: 1px; }
+.secret { font: 13px/1.5 var(--nova-mono); }
+.checkbox { display: inline-flex; align-items: center; gap: 8px; justify-self: start; font-size: 13px; cursor: pointer; }
+.checkbox input { accent-color: var(--nova-blue); width: 16px; height: 16px; margin: 0; }
+@keyframes appear { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+@media (prefers-reduced-motion: reduce) {
+  .panel *, .panel *::after { animation: none !important; transition: none !important; }
+}

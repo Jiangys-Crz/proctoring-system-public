@@ -8,6 +8,22 @@ import { canManageExam } from '@/lib/permissions';
 
 const ActionSchema = z.object({ action: z.enum(['rejudge', 'ignore']) });
 
+export async function GET(_request: Request, context: { params: Promise<{ id: string; submissionId: string }> }) {
+  try {
+    const user = await requireUser();
+    const { id, submissionId } = await context.params;
+    if (!await canManageExam(user, id)) return fail('无权查看该考试的递交记录', 403);
+    const submission = await prisma.contestSubmission.findFirst({
+      where: { id: submissionId, examId: id }, select: { code: true },
+    });
+    if (!submission) return fail('递交记录不存在', 404);
+    return ok(submission, { headers: { 'Cache-Control': 'private, no-store' } });
+  } catch (error) {
+    if (error instanceof AuthError) return fail(error.message, error.status);
+    return fail(toErrorMessage(error), 500);
+  }
+}
+
 export async function POST(request: Request, context: { params: Promise<{ id: string; submissionId: string }> }) {
   try {
     const user = await requireUser(request);
@@ -16,7 +32,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     const input = await parseBody(request, ActionSchema);
     const submission = await prisma.contestSubmission.findFirst({
       where: { id: submissionId, examId: id },
-      include: { exam: { select: { platform: true } }, problem: { select: { sourceDeleted: true, nativeRevisionId: true } } },
+      select: { id: true, exam: { select: { platform: true } }, problem: { select: { sourceDeleted: true, nativeRevisionId: true } } },
     });
     if (!submission) return fail('递交记录不存在', 404);
 

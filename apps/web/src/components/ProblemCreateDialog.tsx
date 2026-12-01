@@ -3,9 +3,8 @@
 import { formatScore } from '@cwnupaa/proctor-shared';
 
 import Link from 'next/link';
-import { memo, useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
-import { createPortal } from 'react-dom';
-import { ArrowDown, ArrowUp, CheckCircle2, Code2, FileQuestion, FileText, LoaderCircle, Maximize, MessageSquare, Minimize, Network, Plus, Trash2, X } from 'lucide-react';
+import { memo, useEffect, useRef, useState } from 'react';
+import { ArrowDown, ArrowRight, ArrowUp, CheckCircle2, Code2, FileQuestion, FileText, LoaderCircle, MessageSquare, Network, Plus, Trash2 } from 'lucide-react';
 import { parseObjectiveContent } from '@cwnupaa/proctor-shared';
 import { AUTHORING_LIMITS, compileProblemDraft, objectiveDraftMarkdown, objectiveQuestionMarkdown, programmingStatementTemplate, questionKindLabel, validateProblemDraft,
   type AuthoringIssue, type AuthoringQuestion, type AuthoringTest, type ProblemDraft, type QuestionKind } from '@/lib/problem-authoring';
@@ -14,18 +13,18 @@ import { MarkdownComposer, MarkdownContent } from './MarkdownComposer';
 import { HydroProblemStatement } from './HydroProblemStatement';
 import { ProblemAuthoringFiles, authoringRequest, emptyAuthoringFileChanges, hasAuthoringFileChanges, hasTestdataZip,
   type AuthoringFile, type AuthoringFileChanges } from './ProblemAuthoringFiles';
+import { useManualProblemCase } from './ManualProblemCase';
 import { ProblemJudgeSettings, initialJudgeYaml, judgeModeOfYaml, judgeModes, judgeYamlIssue, type JudgeMode } from './ProblemJudgeSettings';
 import { ProblemDeleteButton } from './ProblemDeleteButton';
 import { useProblemAuthoringImages } from './useProblemAuthoringImages';
 import { api } from './api';
+import { ProblemAuthoringPage } from './ProblemAuthoringPage';
 import styles from './ProblemCreateDialog.module.css';
 
 type Result = { complete: boolean; id: string; domain?: string; ready?: number; files?: number; total?: number };
 type Submission = { requestId: string; body: Record<string, unknown>; files: AuthoringFileChanges; configYaml?: string };
-type ProblemEdit = { id: string; draft: ProblemDraft; revisionId: string; pid: string; tags: string[]; difficulty: number;
+type ProblemEdit = { id: string; draft: ProblemDraft; revisionId: string; pid: string; tags: string[];
   content: string; configYaml: string; files: AuthoringFile[] };
-type WindowMode = { fullScreen: boolean; onFullScreenChange: (value: boolean) => void };
-type Subdialog = { ref: RefObject<HTMLElement | null>; children: ReactNode; onClose: () => void; onSave: () => void };
 const id = () => {
   // Intranet HTTP pages may not expose randomUUID; getRandomValues also works there.
   const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -54,96 +53,16 @@ const ObjectivePreview = memo(function ObjectivePreview({ content, problemId, im
       : block.question.options.map((option, j) => <div className={styles.previewOption} key={j}><input aria-label={`选项 ${String.fromCharCode(65 + j)}`} type={block.question.kind === 'multiselect' ? 'checkbox' : 'radio'} disabled /><b>{String.fromCharCode(65 + j)}.</b><MarkdownContent content={option} problemId={problemId} imageUrls={imageUrls} /></div>)}</div>)}</div>;
 });
 
-export function ProblemAuthoringWindow({ open, title, fullScreen, onFullScreenChange, closingDisabled = false, onClose, onSave, subdialog, children }: WindowMode & {
-  open: boolean; title: string; closingDisabled?: boolean; onClose: () => void; onSave?: () => void; subdialog?: Subdialog; children: ReactNode;
-}) {
-  const frame = useRef<HTMLElement>(null);
-  const headingId = useId();
-  const modeLabel = fullScreen ? '退出全屏' : '全屏编辑';
-
-  useEffect(() => {
-    if (!open) return;
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const overflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    const frameId = requestAnimationFrame(() => frame.current?.focus({ preventScroll: true }));
-    return () => {
-      cancelAnimationFrame(frameId);
-      document.body.style.overflow = overflow;
-      if (previous?.isConnected) previous.focus({ preventScroll: true });
-    };
-  }, [open]);
-
-  if (!open || typeof document === 'undefined') return null;
-
-  function handleKeys(event: KeyboardEvent<HTMLElement>) {
-    if (event.defaultPrevented || event.nativeEvent.isComposing || !event.currentTarget.contains(event.target as Node)) return;
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      if (event.repeat) return;
-      if (subdialog) subdialog.onClose();
-      else if (fullScreen) onFullScreenChange(false);
-      else onClose();
-      return;
-    }
-    if ((event.ctrlKey || event.metaKey) && !event.altKey) {
-      const key = event.key.toLowerCase();
-      const command = !event.shiftKey && key === 's' ? (subdialog ? subdialog.onSave : onSave)
-        : event.shiftKey && key === 'f' && !subdialog ? () => onFullScreenChange(!fullScreen) : undefined;
-      if (command) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!event.repeat) command();
-        return;
-      }
-    }
-    if (event.key !== 'Tab') return;
-    const activeDialog = subdialog?.ref.current ?? frame.current;
-    if (!activeDialog) return;
-    const controls = Array.from(activeDialog.querySelectorAll<HTMLElement>('a[href], button, input, textarea, select, summary, [contenteditable="true"], [tabindex]'))
-      .filter(element => element.tabIndex >= 0 && !element.matches(':disabled') && !element.closest('[inert]') && element.getClientRects().length);
-    const active = document.activeElement;
-    const first = controls[0], last = controls.at(-1);
-    if (!first || !last) { event.preventDefault(); return; }
-    if (active === activeDialog || !activeDialog.contains(active) || active === (event.shiftKey ? first : last)) {
-      event.preventDefault();
-      (event.shiftKey ? last : first).focus();
-    }
-  }
-
-  return createPortal(<div className={`modal-backdrop management-dialog ${styles.backdrop}${fullScreen ? ` ${styles.fullscreenBackdrop}` : ''}`}
-    onMouseDown={event => { if (event.button === 0 && event.target === event.currentTarget && !subdialog) onClose(); }} onKeyDown={handleKeys}>
-    <section ref={frame} tabIndex={-1} className={`modal-panel ${styles.dialog}${fullScreen ? ` ${styles.fullscreenDialog}` : ''}`}
-      role="dialog" aria-modal={subdialog ? undefined : true} aria-labelledby={headingId} inert={Boolean(subdialog)}>
-      <div className={styles.shell}>
-        <header className={styles.header}>
-          <h2 id={headingId}>{title}</h2>
-          <div className={styles.windowActions}>
-            <button type="button" className="icon-button" aria-label={modeLabel} title={`${modeLabel}（Ctrl/Cmd+Shift+F）`}
-              aria-keyshortcuts="Control+Shift+F Meta+Shift+F" onClick={() => onFullScreenChange(!fullScreen)}>
-              {fullScreen ? <Minimize size={18} aria-hidden="true" /> : <Maximize size={18} aria-hidden="true" />}
-            </button>
-            <button type="button" className="icon-button" aria-label="关闭题目窗口" disabled={closingDisabled} onClick={onClose}><X size={20} aria-hidden="true" /></button>
-          </div>
-        </header>
-        <div className={styles.viewport}>{children}</div>
-      </div>
-    </section>
-    {subdialog?.children}
-  </div>, document.body);
-}
-
-export function ProblemCreateDialog({ open, onClose, onSaved, editing, onDeleted, windowMode }: {
-  open: boolean; onClose: () => void; onSaved: (id: string) => void; editing?: ProblemEdit; onDeleted?: () => void; windowMode?: WindowMode;
+export function ProblemCreateEditor({ onClose, onSaved, editing, onDeleted }: {
+  onClose: () => void; onSaved?: (id: string) => void; editing?: ProblemEdit; onDeleted?: () => void;
 }) {
   const [draft, setDraft] = useState<ProblemDraft | null>(editing?.draft ?? null);
   const [configYaml, setConfigYaml] = useState<string>();
   const [rawStatement, setRawStatement] = useState<ProblemAuthoringContent>();
   const [fileChanges, setFileChanges] = useState(emptyAuthoringFileChanges);
+  const manualCase = useManualProblemCase(setFileChanges);
   const [pid, setPid] = useState(editing?.pid ?? '');
   const [tags, setTags] = useState(editing?.tags.join('，') ?? '');
-  const [difficulty, setDifficulty] = useState(editing?.difficulty ?? 0);
   const [issues, setIssues] = useState<AuthoringIssue[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false), busyRef = useRef(false);
@@ -151,7 +70,6 @@ export function ProblemCreateDialog({ open, onClose, onSaved, editing, onDeleted
   const [saved, setSaved] = useState<Result | null>(null);
   const [progress, setProgress] = useState('');
   const [adding, setAdding] = useState(false), [preview, setPreview] = useState(false);
-  const [fullScreen, setFullScreen] = useState(Boolean(editing));
   const [testDraft, setTestDraft] = useState<AuthoringTest | null>(null), [testIssues, setTestIssues] = useState<AuthoringIssue[]>([]);
   const images = useProblemAuthoringImages();
   const testInitial = useRef('');
@@ -162,11 +80,11 @@ export function ProblemCreateDialog({ open, onClose, onSaved, editing, onDeleted
   const errorMessage = useRef<HTMLParagraphElement>(null);
   const savedLink = useRef<HTMLAnchorElement>(null);
   const dirty = !!draft && !saved && (!editing || draft !== editing.draft || pid !== editing.pid || tags !== editing.tags.join('，')
-    || difficulty !== editing.difficulty || configYaml !== undefined || hasAuthoringFileChanges(fileChanges));
+    || configYaml !== undefined || hasAuthoringFileChanges(fileChanges));
   const locked = busy || !!frozen;
   const close = () => {
     if (busyRef.current) return;
-    if (dirty && !window.confirm(frozen ? '保存尚未完成，可重新打开后继续保存。确定关闭？' : '题目尚未保存，确定关闭？')) return;
+    if (dirty && !window.confirm(frozen ? '保存尚未完成，离开会丢失本次编辑进度。确定离开？' : '题目尚未保存，确定离开？')) return;
     onClose();
   };
   useEffect(() => {
@@ -175,20 +93,20 @@ export function ProblemCreateDialog({ open, onClose, onSaved, editing, onDeleted
     window.addEventListener('beforeunload', leave); return () => window.removeEventListener('beforeunload', leave);
   }, [dirty]);
   useEffect(() => {
-    if (!open || !testDraft) return;
+    if (!testDraft) return;
     const previous = testReturnFocus.current;
     const frame = requestAnimationFrame(() => testDialog.current?.focus({ preventScroll: true }));
     return () => {
       cancelAnimationFrame(frame);
       if (previous?.isConnected) previous.focus({ preventScroll: true });
     };
-  }, [open, testDraft?.id]);
+  }, [testDraft?.id]);
   useEffect(() => {
-    if (open && error) errorMessage.current?.focus();
-  }, [open, error]);
+    if (error) errorMessage.current?.focus();
+  }, [error]);
   useEffect(() => {
-    if (open && saved) savedLink.current?.focus();
-  }, [open, saved]);
+    if (saved) savedLink.current?.focus();
+  }, [saved]);
   const fieldError = (path: string, list = issues) => {
     const match = list.find(i => i.path === path || i.path.startsWith(path + '.'));
     return match ? <small className={styles.fieldError} role="alert">{match.message}</small> : null;
@@ -197,13 +115,12 @@ export function ProblemCreateDialog({ open, onClose, onSaved, editing, onDeleted
     setDraft(mode === 'objective' ? { kind: 'objective', title: '', questions: [] }
       : { kind: 'programming', title: '', content: programmingStatementTemplate, timeMs: 1000, memoryMb: 256, tests: [] });
     setConfigYaml(mode === 'objective' ? undefined : initialJudgeYaml(mode));
-    setFullScreen(true);
     requestAnimationFrame(() => titleField.current?.focus());
     setIssues([]); setError('');
   }
   function continueCreating() {
     images.clear();
-    setDraft(null); setFrozen(null); setSaved(null); setPreview(false); setError(''); setFullScreen(false);
+    setDraft(null); setFrozen(null); setSaved(null); setPreview(false); setError('');
     setConfigYaml(undefined); setRawStatement(undefined); setFileChanges(emptyAuthoringFileChanges);
     requestAnimationFrame(() => firstProblemType.current?.focus());
   }
@@ -298,11 +215,10 @@ export function ProblemCreateDialog({ open, onClose, onSaved, editing, onDeleted
             images: await images.serialize(serializedDraft),
             revisionId: editing.revisionId,
             pid,
-            tags: tags.split(/[,，]/).map(tag => tag.trim()).filter(Boolean),
-            difficulty
+            tags: tags.split(/[,，]/).map(tag => tag.trim()).filter(Boolean)
           }, fileChanges, configYaml)
         });
-        onSaved(editing.id);
+        onSaved?.(editing.id);
         return;
       }
       const submission = frozen || { requestId: id(), files: fileChanges, configYaml, body: {
@@ -314,8 +230,8 @@ export function ProblemCreateDialog({ open, onClose, onSaved, editing, onDeleted
         const result = await api<Result>('/api/problems/create', { method: 'POST', timeoutMs: 120000,
           body: step === 0 ? authoringRequest({ ...submission.body, requestId: submission.requestId }, submission.files, submission.configYaml)
             : JSON.stringify({ requestId: submission.requestId }) });
-        if (result.complete) { setSaved(result); setProgress(''); onSaved(result.id); return; }
-        setProgress(`正在保存后台资料 ${result.ready ?? 0} / ${result.files ?? '…'}，请勿关闭窗口`);
+        if (result.complete) { setSaved(result); setProgress(''); onSaved?.(result.id); return; }
+        setProgress(`正在保存后台资料 ${result.ready ?? 0} / ${result.files ?? '…'}，请保留此页面`);
       }
       throw new Error('本批保存尚未结束，进度已保留，请继续保存');
     } catch (cause) {
@@ -323,34 +239,33 @@ export function ProblemCreateDialog({ open, onClose, onSaved, editing, onDeleted
         : cause instanceof Error ? cause.message : '保存未完成，内容和进度已保留，请重试');
     } finally { busyRef.current = false; setBusy(false); }
   }
-  if (!open || typeof document === 'undefined') return null;
   const items = draft?.kind === 'objective' ? draft.questions : draft?.tests || [];
   const total = items.reduce((sum, item) => sum + (Number.isFinite(item.score) ? item.score : 0), 0);
   const previewContent = !preview ? '' : draft?.kind === 'objective' ? objectiveDraftMarkdown(draft) : draft?.content || '';
   const previewImages = { problemId: editing?.id, imageUrls: images.previewUrls };
   const markdown = { ...previewImages, problemAuthoring: true, onUploadImage: images.uploadImage };
-  const subdialog = testDraft && draft?.kind === 'programming' ? {
-    ref: testDialog, onClose: closeTest, onSave: saveTest,
-    children: <div className={styles.testBackdrop} role="presentation"><section ref={testDialog} tabIndex={-1} className={`card ${styles.testDialog}`} role="dialog" aria-modal="true" aria-labelledby="test-point-title"><div className={styles.itemHeader}><h3 id="test-point-title">{draft.tests.some(t => t.id === testDraft.id) ? `编辑测试点 ${draft.tests.findIndex(t => t.id === testDraft.id) + 1}` : `添加测试点 ${draft.tests.length + 1}`}</h3><button className="icon-button" aria-label="关闭测试点编辑" onClick={closeTest}><X size={18} /></button></div>
+  const testStep = testDraft && draft?.kind === 'programming' ? {
+    title: draft.tests.some(t => t.id === testDraft.id) ? `编辑测试点 ${draft.tests.findIndex(t => t.id === testDraft.id) + 1}` : `添加测试点 ${draft.tests.length + 1}`,
+    onClose: closeTest, onSave: saveTest,
+    children: <section ref={testDialog} tabIndex={-1} aria-labelledby="authoring-title" className={styles.testEditor}>
       {(['input', 'output'] as const).map(key => { const flag = key === 'input' ? 'emptyInput' : 'emptyOutput'; return <div className={styles.field} key={key}><label>{key === 'input' ? '输入数据' : '预期输出'}<textarea rows={7} value={testDraft[key]} maxLength={AUTHORING_LIMITS.testText} disabled={testDraft[flag]} spellCheck={false} onChange={event => setTestDraft({ ...testDraft, [key]: event.target.value })} /></label><label className={styles.emptyConfirm}><input type="checkbox" checked={testDraft[flag]} onChange={event => { if (event.target.checked && testDraft[key] !== '' && !window.confirm('确认使用空内容会清除此字段已填写的数据，是否继续？')) return; setTestDraft({ ...testDraft, [flag]: event.target.checked, ...(event.target.checked ? { [key]: '' } : {}) }); }} />明确使用空{key === 'input' ? '输入' : '输出'}（0 字节）</label>{fieldError(`tests.0.${key}`, testIssues)}</div>; })}
       <label className={styles.score}>测试点分值<input type="number" min={1} max={100} step={1} value={testDraft.score} onChange={event => setTestDraft({ ...testDraft, score: Number(event.target.value) })} /></label>{fieldError('tests.0.score', testIssues)}<div className={styles.actions}><button className="button secondary" onClick={closeTest}>取消</button><button className="button" onClick={saveTest}>保存测试点</button></div>
-    </section></div>,
+    </section>,
   } : undefined;
   const mode = configYaml === undefined ? draft?.kind === 'objective' ? 'objective' : 'default' : judgeModeOfYaml(configYaml);
   const title = editing ? '编辑题目' : draft && mode ? `创建${judgeModes[mode]}` : '创建题目';
-  return <ProblemAuthoringWindow open={open} title={title} {...(windowMode ?? { fullScreen, onFullScreenChange: setFullScreen })}
-    closingDisabled={busy} onClose={close} onSave={draft && !saved ? () => void save() : undefined} subdialog={subdialog}>
+  return <ProblemAuthoringPage title={title} backLabel={editing ? '返回题目' : '返回题库'} sections={Boolean(draft && !saved)}
+    closingDisabled={busy} onClose={close} onSave={draft && !saved ? () => void save() : undefined} step={testStep ?? manualCase.step}>
       {saved ? <div className={styles.success}><CheckCircle2 size={34} /><h3>题目已创建</h3><p>{formatScore(saved.total)} 分</p><Link ref={savedLink} className="button" href={`/dashboard/problems/${saved.id}`}>查看已创建题目</Link><button className="button secondary" onClick={continueCreating}>继续创建</button></div>
         : !draft ? <div className={styles.types}>{problemTypes.map(({ type, icon: Icon, description }, index) =>
           <button ref={index === 0 ? firstProblemType : undefined} key={type} type="button" className="card" onClick={() => choose(type)}>
-            <Icon size={30} /><strong>{judgeModes[type]}</strong><span>{description}</span></button>)}</div>
+            <span className={styles.typeIcon}><Icon size={23} aria-hidden="true" /></span><strong>{judgeModes[type]}</strong><span>{description}</span><ArrowRight size={16} className={styles.typeArrow} aria-hidden="true" /></button>)}</div>
         : <>
-          <fieldset disabled={locked} className={styles.form}>
+          <fieldset disabled={locked} className={styles.form} id="problem-content" tabIndex={-1}>
             <label className={styles.field}>{draft.kind === 'objective' ? '题组标题' : '题目名称'}<input ref={titleField} value={draft.title} maxLength={200} onChange={event => setDraft({ ...draft, title: event.target.value })} placeholder={draft.kind === 'objective' ? '例如：2026年C语言程序设计单选题' : '请输入题目名称'} aria-invalid={issues.some(i => i.path === 'title')} />{fieldError('title')}</label>
             {editing ? <div className={styles.parameters}>
               <label>题号<input value={pid} maxLength={100} onChange={event => setPid(event.target.value)} /></label>
               <label>标签<input value={tags} onChange={event => setTags(event.target.value)} placeholder="用逗号分隔多个标签" /></label>
-              <label>难度<input type="number" min={0} max={10} value={difficulty} onChange={event => setDifficulty(Number(event.target.value))} /></label>
             </div> : null}
             {configYaml === undefined ? <div className={styles.summary}><strong>{draft.kind === 'objective' ? '小题' : '测试点'}数量：{items.length}</strong><strong>总分：{formatScore(total)} 分</strong><span>每项 1～100 整数分，总分直接求和。</span></div> : null}{fieldError('total')}
             {draft.kind === 'objective' ? <>
@@ -389,7 +304,7 @@ export function ProblemCreateDialog({ open, onClose, onSaved, editing, onDeleted
             <ProblemJudgeSettings configYaml={configYaml ?? editing?.configYaml ?? ''} files={editing?.files ?? []} fileChanges={fileChanges}
               onChange={setConfigYaml} disabled={locked} structured={configYaml === undefined} onEnableYaml={enableYaml} />
             <ProblemAuthoringFiles files={editing?.files ?? []} changes={fileChanges} configYaml={configYaml ?? editing?.configYaml}
-              onChange={setFileChanges} disabled={locked} />
+              onChange={setFileChanges} onAddManualCase={mode === 'default' && configYaml !== undefined ? manualCase.open : undefined} disabled={locked} />
           </fieldset>
           <div className={styles.previewActions}><button className="button secondary" onClick={() => setPreview(!preview)}>{preview ? '收起最终预览' : draft.kind === 'objective' ? '预览整个题组' : '预览最终题面'}</button></div>
           {preview ? <section className={`card ${styles.fullPreview}`}><h3>答题者看到的内容</h3><h2>{draft.title || '未命名题目'}</h2>{mode === 'objective' ? <ObjectivePreview content={previewContent} {...previewImages} /> : <HydroProblemStatement content={previewContent} html={false} contentIsLocalized {...previewImages} />}</section> : null}
@@ -404,5 +319,5 @@ export function ProblemCreateDialog({ open, onClose, onSaved, editing, onDeleted
             </button>
           </footer>
         </>}
-  </ProblemAuthoringWindow>;
+  </ProblemAuthoringPage>;
 }

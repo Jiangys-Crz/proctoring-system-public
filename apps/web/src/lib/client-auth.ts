@@ -53,7 +53,18 @@ export function verifyClientTokenForAnySide(
   request: Request,
   session: Pick<ClientSession, 'desktopTokenHash' | 'miniProgramTokenHash'>
 ) {
-  return verifyClientTokenForSession(request, session, 'DESKTOP') || verifyClientTokenForSession(request, session, 'MINIPROGRAM');
+  const token = clientSessionTokenFromRequest(request);
+  return Boolean(token) && verifyClientTokenHashForAnySide(hashClientSessionToken(token), session);
+}
+
+/** Compare a presented credential's digest against the current database row. */
+export function verifyClientTokenHashForAnySide(
+  tokenHash: string,
+  session: Pick<ClientSession, 'desktopTokenHash' | 'miniProgramTokenHash'> & { revokedAt?: Date | null },
+) {
+  if (!tokenHash || session.revokedAt) return false;
+  return Boolean(session.desktopTokenHash && safeEqual(tokenHash, session.desktopTokenHash)
+    || session.miniProgramTokenHash && safeEqual(tokenHash, session.miniProgramTokenHash));
 }
 
 export async function requireClientSession<T extends boolean | 'contest-summary' = false>(

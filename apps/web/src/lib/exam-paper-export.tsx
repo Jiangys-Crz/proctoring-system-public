@@ -53,7 +53,6 @@ type ExportCandidate = {
   teamName: string | null;
   ranked: boolean;
   startedAt: Date | null;
-  sessions: Array<{ endedAt: Date | null }>;
 };
 
 type ObjectiveQuestion = { id: string; kind: 'select' | 'multiselect' | 'input'; options: string[] };
@@ -65,11 +64,13 @@ function safeName(value: string, fallback = '未命名') {
   return value.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim().slice(0, 120) || fallback;
 }
 
+const dateFormat = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+});
+
 function dateTime(value: Date | null | undefined) {
   if (!value || Number.isNaN(value.getTime())) return '—';
-  const parts = new Intl.DateTimeFormat('zh-CN', {
-    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
-  }).formatToParts(value).reduce<Record<string, string>>((result, part) => ({ ...result, [part.type]: part.value }), {});
+  const parts = dateFormat.formatToParts(value).reduce<Record<string, string>>((result, part) => ({ ...result, [part.type]: part.value }), {});
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}`;
 }
 
@@ -91,31 +92,32 @@ function localizedContent(content: string) {
 
 function parseObjective(content: string) {
   const blocks: Array<{ markdown: string } | { question: ObjectiveQuestion }> = [];
-  const questions: ObjectiveQuestion[] = [];
+  let questionCount = 0;
   const pattern = /\{\{\s*(select|multiselect|input)\((\d+)\)\s*\}\}/g;
   let cursor = 0;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(content))) {
     if (match.index > cursor) blocks.push({ markdown: content.slice(cursor, match.index) });
     const options: string[] = [];
-    const position = pattern.lastIndex;
-    const lines = content.slice(position).split(/\n/);
-    let consumed = 0;
-    for (const line of lines) {
-      if (!line.trim()) { consumed += line.length + 1; continue; }
-      const option = line.match(/^\s*[-*+]\s+(.*)$/);
-      if (!option) break;
-      options.push(option[1]);
-      consumed += line.length + 1;
+    cursor = pattern.lastIndex;
+    while (cursor < content.length) {
+      const newline = content.indexOf('\n', cursor);
+      const end = newline < 0 ? content.length : newline;
+      const line = content.slice(cursor, end);
+      if (line.trim()) {
+        const option = line.match(/^\s*[-*+]\s+(.*)$/);
+        if (!option) break;
+        options.push(option[1]);
+      }
+      cursor = end + 1;
     }
     const question = { id: match[2], kind: match[1] as ObjectiveQuestion['kind'], options };
-    questions.push(question);
     blocks.push({ question });
-    cursor = position + consumed;
+    questionCount++;
     pattern.lastIndex = cursor;
   }
   if (cursor < content.length) blocks.push({ markdown: content.slice(cursor) });
-  return { blocks, questions };
+  return { blocks, questionCount };
 }
 
 function parseObjectiveAnswers(code: string) {
@@ -172,10 +174,7 @@ function objectiveCorrectAnswer(config: unknown, questionId: string) {
   return display(raw) || '—';
 }
 
-function objectiveQuestionScore(problem: ExportProblem, submission: ExportSubmission, questionId: string, index: number) {
-  const cases = Array.isArray(submission.testCases) ? submission.testCases : [];
-  const caseValue = cases.find((item) => item && typeof item === 'object' && String((item as Record<string, unknown>).subtaskId ?? '') === questionId)
-    || cases[index];
+function objectiveQuestionScore(problem: ExportProblem, submission: ExportSubmission, questionId: string, caseValue: unknown) {
   const subtasks = submission.subtasks && typeof submission.subtasks === 'object' ? submission.subtasks as Record<string, unknown> : {};
   const subtask = subtasks[questionId];
   const rawScore = Number(caseValue && typeof caseValue === 'object' ? (caseValue as Record<string, unknown>).score : undefined);
@@ -366,57 +365,93 @@ function sanitizeStatementHtml(content: string, assets: Map<string, string>) {
   return sanitizeSharedStatementHtml(content, { rewriteImageUrl: source => assetUrl(source, assets), embeddedImagesOnly: true });
 }
 
-function objectiveAnswer(question: ObjectiveQuestion, answer: string | string[] | undefined, correctAnswer: string, score: number, assets: Map<string, string>, submitted: boolean) {
+function objectiveAnswer(question: ObjectiveQuestion, answer: string | string[] | undefined, correctAnswer: string, score: number, renderMarkdown: (text: string) => string, submitted: boolean) {
   const values = Array.isArray(answer) ? answer : answer ? [answer] : [];
   const control = question.kind === 'input' ? `<div class="fill-answer">${escapeHtml(values[0] || (submitted ? '未作答' : '未提交'))}</div>` : `<div class="objective-options">${question.options.map((option, index) => {
       const letter = String.fromCharCode(65 + index);
       const text = option.replace(/^\s*(?:[（(]?[A-Za-z][.、)）．]\s*)/, '');
-      return `<div class="objective-option"><span>${letter}.</span>${markdownContent(text, assets)}</div>`;
+      return `<div class="objective-option"><span>${letter}.</span>${renderMarkdown(text)}</div>`;
     }).join('')}</div>`;
   return `<section class="objective-question">${control}<div class="answer-score"><span>考生答案：<strong>${escapeHtml(values.length ? values.join('、') : submitted ? '未作答' : '未提交')}</strong></span><span class="correct-answer">正确答案：<strong>${escapeHtml(correctAnswer)}</strong></span><span>得分：<b>${formatScore(score)} 分</b></span></div></section>`;
 }
 
-function objectiveStatement({ parsed, problem, submission, answers, assets }: {
+function objectiveStatement({ parsed, problem, submission, answers, renderMarkdown }: {
   parsed: ReturnType<typeof parseObjective>;
   problem: ExportProblem;
   submission?: ExportSubmission;
   answers: Record<string, string | string[]>;
-  assets: Map<string, string>;
+  renderMarkdown: (text: string) => string;
 }) {
   const rendered: string[] = [];
+  const cases = Array.isArray(submission?.testCases) ? submission.testCases : [];
+  const casesByQuestion = new Map<string, unknown>();
+  for (const item of cases) {
+    if (!item || typeof item !== 'object' || item.subtaskId == null) continue;
+    const id = String(item.subtaskId);
+    if (!casesByQuestion.has(id)) casesByQuestion.set(id, item);
+  }
+  let questionIndex = 0;
+  const renderAnswer = (question: ObjectiveQuestion) => {
+    const testCase = casesByQuestion.get(question.id) ?? cases[questionIndex];
+    questionIndex++;
+    const score = submission ? objectiveQuestionScore(problem, submission, question.id, testCase) : 0;
+    return objectiveAnswer(question, answers[question.id], objectiveCorrectAnswer(problem.config, question.id), score, renderMarkdown, Boolean(submission));
+  };
   for (let index = 0; index < parsed.blocks.length; index += 1) {
     const block = parsed.blocks[index];
     const next = parsed.blocks[index + 1];
     if ('markdown' in block && next && 'question' in next) {
-      const questionIndex = parsed.questions.indexOf(next.question);
-      rendered.push(`<section class="objective-item">${markdownContent(block.markdown, assets)}${objectiveAnswer(next.question, answers[next.question.id], objectiveCorrectAnswer(problem.config, next.question.id), submission ? objectiveQuestionScore(problem, submission, next.question.id, questionIndex) : 0, assets, Boolean(submission))}</section>`);
+      rendered.push(`<section class="objective-item">${renderMarkdown(block.markdown)}${renderAnswer(next.question)}</section>`);
       index += 1;
       continue;
     }
-    if ('markdown' in block) rendered.push(markdownContent(block.markdown, assets));
+    if ('markdown' in block) rendered.push(renderMarkdown(block.markdown));
     else {
-      const questionIndex = parsed.questions.indexOf(block.question);
-      rendered.push(`<section class="objective-item">${objectiveAnswer(block.question, answers[block.question.id], objectiveCorrectAnswer(problem.config, block.question.id), submission ? objectiveQuestionScore(problem, submission, block.question.id, questionIndex) : 0, assets, Boolean(submission))}</section>`);
+      rendered.push(`<section class="objective-item">${renderAnswer(block.question)}</section>`);
     }
   }
   return rendered.join('');
 }
 
-function problemPaper(problem: ExportProblem, submission: ExportSubmission | undefined, assets: Map<string, string>, rule: Rule) {
-  const content = localizedContent(problem.content).replace(/\r\n?/g, '\n');
-  const objective = ['objective', 'submit_answer'].includes(problem.problemType.toLowerCase());
-  const finalScore = submission ? submission.manualScore ?? scaledSubmissionScore(rule, submission.score, problem.score, problem.hydroScore) : 0;
-  const parsed = objective ? parseObjective(content) : null;
-  const answers = submission ? parseObjectiveAnswers(submission.code) : {};
-  const statement = problem.html ? `<div class="statement-html">${sanitizeStatementHtml(content, assets)}</div>` : objective && parsed
-    ? objectiveStatement({ parsed, problem, submission, answers, assets }) : markdownContent(content, assets);
-  const toolbar = submission && !objective ? `<strong class="verdict">评测结果：${escapeHtml(verdict(submission))}</strong><span>${escapeHtml(languageLabel(submission.lang))}</span><b>得分：${formatScore(finalScore)} 分</b>` : '';
-  const submittedCode = submission && !objective ? `<section class="submission-code">${codeBlock(submission.code, submission.lang, toolbar)}</section>` : '';
-  const fallback = submission && objective && parsed && !parsed.questions.length ? `<div class="objective-fallback"><span>考生答案：<strong>${escapeHtml(submission.code || '未作答')}</strong></span><span></span><span>得分：<b>${formatScore(finalScore)} 分</b></span></div>` : '';
-  const unsubmittedProgramming = !submission && !objective
-    ? `<div class="not-submitted"><strong>未提交</strong><b>得分：0 分</b></div>`
-    : '';
-  return `<section class="problem"><header class="problem-heading"><h2>${escapeHtml(problem.label || problemLabel(problem.order))} - ${escapeHtml(problem.title)}</h2><strong>${formatScore(finalScore)} / ${formatScore(problem.score)} 分</strong></header><div class="statement">${statement}</div>${submittedCode}${fallback}${unsubmittedProgramming}</section>`;
+// Each archive owns its cache. Only statement text, options and normalized assets
+// enter it. Large fragments can still render after the shared budget is full.
+export function preparePaperProblems(problems: ExportProblem[], assets: Map<string, Map<string, string>>, rule: Rule, maxCachedBytes = 16 * 1024 * 1024) {
+  let remaining = maxCachedBytes;
+  const templates = problems.map(problem => {
+    const content = localizedContent(problem.content).replace(/\r\n?/g, '\n');
+    const objective = ['objective', 'submit_answer'].includes(problem.problemType.toLowerCase());
+    const parsed = objective ? parseObjective(content) : null;
+    const files = assets.get(problem.id) || new Map<string, string>();
+    const fragments = new Map<string, string>();
+    const renderStatement = (source: string) => {
+      const cached = fragments.get(source);
+      if (cached !== undefined) return cached;
+      const html = problem.html ? `<div class="statement-html">${sanitizeStatementHtml(source, files)}</div>` : markdownContent(source, files);
+      // Reserve for UTF-16 text, its key and the map entry before retaining it.
+      const bytes = 2 * (source.length + html.length) + 128;
+      if (bytes <= remaining) {
+        fragments.set(source, html);
+        remaining -= bytes;
+      }
+      return html;
+    };
+    return { problem, content, objective, parsed, renderStatement };
+  });
+
+  return (submissions: ReadonlyMap<string, ExportSubmission>) => templates.map(({ problem, content, objective, parsed, renderStatement }) => {
+    const submission = submissions.get(problem.id);
+    const finalScore = submission ? submission.manualScore ?? scaledSubmissionScore(rule, submission.score, problem.score, problem.hydroScore) : 0;
+    const statement = parsed && !problem.html ? objectiveStatement({ parsed, problem, submission,
+      answers: submission && parsed.questionCount ? parseObjectiveAnswers(submission.code) : {}, renderMarkdown: renderStatement,
+    }) : renderStatement(content);
+    const toolbar = submission && !objective ? `<strong class="verdict">评测结果：${escapeHtml(verdict(submission))}</strong><span>${escapeHtml(languageLabel(submission.lang))}</span><b>得分：${formatScore(finalScore)} 分</b>` : '';
+    const submittedCode = submission && !objective ? `<section class="submission-code">${codeBlock(submission.code, submission.lang, toolbar)}</section>` : '';
+    const fallback = submission && objective && parsed && !parsed.questionCount ? `<div class="objective-fallback"><span>考生答案：<strong>${escapeHtml(submission.code || '未作答')}</strong></span><span></span><span>得分：<b>${formatScore(finalScore)} 分</b></span></div>` : '';
+    const unsubmittedProgramming = !submission && !objective
+      ? `<div class="not-submitted"><strong>未提交</strong><b>得分：0 分</b></div>`
+      : '';
+    return `<section class="problem"><header class="problem-heading"><h2>${escapeHtml(problem.label || problemLabel(problem.order))} - ${escapeHtml(problem.title)}</h2><strong>${formatScore(finalScore)} / ${formatScore(problem.score)} 分</strong></header><div class="statement">${statement}</div>${submittedCode}${fallback}${unsubmittedProgramming}</section>`;
+  }).join('');
 }
 
 const PAPER_CSS = String.raw`
@@ -477,20 +512,16 @@ const PAPER_CSS = String.raw`
   a { color: #111; text-decoration: underline; }
 `;
 
-function paperHtml({ examName, candidate, startAt, endAt, totalScore, totalMaximum, problems, submissions, assets, rule }: {
+function paperHtml({ examName, candidate, startAt, endAt, totalScore, totalMaximum, problemMarkup }: {
   examName: string;
   candidate: ExportCandidate;
   startAt: Date;
   endAt: Date;
   totalScore: number;
   totalMaximum: number;
-  problems: ExportProblem[];
-  submissions: Map<string, ExportSubmission>;
-  assets: Map<string, Map<string, string>>;
-  rule: Rule;
+  problemMarkup: string;
 }) {
   const value = (text: string | null | undefined) => escapeHtml(text || '—');
-  const problemMarkup = problems.map(problem => problemPaper(problem, submissions.get(problem.id), assets.get(problem.id) || new Map(), rule)).join('');
   const markup = `<main class="paper">
     <h1 class="paper-title">${escapeHtml(examName)}</h1>
     <table class="candidate-table"><tbody>
@@ -624,16 +655,23 @@ export async function buildExamPaperArchive(examId: string, options: { candidate
   signal?.throwIfAborted();
   const exam = await prisma.exam.findUnique({
     where: { id: examId },
-    include: {
-      problems: { orderBy: { order: 'asc' } },
+    select: {
+      name: true, startAt: true, latestStartAt: true, endAt: true, durationMinutes: true, contestRule: true, flexible: true, scoreboardFrozenAt: true,
+      problems: { orderBy: { order: 'asc' }, select: {
+        id: true, order: true, label: true, nativeRevisionId: true, title: true, content: true, html: true,
+        problemType: true, config: true, hydroScore: true, score: true, files: true,
+      } },
       candidates: {
         orderBy: [{ seatNo: 'asc' }, { examNumber: 'asc' }],
-        include: { sessions: { select: { endedAt: true }, orderBy: { createdAt: 'asc' } } },
+        select: {
+          id: true, examNumber: true, name: true, studentId: true, school: true, college: true, major: true, className: true,
+          groupName: true, teamName: true, teamMembers: true, gender: true, advisor: true, ranked: true, startedAt: true,
+        },
       },
     },
   });
   if (!exam) throw new Error('考试不存在');
-  const allCandidates = exam.candidates as ExportCandidate[];
+  const allCandidates = exam.candidates;
   const candidates = options.candidateLimit ? allCandidates.slice(0, options.candidateLimit) : allCandidates;
   const submissions = await prisma.contestSubmission.findMany({
     where: { examId, status: { not: IGNORED_SUBMISSION_STATUS } },
@@ -641,8 +679,9 @@ export async function buildExamPaperArchive(examId: string, options: { candidate
     select: { id: true, candidateId: true, problemId: true, status: true, score: true, manualScore: true, createdAt: true },
   });
   signal?.throwIfAborted();
-  const problems = exam.problems as ExportProblem[];
-  await runPool(problems, 4, async (problem, index) => {
+  const problems: ExportProblem[] = exam.problems;
+  const paperProblems = candidates.length ? problems : [];
+  await runPool(paperProblems, 4, async (problem, index) => {
     if (!problem.nativeRevisionId || !['objective', 'submit_answer'].includes(problem.problemType.toLowerCase())) return;
     try {
       const answers = await nativeProblemAnswers(problem.nativeRevisionId);
@@ -666,8 +705,9 @@ export async function buildExamPaperArchive(examId: string, options: { candidate
   const totalMaximum = problems.reduce((sum, problem) => sum + problem.score, 0);
   const assets = new Map<string, Map<string, string>>();
   const assetBudget: PdfAssetBudget = { bytes: 0, count: 0 };
-  await runPool(problems, 2, async problem => { assets.set(problem.id, await problemAssets(problem, assetBudget, signal)); }, signal);
+  await runPool(paperProblems, 2, async problem => { assets.set(problem.id, await problemAssets(problem, assetBudget, signal)); }, signal);
   signal?.throwIfAborted();
+  const renderProblems = preparePaperProblems(paperProblems, assets, exam.contestRule);
   const temporary = await mkdtemp(join(tmpdir(), 'proctor-papers-'));
   const dispose = () => rm(temporary, { recursive: true, force: true });
   const generated: Array<{ path: string; fileName: string }> = [];
@@ -698,7 +738,7 @@ export async function buildExamPaperArchive(examId: string, options: { candidate
       }, 0);
       const startAt = candidate.startedAt || exam.startAt;
       const endAt = effectiveEnd(exam, candidate.startedAt);
-      const html = paperHtml({ examName: exam.name, candidate, startAt, endAt, totalScore, totalMaximum, problems, submissions: chosen, assets, rule: exam.contestRule });
+      const html = paperHtml({ examName: exam.name, candidate, startAt, endAt, totalScore, totalMaximum, problemMarkup: renderProblems(chosen) });
       const pdfPath = join(temporary, `${index}.pdf`);
       await renderIsolatedPdf(html, pdfPath, chrome, signal);
       const fileName = `${safeName(candidate.studentId || candidate.examNumber, '无学号')}${safeName(candidate.name || '', '')}.pdf`;

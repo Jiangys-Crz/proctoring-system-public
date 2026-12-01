@@ -1,7 +1,8 @@
 'use client';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { LockKeyhole, LockOpen, RefreshCw } from 'lucide-react';
 import { api } from './api';
+import { startVisiblePolling } from './monitor-polling';
 
 type Candidate = { id: string; examNumber: string; name: string | null; teamName: string | null; seatNo: string;
   loginIp: string | null; loginIpBoundAt: string | null; loginIpReleasedAt: string | null };
@@ -10,20 +11,26 @@ export function ExamLoginRestrictionsPanel({ examId }: { examId: string }) {
   const [data, setData] = useState<Data | null>(null), [query, setQuery] = useState(''), [search, setSearch] = useState('');
   const [page, setPage] = useState(1), [selected, setSelected] = useState<string[]>([]), [busy, setBusy] = useState(false);
   const [message, setMessage] = useState(''), [error, setError] = useState('');
-  const load = useCallback(async () => {
+  const poller = useRef<ReturnType<typeof startVisiblePolling> | null>(null);
+  const load = useCallback(async (signal: AbortSignal) => {
     try {
-      const value = await api<Data>(`/api/exams/${examId}/login-restrictions?${new URLSearchParams({ page: String(page), q: search })}`, { cache: 'no-store' });
+      const value = await api<Data>(`/api/exams/${examId}/login-restrictions?${new URLSearchParams({ page: String(page), q: search })}`, { cache: 'no-store', signal });
+      if (signal.aborted) return;
       if (page > 1 && (page - 1) * value.pageSize >= value.total) { setPage(Math.max(1, Math.ceil(value.total / value.pageSize))); setSelected([]); return; }
       setData(value); setError('');
       setSelected(previous => previous.filter(id => value.candidates.some(candidate => candidate.id === id && candidate.loginIp)));
-    } catch (cause) { setError(cause instanceof Error ? cause.message : '登录限制加载失败'); }
+    } catch (cause) { if (!signal.aborted) setError(cause instanceof Error ? cause.message : '登录限制加载失败'); }
   }, [examId, page, search]);
-  useEffect(() => { void load(); const timer = window.setInterval(() => void load(), 5000); return () => window.clearInterval(timer); }, [load]);
+  useEffect(() => {
+    const active = startVisiblePolling(load, 5000);
+    poller.current = active;
+    return () => { active.stop(); poller.current = null; };
+  }, [load]);
   async function action(input: { action: 'toggle'; enabled: boolean } | { action: 'set-room'; roomId: string; enabled: boolean } | { action: 'release'; candidateIds: string[] }) {
     setBusy(true); setError(''); setMessage('');
     try {
       await api(`/api/exams/${examId}/login-restrictions`, { method: 'POST', body: JSON.stringify(input) });
-      setSelected([]); await load();
+      setSelected([]); await poller.current?.refresh();
       setMessage(input.action === 'release' ? '已解除一次 IP 绑定，下次成功登录后将绑定新的 IP。' : input.enabled ? '考室 IP 登录限制已启用。' : '考室 IP 登录限制已关闭。');
     } catch (cause) { setError(cause instanceof Error ? cause.message : '操作失败'); }
     finally { setBusy(false); }
@@ -33,7 +40,7 @@ export function ExamLoginRestrictionsPanel({ examId }: { examId: string }) {
   }
   const selectable = data?.candidates.filter(candidate => candidate.loginIp).map(candidate => candidate.id) || [];
   return <section className="card grid" aria-label="登录限制">
-    <div className="topbar topbar-actions"><button className="button secondary" onClick={() => void load()} disabled={busy}><RefreshCw size={16} />刷新</button></div>
+    <div className="topbar topbar-actions"><button className="button secondary" onClick={() => void poller.current?.refresh()} disabled={busy}><RefreshCw size={16} />刷新</button></div>
     {data ? <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
       <strong>{data.rooms.some(room => room.enabled) ? <LockKeyhole size={17} /> : <LockOpen size={17} />} 已启用 {data.rooms.filter(room => room.enabled).length} / {data.rooms.length} 个考室的 IP 限制</strong>
       {data.canManage ? <><button className="button secondary" disabled={busy} onClick={() => void action({ action: 'toggle', enabled: true })}>全部启用</button><button className="button secondary" disabled={busy} onClick={() => void action({ action: 'toggle', enabled: false })}>全部关闭</button></> : null}

@@ -3,16 +3,17 @@ import { ExamHistoryFrame } from '@/components/ExamHistoryFrame';
 import { RecordingsPageClient } from '@/components/RecordingsPageClient';
 import { getCurrentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
-import { canAccessExam } from '@/lib/permissions';
+import { getExamAccess } from '@/lib/permissions';
 
 export default async function ExamRecordingsPage({ params }: { params: Promise<{ id: string }> }) {
   const user = await getCurrentUser();
   if (!user) redirect('/login');
   const { id } = await params;
-  if (!await canAccessExam(user, id)) redirect('/dashboard/exams');
-  const exam = await prisma.exam.findUnique({ where: { id }, select: { name: true } });
+  const { accessible, manageable } = await getExamAccess(user, id);
+  if (!accessible) redirect('/dashboard/exams');
+  const exam = await prisma.exam.findUnique({ where: { id }, select: { id: true } });
   if (!exam) notFound();
-  return <ExamHistoryFrame examId={id} current="recordings" canViewProctorRecords>
+  return <ExamHistoryFrame examId={id} current="recordings" canManage={manageable}>
     <RecordingsPageClient key={id} examId={id} />
   </ExamHistoryFrame>;
 }

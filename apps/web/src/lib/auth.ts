@@ -6,6 +6,7 @@ import type { Role, User } from '@prisma/client';
 import { prisma } from './db';
 import { optionalEnv } from './env';
 import { isTrustedMutationOrigin } from './request-origin';
+import { PUBLIC_USER_SELECT } from './public-dto';
 
 const COOKIE_NAME = 'cwnupaa_proctor_session';
 const SESSION_MAX_AGE = 7 * 24 * 60 * 60;
@@ -98,7 +99,7 @@ export async function requireSessionSubject(request?: Request) {
 async function readCurrentUser() {
   const payload = await readSessionPayload();
   if (!payload) return null;
-  const user = await prisma.user.findUnique({ where: { id: payload.sub } });
+  const user = await prisma.user.findUnique({ where: { id: payload.sub }, select: PUBLIC_USER_SELECT });
   return user?.status === 'ACTIVE' ? user : null;
 }
 

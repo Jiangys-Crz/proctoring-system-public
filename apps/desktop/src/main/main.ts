@@ -8,7 +8,7 @@ import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, net, screen
 import { Windows7ScreenCapture } from './windows7-screen-capture';
 import { WindowsUsbEvents } from './windows-usb-events';
 import { release as osRelease } from 'node:os';
-import { getDesktopInfo, elevationStatus, securityCapabilities, securitySnapshot, peripheralSnapshot, confirmPeripheralBaseline, windowsUsbInventory, confirmWindowsUsbFingerprint, windowsUsbBaselineForFingerprint } from './security';
+import { getDesktopInfo, windowsScreenCapturePath, elevationStatus, securityCapabilities, securitySnapshot, peripheralSnapshot, confirmPeripheralBaseline, windowsUsbInventory, confirmWindowsUsbFingerprint, windowsUsbBaselineForFingerprint } from './security';
 import { enableDevReload } from './dev-reload';
 import { startNetworkDomainMonitor, stopNetworkDomainMonitor, resetNetworkDomainObservations, requestNetworkDomainPermission } from './network-domains';
 import { PublisherLifecycle } from './publisher-lifecycle';
@@ -279,7 +279,7 @@ const clientUpdater = new ClientUpdater({
 });
 const publishers = new PublisherLifecycle<{ channel: RtmpChannel; url: string; pid?: number; fps: number }>();
 let rtmpGeneration = 0;
-const windows7ScreenCapture = new Windows7ScreenCapture(ffmpegPath);
+const windows7ScreenCapture = new Windows7ScreenCapture(ffmpegPath, undefined, windowsScreenCapturePath);
 const windowsUsbEvents = new WindowsUsbEvents(() => app.isPackaged
   ? path.join(process.resourcesPath, 'security/inventory-probe.exe')
   : path.join(__dirname, '../../native/windows-inventory', process.arch, 'inventory-probe.exe'), windowsUsbInventory,

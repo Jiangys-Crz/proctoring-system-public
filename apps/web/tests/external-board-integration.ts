@@ -1,11 +1,12 @@
 // Run against an isolated MySQL fixture; the real CWNUPAA website is never contacted.
 import assert from 'node:assert/strict';
 import { prisma } from '../src/lib/db';
-import { pushExternalBoard, cancelExternalBoardPush } from '../src/lib/external-board';
+import { pushExternalBoard, cancelExternalBoardPush, triggerExternalBoardPush } from '../src/lib/external-board';
 import { saveExam } from '../src/lib/exam-save';
 import { CreateExamSchema } from '@cwnupaa/proctor-shared';
 import { saveExternalBoardSettings } from '../src/lib/external-board-settings';
 import { appendExternalBoardLog, readExternalBoardLogs } from '../src/lib/external-board-log';
+import { serializeExternalBoardPayload } from '../src/lib/external-board-payload';
 
 if (!process.env.DATABASE_URL?.includes('/proctor_external_board_qa')) throw new Error('Use the external-board fixture database.');
 const realFetch = globalThis.fetch;
@@ -30,7 +31,9 @@ try {
     ? { key: 'externalLogin', value: { apiBase: 'https://board-fixture.example/api', appKey: 'fixture-app-key' } }
     : findSetting.call(prisma.systemSetting, args)) as typeof findSetting;
   globalThis.fetch = async (url, options) => {
-    const body = JSON.parse(String(options?.body));
+    const serialized = String(options?.body);
+    const body = JSON.parse(serialized);
+    assert.equal(serialized, serializeExternalBoardPayload(body), 'batch encoding preserves canonical wire bytes');
     const path = new URL(String(url)).pathname;
     assert.equal(options?.method, 'POST');
     assert.equal(options?.redirect, 'error');
@@ -59,25 +62,26 @@ try {
   const candidate = await prisma.candidate.create({ data: { examId: exam.id, examNumber: '0000123', password: 'qa-password', seatNo: '1' } });
   const submission = await prisma.contestSubmission.create({ data: {
     examId: exam.id, candidateId: candidate.id, problemId: exam.problems[0].id,
-    lang: 'cc.cc17o2', code: 'int main() {}', status: 1, statusText: 'Accepted', score: 100,
+    lang: 'cc.cc17o2', code: "int main() {} // 中文 \u0000 \"\\\n", status: 1, statusText: 'Accepted', score: 100,
     judgeAt: new Date(), createdAt: new Date(+startAt + 60_000), updatedAt: new Date(Date.now() - 60_000),
   } });
-  await pushExternalBoard(exam.id);
+  await triggerExternalBoardPush();
   assert.equal(calls.length, 0, 'disabled exams make zero HTTP requests');
   assert.equal(await prisma.externalBoardSync.count({ where: { examId: exam.id } }), 0);
   await prisma.exam.update({ where: { id: exam.id }, data: { externalBoardEnabled: true } });
-  await tick(exam.id);
-  assert.equal(calls.length, 2);
+  await triggerExternalBoardPush();
+  assert.equal(calls.length, 2, 'a newly enabled board with no prior sync state is dispatched');
   assert.ok(calls[0].body.problems);
   assert.equal(calls[1].body.submissions[0].username, candidate.examNumber);
   assert.equal(calls[1].body.submissions[0].score, 50);
+  assert.equal(calls[1].body.submissions[0].code, submission.code.replaceAll('\u0000', ''));
   let state = await prisma.externalBoardSync.findUniqueOrThrow({ where: { examId: exam.id } });
   assert.ok(state.syncedThrough); assert.equal(state.lastError, null); assert.equal(state.leaseToken, null);
   let log = readExternalBoardLogs(exam.id)[0];
   assert.equal(log.status, 'SUCCESS'); assert.equal(log.problemCount, 1); assert.equal(log.submissionCount, 1);
   assert.ok(+state.nextAttemptAt! - Date.now() > 9000, 'default ten-second interval is persisted');
   const scheduledCalls = calls.length;
-  await pushExternalBoard(exam.id); assert.equal(calls.length, scheduledCalls, 'not due: no additional requests');
+  await triggerExternalBoardPush(); assert.equal(calls.length, scheduledCalls, 'not due: no additional requests');
   await prisma.exam.update({ where: { id: exam.id }, data: { externalBoardIntervalSeconds: 120 } });
   await tick(exam.id);
   state = await prisma.externalBoardSync.findUniqueOrThrow({ where: { examId: exam.id } });

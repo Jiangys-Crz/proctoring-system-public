@@ -47,13 +47,14 @@ export async function POST(request: Request) {
         });
     if (!selected) return fail('未找到有效客户端会话', 404);
     const result = await withSessionWrite(selected.id, async (tx) => {
+      const desktop = input.side === 'DESKTOP';
       // Read after taking the lock: two sides must not restore an old heartbeat,
       // unlock a finished session, or both insert the same automatic alert.
       const session = await tx.clientSession.findUnique({ where: { id: selected.id }, include: {
         candidate: { select: { startedAt: true, abnormal: true, status: true } },
         exam: { select: {
           id: true, updatedAt: true,
-          platform: true, browserPolicy: true, platformBaseUrl: true, platformContestId: true,
+          platform: true, browserPolicy: desktop, platformBaseUrl: desktop, platformContestId: desktop,
           startAt: true, latestStartAt: true, endAt: true, durationMinutes: true, contestRule: true, flexible: true,
           requireFrontCamera: true, requireMiniProgram: true
         } }
@@ -77,7 +78,7 @@ export async function POST(request: Request) {
       const effectiveEndAt = effectiveEnd(session.exam, session.candidate.startedAt || session.startedAt);
       const examTiming = {
         ...clientExamTiming(session.exam),
-        ...(input.side === 'DESKTOP' && isBrowserExam(session.exam.platform) ? {
+        ...(desktop && isBrowserExam(session.exam.platform) ? {
           platformBaseUrl: session.exam.platformBaseUrl, platformContestId: session.exam.platformContestId,
           browserPolicy: examBrowserPolicy(session.exam.browserPolicy),
         } : {}),

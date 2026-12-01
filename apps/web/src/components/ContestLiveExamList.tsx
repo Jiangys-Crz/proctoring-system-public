@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useState, useTransition } from 'react';
 import { ArrowRight, CalendarDays, RefreshCw, Search, Users } from 'lucide-react';
+import styles from './ContestLiveAdmin.module.css';
 
 type Exam = {
   id: string;
@@ -24,8 +25,10 @@ export function ContestLiveExamList({ exams, mode }: { exams: Exam[]; mode: 'con
   const keyword = query.trim().toLowerCase();
   const visibleExams = exams.filter(exam => [exam.name, exam.examCode, platformLabel[exam.platform]].some(value => value.toLowerCase().includes(keyword)));
 
-  return <section className="grid management-page exam-publish-page" aria-label={mode === 'displays' ? '支持 XCPC 大屏的考试' : '支持 XCPC Live 的考试'}>
+  const title = mode === 'displays' ? 'XCPC 大屏' : 'XCPC 直播';
+  return <section className="grid management-page exam-publish-page" aria-labelledby="xcpc-list-title">
     <div className="card management-toolbar">
+      <h1 id="xcpc-list-title" className={styles.listTitle}>{title}</h1>
       <div className="management-search">
         <Search size={17} aria-hidden="true" />
         <input type="search" aria-label="搜索考试" placeholder="搜索名称、编号或平台" value={query} onChange={event => setQuery(event.target.value)} />
@@ -47,7 +50,7 @@ export function ContestLiveExamList({ exams, mode }: { exams: Exam[]; mode: 'con
               <span><Users size={16} aria-hidden="true" />{exam._count.candidates} 位考生</span>
             </div>
           </div>
-          <span className="exam-publish-open">{mode === 'displays' ? '管理 XCPC 大屏' : '进入 XCPC Live'} <ArrowRight size={17} aria-hidden="true" /></span>
+          <span className="exam-publish-open">进入管理 <ArrowRight size={17} aria-hidden="true" /></span>
         </Link>
       </article>)}
     </div>

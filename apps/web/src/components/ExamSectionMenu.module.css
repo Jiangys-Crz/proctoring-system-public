@@ -1,0 +1,29 @@
+.menu { display: grid; min-width: 0; align-content: start; gap: 4px; }
+.group { min-width: 0; }
+.heading, .item {
+  display: flex; width: 100%; min-width: 0; align-items: center; gap: 9px;
+  border: 0; border-radius: 8px; font: inherit; text-align: start; cursor: pointer;
+}
+.heading { min-height: 40px; padding: 5px 9px; color: var(--nova-text); background: transparent; font-size: 14px; font-weight: 650; }
+.groupIcon { display: grid; flex: none; width: 28px; height: 28px; place-items: center; border-radius: 7px; background: var(--nova-subtle); color: var(--nova-muted); }
+.heading:hover, .item:hover { color: var(--nova-blue-hover); background: var(--nova-subtle); }
+.heading:is([aria-expanded="true"], [data-current]) .groupIcon { color: var(--nova-blue-hover); background: var(--nova-blue-soft); }
+.chevron { flex: none; margin-inline-start: auto; color: var(--nova-muted); }
+.heading[aria-expanded="true"] .chevron { transform: rotate(180deg); }
+.items { margin: 2px 0 6px 22px; padding: 0 0 0 9px; border-inline-start: 1px solid var(--nova-border); list-style: none; }
+.items[hidden] { display: none; }
+.item { padding: 7px 9px; min-height: 34px; background: transparent; color: var(--nova-body); font-size: 13px; font-weight: 500; line-height: 1.35; text-decoration: none; }
+.item > svg { flex: none; color: var(--nova-muted); }
+.item[aria-current] { background: var(--nova-blue-soft); color: var(--nova-blue-hover); font-weight: 650; }
+.item[aria-current] > svg { color: inherit; }
+.item:disabled { opacity: .55; cursor: default; }
+.menu :is(button, a):focus-visible { outline: 2px solid var(--nova-blue); outline-offset: -2px; }
+.badge { flex: none; margin-inline-start: auto; padding: 1px 6px; border-radius: 8px; background: #ffedd5; color: #813b0b; font-size: 11px; font-variant-numeric: tabular-nums; font-weight: 650; }
+.badge + .chevron { margin-inline-start: 0; }
+.external { margin-inline-start: auto; }
+.menu[data-compact] { gap: 1px; }
+@media (prefers-reduced-motion: no-preference) {
+  .chevron { transition: transform .16s ease; }
+  .items:not([hidden]) { animation: reveal .14s ease-out; }
+  @keyframes reveal { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
+}

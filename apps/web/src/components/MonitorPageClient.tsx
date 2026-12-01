@@ -40,7 +40,7 @@ export function MonitorPageClient() {
   async function load() {
     setLoading(true);
     setError('');
-    try { setExams(await api<ExamSummary[]>('/api/exams')); }
+    try { setExams(await api<ExamSummary[]>('/api/exams?view=monitor')); }
     catch (err) { setError(err instanceof Error ? err.message : '监考考试加载失败'); }
     finally { setLoading(false); }
   }

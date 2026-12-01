@@ -3,7 +3,7 @@ import { mergeTeamCandidateRows } from '@/lib/candidate-import';
 import { z } from 'zod';
 import { normalizeParticipationGroup, participationOptions, isXcpcLeaderboard, isFemale } from '@cwnupaa/proctor-shared/leaderboard';
 import { CandidateImportRowSchema } from '@cwnupaa/proctor-shared';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { AuthError, requireUser } from '@/lib/auth';
 import { canManageExam } from '@/lib/permissions';
@@ -106,20 +106,23 @@ async function assertUniqueness(tx: Prisma.TransactionClient, examId: string, co
     const ids = memberIds(row, contestType, teamAccountMode);
     // Candidate identities are unique only inside one exam. The same student
     // must be able to register for other exams using the same school and ID.
-    const sameSchool = ids.length ? await tx.candidate.findMany({ where: candidateIdentityLookup(examId, row.school, exceptId), select: { studentId: true, teamMemberStudentIds: true } }) : [];
+    const sameSchool = ids.length ? await tx.candidate.findMany({ where: {
+      ...candidateIdentityLookup(examId, row.school, exceptId),
+      OR: [{ studentId: { in: ids } }, { teamMemberStudentIds: { not: null } }]
+    }, select: { studentId: true, teamMemberStudentIds: true } }) : [];
     const usedIds = new Set(sameSchool.flatMap(candidate => [candidate.studentId || '', ...(candidate.teamMemberStudentIds || '').split(/[、,，;；\s]+/)]).filter(Boolean));
     const duplicateId = ids.find(studentId => usedIds.has(studentId));
     if (duplicateId) throw new RequestParseError(`学号 ${duplicateId} 在本场考试的学校 ${row.school} 中已存在`);
   }
-  const numberOwner = await tx.candidate.findFirst({ where: { examId, examNumber: row.examNumber, ...(exceptId ? { id: { not: exceptId } } : {}) } });
+  const numberOwner = await tx.candidate.findFirst({ where: { examId, examNumber: row.examNumber, ...(exceptId ? { id: { not: exceptId } } : {}) }, select: { id: true } });
   if (numberOwner) throw new RequestParseError(`考号 ${row.examNumber} 在本场考试中已被使用`);
   if (contestType === 'TEAM' && row.teamName) {
-    const teamOwner = await tx.candidate.findFirst({ where: { examId, teamName: row.teamName, ...(exceptId ? { id: { not: exceptId } } : {}) } });
+    const teamOwner = await tx.candidate.findFirst({ where: { examId, teamName: row.teamName, ...(exceptId ? { id: { not: exceptId } } : {}) }, select: { groupName: true, ranked: true, advisor: true } });
     if (teamAccountMode === 'TEAM_ACCOUNT' && teamOwner) throw new RequestParseError(`队伍名称 ${row.teamName} 在本场考试中已被使用`);
     if (teamOwner && row.teamName !== previousTeamName && ((teamOwner.groupName || '') !== (row.groupName || '') || teamOwner.ranked !== row.ranked || (teamOwner.advisor || '') !== (row.advisor || ''))) throw new RequestParseError(`队伍 ${row.teamName} 的组别、指导老师和是否排名必须一致`);
-    if (teamAccountMode === 'MEMBER_ACCOUNTS' && await tx.candidate.findFirst({ where: { examId, teamName: row.teamName, memberOrder: row.memberOrder, ...(exceptId ? { id: { not: exceptId } } : {}) } })) throw new RequestParseError(`队伍 ${row.teamName} 的成员次序 ${row.memberOrder} 已被使用`);
+    if (teamAccountMode === 'MEMBER_ACCOUNTS' && await tx.candidate.findFirst({ where: { examId, teamName: row.teamName, memberOrder: row.memberOrder, ...(exceptId ? { id: { not: exceptId } } : {}) }, select: { id: true } })) throw new RequestParseError(`队伍 ${row.teamName} 的成员次序 ${row.memberOrder} 已被使用`);
     if (teamAccountMode === 'MEMBER_ACCOUNTS' && row.isTeamLeader) {
-      const leader = await tx.candidate.findFirst({ where: { examId, teamName: row.teamName, isTeamLeader: true, ...(exceptId ? { id: { not: exceptId } } : {}) } });
+      const leader = await tx.candidate.findFirst({ where: { examId, teamName: row.teamName, isTeamLeader: true, ...(exceptId ? { id: { not: exceptId } } : {}) }, select: { id: true } });
       if (leader) throw new RequestParseError(`队伍 ${row.teamName} 已设置队长，每个队伍只能有一名队长`);
     }
   }
@@ -191,8 +194,8 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       const saved = [];
       for (const row of rows) {
         const existing = exam.contestType === 'TEAM' && exam.teamAccountMode === 'TEAM_ACCOUNT'
-          ? await tx.candidate.findFirst({ where: { examId: id, examNumber: row.examNumber } })
-          : row.school && row.studentId ? await tx.candidate.findFirst({ where: { examId: id, school: row.school, studentId: row.studentId } }) : null;
+          ? await tx.candidate.findFirst({ where: { examId: id, examNumber: row.examNumber }, select: { id: true } })
+          : row.school && row.studentId ? await tx.candidate.findFirst({ where: { examId: id, school: row.school, studentId: row.studentId }, select: { id: true } }) : null;
         await assertUniqueness(tx, id, exam.contestType, exam.teamAccountMode, row, existing?.id);
         saved.push(existing ? await tx.candidate.update({ where: { id: existing.id }, data: row }) : await tx.candidate.create({ data: { ...row, examId: id } }));
       }
@@ -202,9 +205,16 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
         const roomName = clean(importRows[index].roomName);
         if (roomName) assignments.set(candidate.id, roomIds.get(roomName)!);
       });
-      for (const [teamName, roomName] of teamRooms) {
-        const members = await tx.candidate.findMany({ where: { examId: id, teamName }, select: { id: true } });
-        for (const member of members) assignments.set(member.id, roomIds.get(roomName)!);
+      const teamsWithRooms = [...teamRooms];
+      // Keep each equality in MySQL so imported names use the database's
+      // collation. A later matching name retains precedence, as in the import.
+      for (let offset = 0; offset < teamsWithRooms.length; offset += 100) {
+        const batch = teamsWithRooms.slice(offset, offset + 100);
+        const lookups = batch.map(([teamName], position) => Prisma.sql`
+          SELECT id, CAST(${position} AS UNSIGNED) AS teamPosition FROM Candidate WHERE examId = ${id} AND teamName = ${teamName}`);
+        const members = await tx.$queryRaw<Array<{ id: string; teamPosition: bigint | number }>>(
+          Prisma.sql`${Prisma.join(lookups, ' UNION ALL ')} ORDER BY teamPosition`);
+        for (const member of members) assignments.set(member.id, roomIds.get(batch[Number(member.teamPosition)][1])!);
       }
       if (assignments.size) {
         await tx.examRoomCandidate.deleteMany({ where: { candidateId: { in: [...assignments.keys()] }, room: { examId: id } } });

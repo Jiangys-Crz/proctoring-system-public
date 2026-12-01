@@ -23,7 +23,7 @@ export default async function HomePage() {
   return <div className={styles.page}>
     <PublicSiteHeader active="download" />
     <main className={styles.main}>
-      <div className={styles.eyebrow}><ShieldCheck size={16} /> CWNU PAA · 通用客户端下载</div>
+      <div className={styles.eyebrow}><ShieldCheck size={16} /> CWNU PAA · 桌面客户端下载</div>
       <h1>做好准备，<br /><span>安心参加每一场考试。</span></h1>
       <Link href="/test" className={styles.testLink}>参加系统测试考试 <ArrowRight size={16} /><small>随时开放 · 每次 30 分钟</small></Link>
       <div className={styles.cards}>
@@ -42,7 +42,7 @@ export default async function HomePage() {
         </section>
       </div>
       <div className={styles.steps}><span><b>01</b> 下载并安装</span><span><b>02</b> 完成权限检查</span><span><b>03</b> 登录参加考试</span></div>
-      <div className={styles.tip}><Monitor size={18} /><p>建议提前安装并完成测试。客户端会检查最新版本，更新完成后再进入考试。</p></div>
+      <div className={styles.tip}><Monitor size={18} /><p>请提前在电脑上安装客户端并完成更新。使用手机第二机位时，扫描电脑上的登录二维码，在手机浏览器中打开考生页面。</p></div>
     </main>
     <PublicSiteFooter />
   </div>;

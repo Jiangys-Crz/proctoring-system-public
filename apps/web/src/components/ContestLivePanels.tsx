@@ -291,7 +291,7 @@ function TeamNameSettings({ response: { settings, contest: { exam } }, patch, bu
     }}>
       <Field label="名称模板"><input id="team-name-input" value={template} onChange={event => edit(event.target.value)}
         spellCheck={false} disabled={busy} aria-invalid={!parsed.success} aria-describedby="team-name-help team-name-fields team-name-preview" /></Field>
-      <p className={styles.status} id="team-name-help"><code>{'{org.name}'}</code> 跟随本场考试的 Reaction LOGO 匹配方式，当前按{exam.reactionLogoMatchBy === 'COLLEGE' ? '学院' : '学校'}名称匹配。 <Link href={`/dashboard/exams/${encodeURIComponent(exam.id)}/settings#exam-settings`}>更改匹配方式</Link></p>
+      <p className={styles.status} id="team-name-help"><code>{'{org.name}'}</code> 跟随本场考试的组织 LOGO 匹配方式，当前按{exam.reactionLogoMatchBy === 'COLLEGE' ? '学院' : '学校'}名称匹配。 <Link href={`/dashboard/exams/${encodeURIComponent(exam.id)}/settings#exam-settings`}>更改匹配方式</Link></p>
       <p className={styles.status} id="team-name-fields"><code>{'{school.name}'}</code> 固定取学校，<code>{'{college.name}'}</code> 固定取学院，<code>{'{team.name}'}</code> 取队名或姓名。模板用到的组织字段缺失时，仅显示队名或姓名。</p>
       {parsed.success
         ? <p id="team-name-preview">示例预览　<output htmlFor="team-name-input">{formatContestTeamName(parsed.data, sample)}</output></p>

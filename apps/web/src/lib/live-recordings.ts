@@ -6,7 +6,8 @@ import { publicTestExamId } from './public-test';
 import { deletionStorage, queueFileDeletion } from './file-deletion';
 import { getStorageSettings, type StorageSettings } from './settings';
 import { storeFile } from './storage';
-import { EVIDENCE_WINDOW_MS, evidenceChannel } from './evidence-window';
+import { EVIDENCE_WINDOW_MS } from './evidence-window';
+import { incidentAlertsForSegments } from './recording-policy';
 import { activeReactionStates } from './reaction-domain';
 import { reactionStoredBytes } from './reaction-storage-budget';
 import { withMediaSegmentWrite } from './media-segment-write';
@@ -45,7 +46,6 @@ type Segment = {
   duration: number;
 };
 type Owner = { examId: string; candidateId: string; exam: { recordingsDeletedAt: Date | null } };
-type Incident = { id: string; createdAt: Date };
 
 export function liveSegmentTime(filename: string, durationText: string) {
   const match = mediaFilename.exec(filename);
@@ -55,10 +55,6 @@ export function liveSegmentTime(filename: string, durationText: string) {
   const duration = Number(durationText);
   if (!Number.isFinite(+startedAt) || startedAt.toISOString() !== iso || !(duration > 0 && duration <= 600)) return null;
   return { startedAt, endedAt: new Date(+startedAt + Math.max(1, Math.round(duration * 1000))), duration };
-}
-
-export function incidentOverlaps(time: Date, startedAt: Date, endedAt: Date) {
-  return +time - EVIDENCE_WINDOW_MS < +endedAt && +time + EVIDENCE_WINDOW_MS > +startedAt;
 }
 
 function missingFile(error: NodeJS.ErrnoException) {
@@ -170,35 +166,21 @@ export async function ingestLiveRecordings(root: string, now = new Date()) {
   for (let offset = 0; offset < segments.length; offset += 200) {
     const batch = segments.slice(offset, offset + 200);
     const incidentInputs = batch.filter(segment => segment.mode[0] === '0' && segment.mode[1] === '1');
-    const [owners, existing, alerts] = await Promise.all([
+    const [owners, existing, incidents] = await Promise.all([
       prisma.clientSession.findMany({
         where: { id: { in: [...new Set(batch.map(segment => segment.sessionId))] } },
         select: { id: true, examId: true, candidateId: true, exam: { select: { recordingsDeletedAt: true } } },
       }),
       prisma.mediaSegment.findMany({ where: { id: { in: batch.map(segment => segment.id) } }, select: { id: true } }),
-      incidentInputs.length ? prisma.alert.findMany({
-        where: { sessionId: { in: [...new Set(incidentInputs.map(segment => segment.sessionId))] }, evidenceDeletedAt: null,
-          createdAt: { gt: new Date(Math.min(...incidentInputs.map(segment => +segment.startedAt)) - EVIDENCE_WINDOW_MS),
-            lt: new Date(Math.max(...incidentInputs.map(segment => +segment.endedAt)) + EVIDENCE_WINDOW_MS) } },
-        select: { id: true, sessionId: true, type: true, message: true, createdAt: true },
-      }) : [],
+      incidentAlertsForSegments(prisma, incidentInputs, 'all'),
     ]);
     const bySession = new Map(owners.map(owner => [owner.id, owner]));
     const committed = new Set(existing.map(row => row.id));
-    const incidents = new Map<string, Incident[]>();
-    for (const alert of alerts) {
-      const key = `${alert.sessionId}/${evidenceChannel(alert.type, alert)}`;
-      const times = incidents.get(key);
-      if (times) times.push(alert);
-      else incidents.set(key, [alert]);
-    }
     for (let start = 0; start < batch.length; start += 6) {
       const results = await Promise.allSettled(batch.slice(start, start + 6).map(async segment => {
         const owner = bySession.get(segment.sessionId);
         if (owner && owner.examId !== testExamId && !owner.exam.recordingsDeletedAt && !committed.has(segment.id)) {
-          const matching = segment.mode[1] === '1' && segment.mode[0] === '0'
-            ? (incidents.get(`${segment.sessionId}/${segment.channel}`) ?? [])
-              .filter(alert => incidentOverlaps(alert.createdAt, segment.startedAt, segment.endedAt)).map(alert => alert.id) : [];
+          const matching = incidents.get(segment.id) ?? [];
           const kept = (segment.mode[0] === '1' || segment.mode[2] === '1' || matching.length > 0)
             && await keepSegment(segment, owner, matching, settings);
           if (!kept && +now < +segment.endedAt + EVIDENCE_WINDOW_MS + INCIDENT_PROCESSING_GRACE_MS) return;

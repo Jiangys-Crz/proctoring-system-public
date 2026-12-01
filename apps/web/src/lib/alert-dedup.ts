@@ -18,7 +18,7 @@ export async function createAlertOnce(tx: Prisma.TransactionClient, data: Prisma
     ? { OR: [{ id: { startsWith: 'mobile_alert_' } }, { message: { contains: '第二机位' } }] }
     : { NOT: [{ id: { startsWith: 'mobile_alert_' } }, { message: { contains: '第二机位' } }] };
   const diagnosticPrefix = '整机域名检测状态：';
-  const navigationPrefix = '内置浏览器尝试访问非考试范围页面：';
+  const navigationPrefix = '内置浏览器尝试访问';
   const networkScope = data.type !== 'NETWORK_POLICY' ? {} : data.message.startsWith(diagnosticPrefix)
     ? { message: { startsWith: diagnosticPrefix } }
     : data.message.startsWith(navigationPrefix) ? { message: { startsWith: navigationPrefix } }

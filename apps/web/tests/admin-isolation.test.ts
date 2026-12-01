@@ -5,7 +5,9 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { Prisma } from '@prisma/client';
+import bcrypt from 'bcryptjs';
 import ts from 'typescript';
+import { digestPasswordForStorage } from '../src/lib/password-crypto';
 
 const web = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const requireDependency = createRequire(resolve(web, 'package.json'));
@@ -26,6 +28,60 @@ function loader(mocks: Record<string, unknown>) {
   }
   return (route: string) => load(resolve(web, 'src', route));
 }
+
+test('bulk admin import hashes one account at a time before a single atomic write', async () => {
+  const password = 'synthetic-shared-password';
+  let activeHashes = 0, completedHashes = 0, maxActiveHashes = 0, transactions = 0;
+  let conflict: 'associated' | 'split' | null = null;
+  const imported: string[] = [];
+  type Write = { data: { username: string; passwordHash: string; email: string | null }; select: object };
+  const route = loader({
+    '@/lib/auth': { requireSuperAdmin: async () => {}, AuthError: class extends Error {} },
+    bcryptjs: { async hash(digest: string, cost: number) {
+      assert.equal(digest, digestPasswordForStorage(password));
+      assert.equal(cost, 12);
+      maxActiveHashes = Math.max(maxActiveHashes, ++activeHashes);
+      const hash = await bcrypt.hash(digest, cost);
+      completedHashes++;
+      activeHashes--;
+      return hash;
+    } },
+    '@/lib/db': { prisma: { async $transaction(run: (tx: object) => Promise<void>) {
+      transactions++;
+      assert.equal(activeHashes, 0);
+      assert.equal(completedHashes, transactions * 2);
+      const staged: string[] = [];
+      async function write({ data, select }: Write) {
+        assert.deepEqual(select, { id: true });
+        assert.equal('password' in data, false);
+        assert.equal(data.email, null);
+        staged.push(data.passwordHash);
+        return { id: data.username };
+      }
+      await run({ user: {
+        findMany: async ({ where }: { where: { OR: { username?: string }[] } }) => {
+          if (where.OR[0].username === 'new') return [];
+          if (conflict === 'split') return [{ id: 'one' }, { id: 'two' }];
+          return [{ id: 'existing', associationImported: conflict === 'associated' }];
+        },
+        create: async (query: Write) => { assert.equal(query.data.username, 'new'); return write(query); },
+        update: async (query: Write & { where: { id: string } }) => { assert.equal(query.where.id, 'existing'); return write(query); },
+      } });
+      imported.push(...staged);
+    } } },
+  })('app/api/users/route.ts');
+  const rows = ['new', 'existing'].map(username => ({ username, realName: username, school: 'school', numberId: username, password }));
+  const response = await route.POST(request({ users: rows }));
+  assert.deepEqual(await response.json(), { ok: true, data: { imported: 2 } });
+  assert.equal(maxActiveHashes, 1);
+  assert.notEqual(bcrypt.getSalt(imported[0]), bcrypt.getSalt(imported[1]));
+  assert.equal((await route.POST(request({ users: [rows[0], rows[0]] }))).status, 400);
+  assert.equal(completedHashes, 2);
+  for (conflict of ['associated', 'split'] as const) {
+    assert.equal((await route.POST(request({ users: rows }))).status, 400);
+    assert.equal(imported.length, 2, 'a conflict on the second row rolls back the first write');
+  }
+});
 function fixture(manager = false, allowOverviewRead = false) {
   const user = { id: 'proctor-a', role: 'ADMIN', status: 'ACTIVE' };
   const queries: any = {};
@@ -36,12 +92,20 @@ function fixture(manager = false, allowOverviewRead = false) {
     exam: {
       findFirst: async () => ({ id: 'exam', _count: { administrators: Number(manager) } }),
       findMany: async (q: any) => { queries.exams = q; return [{ id: 'exam', createdById: 'other-admin', administrators: [], _count: { candidates: 1 } }]; },
-      findUnique: async (q: any) => { queries.exam = q; return { id: 'exam', endAt: new Date(Date.now() + 60_000), problems: [], candidates: [], rooms: [
+      findUnique: async (q: any) => { queries.exam = q; return { id: 'exam', startAt: new Date('2026-01-01T00:00:00Z'), endAt: new Date(Date.now() + 60_000), problems: [], candidates: [], rooms: [
         { id: 'room-a', proctors: [{ user: { id: user.id, passwordHash: 'synthetic-admin-hash' } }], candidates: [{ candidate }] },
       ], _count: { candidates: 1, submissions: 1 } }; },
     },
     examAdministrator: { findUnique: async () => manager ? { examId: 'exam' } : null },
-    $queryRaw: async () => [{ candidateId: candidate.id }],
+    $queryRaw: async (sql: TemplateStringsArray, ...parameters: string[]) => {
+      if (sql[0].includes('SELECT c.id FROM Candidate c')) {
+        const [candidateId, administratorId, proctorId] = parameters;
+        assert.deepEqual([administratorId, proctorId], [user.id, user.id]);
+        assert.match(sql.join('?'), /r\.examId = c\.examId/);
+        return manager || candidateId === candidate.id ? [{ id: candidateId }] : [];
+      }
+      return [{ candidateId: candidate.id }];
+    },
     candidate: { findUnique: async (q: any) => q.include ? { ...candidate, exam: { startAt: new Date(Date.now() - 60_000), endAt: new Date(Date.now() + 60_000) } } : ({ examId: 'exam' }),
       findMany: async (q: any) => q.where?.teamName ? [candidate, { ...candidate, id: 'candidate-b' }] : [candidate] },
     clientSession: {
@@ -192,10 +256,96 @@ test('only assigned managers can view the exam leaderboard and its data', async 
   const f = fixture(true, true); const response = await f.load('app/api/exams/[id]/overview/route.ts').GET(request(), context);
   assert.equal(response.status, 200);
   const scope = { examId: 'exam' };
-  assert.deepEqual(f.queries.exam.include.candidates.where, scope);
-  assert.deepEqual(f.queries.exam.include._count.select.candidates.where, scope);
-  assert.deepEqual(f.queries.exam.include._count.select.submissions.where.candidate, scope);
+  assert.deepEqual(f.queries.exam.select.candidates.where, scope);
+  assert.deepEqual(f.queries.exam.select._count.select.candidates.where, scope);
+  assert.deepEqual(f.queries.exam.select._count.select.submissions.where.candidate, scope);
   assert.deepEqual(f.queries.submissions.where.candidate, scope);
+  await response.arrayBuffer();
+});
+
+test('historical overview queries only submissions inside the scoring window', async () => {
+  const snapshot = new Date('2026-01-01T00:01:00Z');
+  const history = (time: number) => new Request('http://localhost/api/exams/exam/overview?timePoint=' + time);
+  const f = fixture(true, true);
+  const route = f.load('app/api/exams/[id]/overview/route.ts');
+  const response = await route.GET(history(+snapshot), context);
+  assert.equal(response.status, 200);
+  await response.arrayBuffer();
+  const window = f.queries.submissions.where.createdAt;
+  assert.deepEqual(window.gte, new Date('2026-01-01T00:00:00Z'));
+  assert.ok(window.lt > snapshot);
+  assert.deepEqual(window.lte, snapshot);
+  const early = fixture(true, true);
+  const empty = await early.load('app/api/exams/[id]/overview/route.ts').GET(history(+window.gte - 1), context);
+  assert.equal(empty.status, 200);
+  await empty.arrayBuffer();
+  assert.equal(early.queries.submissions, undefined);
+});
+
+test('the overview summary skips candidate rows, submissions and leaderboard calculation', async () => {
+  const url = new Request('http://localhost/api/exams/exam/overview?view=summary');
+  const proctor = fixture();
+  assert.equal((await proctor.load('app/api/exams/[id]/overview/route.ts').GET(url, context)).status, 403);
+  const f = fixture(true);
+  const response = await f.load('app/api/exams/[id]/overview/route.ts').GET(url, context);
+  assert.equal(response.status, 200);
+  const { data } = await response.json();
+  assert.equal(data.leaderboard, undefined);
+  assert.equal(data.exam.participantCount, 1);
+  assert.equal(f.queries.submissions, undefined);
+  assert.equal(f.queries.exam.select.candidates, undefined);
+  assert.deepEqual(f.queries.exam.select._count.select.candidates.where, { examId: 'exam' });
+});
+
+test('paged submission reads are bounded and fetch code only for an authorized single record', async () => {
+  let allowed = true;
+  const date = new Date('2026-01-01T01:01:01Z');
+  const rows = Array.from({ length: 75 }, (_, index) => ({
+    id: String(100 - index), score: 50, problem: { score: 100, hydroScore: 100 }, createdAt: date,
+  }));
+  let loads = 0;
+  const load = loader({
+    '@/lib/auth': { requireUser: async () => ({ id: 'viewer' }), AuthError: Error },
+    '@/lib/permissions': { canManageExam: async () => allowed },
+    '@/lib/db': { prisma: {
+      exam: { findUnique: async () => ({ id: 'exam', contestRule: 'XCPC' }) },
+      contestSubmission: {
+        findMany: async (q: any) => {
+          loads++;
+          assert.equal(q.take, 51);
+          assert.equal(q.where.examId, 'exam');
+          assert.equal(q.select.code, undefined);
+          assert.equal(q.select.testCases, undefined);
+          if (!q.where.OR) return rows.slice(0, 51);
+          assert.deepEqual(q.where.OR, [{ createdAt: { lt: date } }, { createdAt: date, id: { lt: rows[49].id } }]);
+          return rows.slice(50);
+        },
+        findFirst: async (q: any) => {
+          loads++;
+          assert.deepEqual(q.select, { code: true });
+          assert.equal(q.where.id, 'selected');
+          return q.where.examId === 'exam' ? { code: 'submitted content' } : null;
+        },
+      },
+    } },
+    '@/lib/contest-rejudge': {},
+  });
+  const route = load('app/api/exams/[id]/submissions/route.ts');
+  const detail = load('app/api/exams/[id]/submissions/[submissionId]/route.ts');
+  const page = (query = '') => route.GET(new Request('http://localhost/api/test?view=page' + query), context);
+  const code = (id: string) => detail.GET(request(), { params: Promise.resolve({ id, submissionId: 'selected' }) });
+  const first = (await (await page()).json()).data;
+  assert.equal(first.rows.length, 50);
+  const second = (await (await page('&' + new URLSearchParams(first.next))).json()).data;
+  assert.equal(second.next, null);
+  assert.equal(new Set([...first.rows, ...second.rows].map(row => row.id)).size, 75);
+  assert.equal((await page('&before=invalid')).status, 400);
+  assert.deepEqual((await (await code('exam')).json()).data, { code: 'submitted content' });
+  assert.equal((await code('other')).status, 404);
+  allowed = false;
+  assert.equal((await code('exam')).status, 403);
+  assert.equal((await page()).status, 403);
+  assert.equal(loads, 4);
 });
 
 test('room proctors cannot broadcast globally or see other-room targeted announcements', async () => {
@@ -210,7 +360,7 @@ test('room proctors cannot broadcast globally or see other-room targeted announc
 });
 
 test('exam list aggregate counts obey candidate room scope for ordinary proctors', async () => {
-  const f = fixture(); const response = await f.load('app/api/exams/route.ts').GET();
+  const f = fixture(); const response = await f.load('app/api/exams/route.ts').GET(request());
   assert.equal(response.status, 200);
   const candidateScope = f.queries.exams.include._count.select.candidates.where;
   assert.deepEqual(candidateScope.OR, [{ exam: { administrators: { some: { userId: 'proctor-a' } } } }, { id: { in: ['candidate-a'] } }]);

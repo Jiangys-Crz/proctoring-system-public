@@ -64,3 +64,17 @@ test('legacy exam, school and team mappings cannot override system branding', ()
   assert.equal(reactionLogoSelection(withLegacyFields, 'Acme University').logoId, 'organization-logo');
   assert.equal(reactionLogoSelection(withLegacyFields, 'Unmapped University').logoId, 'system-default-logo');
 });
+
+test('college matching uses the owning university when names overlap across the official directory', () => {
+  const catalog: ReactionBrandingSettings = {
+    version: 1, defaultLogoId: null,
+    organizations: [
+      { name: '计算机学院', kind: 'school', universityName: '甲大学', logoId: 'A', requiresContext: true },
+      { name: '计算机学院', kind: 'school', universityName: '乙大学', logoId: 'B', requiresContext: true },
+    ],
+  };
+  assert.equal(reactionLogoSelection(catalog, '计算机学院').logoId, null);
+  assert.equal(reactionLogoSelection(catalog, '计算机学院', { matchBy: 'COLLEGE', school: null }).logoId, null);
+  assert.equal(reactionLogoSelection(catalog, '计算机学院', { matchBy: 'SCHOOL', school: '计算机学院' }).logoId, null);
+  assert.equal(reactionLogoSelection(catalog, '计算机学院', { matchBy: 'COLLEGE', school: '乙大学' }).logoId, 'B');
+});

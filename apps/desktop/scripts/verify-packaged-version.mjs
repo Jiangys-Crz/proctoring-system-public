@@ -45,7 +45,7 @@ function verifyWindowsPayload(context, archive, packaged, project) {
     throw new Error(`Win7 安装包要求使用项目锁定的 Electron 22 运行时，实际版本为 ${electron}`);
   }
   const files = [`${context.packager.appInfo.productFilename}.exe`, 'ffmpeg.dll', 'resources/ffmpeg/ffmpeg.exe',
-    ...['token-probe', 'elevate-client', 'screen-control-guard', 'inventory-probe'].map(name => `resources/security/${name}.exe`)];
+    ...['token-probe', 'elevate-client', 'screen-control-guard', 'inventory-probe', 'screen-capture'].map(name => `resources/security/${name}.exe`)];
   for (const file of files) verifyWindowsImage(path.join(context.appOutDir, file), expected, arch);
   for (const name of ['icudtl.dat', 'resources.pak', 'snapshot_blob.bin', 'v8_context_snapshot.bin']) {
     const info = statSync(path.join(context.appOutDir, name));

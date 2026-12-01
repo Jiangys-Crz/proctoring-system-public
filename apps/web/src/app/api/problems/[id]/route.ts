@@ -5,7 +5,7 @@ import { prisma } from '@/lib/db';
 import { fail, ok, options, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 import { canAccessHydroProblem, canManageExam } from '@/lib/permissions';
 import { createRequestAdmission, isRequestAdmissionError } from '@/lib/request-admission';
-import { currentNativeProblem, lockNativeProblems, nativeProblemDto, NativeProblemError, publicProblemConfig } from '@/lib/native-problems';
+import { currentNativeProblem, lockNativeProblems, nativeProblemReference, nativeProblemDto, NativeProblemError, publicProblemConfig } from '@/lib/native-problems';
 import { deleteNativeProblem } from '@/lib/native-problem-deletion';
 import { allowedProblemLanguages, resolveJudgeLanguage } from '@/lib/exam-languages';
 import { nativeJudgeLanguages } from '@/lib/native-judge';
@@ -49,9 +49,9 @@ export async function POST(request: Request, context: Context) {
     const { id } = await context.params;
     if (!await canAccessHydroProblem(user, id)) return fail('无权提交该题目', 403);
     const { input, file } = await parseSubmissionBody(request, Submit, ['lang']);
-    const loaded = await currentNativeProblem(id);
-    if (!loaded) return fail('题目不存在', 404);
-    const { config } = nativeProblemDto(loaded);
+    const revision = await nativeProblemReference(id, 'submission');
+    if (!revision) return fail('题目不存在', 404);
+    const config = publicProblemConfig(revision.config);
     const languages = allowedProblemLanguages({ problemType: String(config.type || 'default'), languages: config.langs }, [], nativeJudgeLanguages);
     const lang = resolveJudgeLanguage(input.lang, languages);
     if (!lang) return fail('该题目不允许使用所选语言', 400);
@@ -61,7 +61,7 @@ export async function POST(request: Request, context: Context) {
       await lockNativeProblems(tx, [id]);
       return tx.problemSubmission.create({ data: {
         id: `sub_${randomUUID()}`, problemId: id, userId: user.id, ownerKey: user.id,
-        recordExamId: null, nativeRevisionId: loaded.revision.id, lang, code: input.code,
+        recordExamId: null, nativeRevisionId: revision.id, lang, code: input.code,
         ...(answerFile ? { answerFile: { create: answerFile } } : {}),
         status: 22, statusText: '已接收，等待测评', testCases: [], subtasks: {},
       } });

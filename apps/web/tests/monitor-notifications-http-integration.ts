@@ -29,15 +29,17 @@ try {
     status: 'ONLINE_NORMAL', startedAt: new Date(now - 500_000) } });
   await prisma.clientSession.create({ data: { examId, candidateId: other.id, status: 'IN_EXAM',
     startedAt: new Date(now - 500_000), lastDesktopSeenAt: new Date(now + 600_000) } });
+  const longAlert = '检测到禁止的进程：' + '非常长的进程名 '.repeat(80) + '完整详情末尾';
   const duplicates = Array.from({ length: 4 }, (_, index) => ({ id: `${marker}-${index}`, examId, candidateId: candidate.id, sessionId: session.id,
     type: 'PROCESS_POLICY' as const, message: '检测到禁止的进程', severity: 3, createdAt: new Date(now - 240_000 + index * 10_000) }));
   await prisma.alert.createMany({ data: [...duplicates,
-    { ...duplicates[0], id: `${marker}-severe`, severity: 5, createdAt: new Date(now - 200_000) },
+    { ...duplicates[0], id: `${marker}-severe`, severity: 5, message: longAlert, createdAt: new Date(now - 200_000) },
     ...Array.from({ length: 90 }, (_, index) => ({ ...duplicates[0], id: `${marker}-handled-${index}`, acknowledgedAt: new Date(now), createdAt: new Date(now - index * 1000) }))] });
 
   browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 1080 } });
-  context.setDefaultTimeout(20_000);
+  context.setDefaultTimeout(30_000);
+  context.setDefaultNavigationTimeout(120_000);
   await context.addInitScript({ content: `
     const voiceTestState = { stops: 0, delay: false, release: null, sends: [], ends: [], current: null };
     window.__voiceTest = voiceTestState;
@@ -77,7 +79,7 @@ try {
   await page.route('**/api/media/hls/**', route => route.fulfill({ status: 404, body: '' }));
   let voiceReads = 0;
   page.on('request', request => { if (new URL(request.url()).pathname === '/api/voice') voiceReads++; });
-  await page.goto(new URL(`/dashboard/exams/${examId}/status`, base).href);
+  await page.goto(new URL(`/dashboard/exams/${examId}/status`, base).href, { waitUntil: 'domcontentloaded' });
   await page.getByRole('button', { name: /^异常提醒/ }).click();
   const panel = page.locator('.monitor-alert-panel');
   await panel.getByText('同类异常 4 次', { exact: true }).waitFor();
@@ -86,6 +88,25 @@ try {
   await panel.getByRole('button', { name: '展开其余 3 条', exact: true }).click();
   assert.equal(await panel.locator('article').count(), 5, 'all original records remain inspectable');
   await panel.getByRole('button', { name: '收起重复记录', exact: true }).click();
+  assert.deepEqual(await panel.boundingBox(), { x: 0, y: 0, width: 1440, height: 1080 });
+  assert(await panel.evaluate(el => el.matches(':modal')));
+  const cards = panel.locator('article');
+  const cardHeights = await cards.evaluateAll(elements => elements.map(el => el.getBoundingClientRect().height));
+  assert.equal(new Set(cardHeights).size, 1);
+  const longCard = cards.filter({ hasText: '完整详情末尾' });
+  const preview = longCard.locator('p');
+  assert(await preview.evaluate(el => el.scrollHeight > el.clientHeight), 'long descriptions must be clamped');
+  await longCard.getByRole('button', { name: '查看详情' }).click();
+  assert.equal(await panel.locator('p').filter({ hasText: '完整详情末尾' }).innerText(), longAlert);
+  await page.keyboard.press('Escape');
+  await cards.first().waitFor();
+  await page.keyboard.press('Escape');
+  await panel.waitFor({ state: 'hidden' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole('button', { name: /^异常提醒/ }).click();
+  assert.deepEqual(await panel.boundingBox(), { x: 0, y: 0, width: 390, height: 844 });
+  assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth));
+  await page.setViewportSize({ width: 1440, height: 1080 });
   await page.screenshot({ path: '/tmp/proctor-monitor-notifications-qa.png', fullPage: true });
 
   // A new alert arriving during a group acknowledgement is not part of the
@@ -112,11 +133,19 @@ try {
   await panel.getByRole('button', { name: '全部', exact: true }).click();
   assert.ok(await panel.locator('.handled').count() > 0, 'acknowledgement does not remove evidence/history');
 
+  await panel.getByTitle('关闭', { exact: true }).click();
+  await page.getByRole('link', { name: '视频监考', exact: true }).click();
+  await page.waitForURL(`**/dashboard/exams/${examId}/monitor`);
+  await page.locator('.monitor-head-actions').getByRole('button', { name: /^异常提醒/ }).click();
+  await panel.waitFor({ state: 'visible' });
+  const sidebar = await panel.boundingBox();
+  assert(sidebar && sidebar.x > 0 && sidebar.x + sidebar.width === 1440 && sidebar.width <= 420);
+  assert(await panel.evaluate(el => !el.matches(':modal')));
+  await panel.getByTitle('关闭', { exact: true }).click();
   await prisma.clientSession.update({ where: { id: session.id }, data: { status: 'LOCKED', lockdown: true,
     lockdownReason: 'USB 外设检测不可用或结果已过期，请恢复检测后联系监考员解锁' } });
   await prisma.candidate.update({ where: { id: candidate.id }, data: { status: 'ONLINE_ABNORMAL', abnormal: true } });
-  await panel.getByTitle('关闭', { exact: true }).click();
-  await page.goto(new URL(`/dashboard/exams/${examId}/monitor`, base).href);
+  await page.getByRole('button', { name: '稍后处理' }).click();
   await page.getByRole('button', { name: 'USB异常处理', exact: true }).click();
   const dialog = page.getByRole('dialog');
   await dialog.getByLabel('处理原因（必填）').fill('测试夹具：检测已恢复，现场核查完成');
@@ -171,7 +200,8 @@ try {
   const beforeLeaving = await page.evaluate(() => { (window as any).__voiceTest.delay = false; return (window as any).__voiceTest.stops; });
   await page.getByRole('button', { name: '语音通话', exact: true }).click();
   await voice.getByText('正在呼叫电脑客户端…', { exact: true }).waitFor();
-  await page.getByRole('button', { name: '考生状态', exact: true }).click();
+  await page.getByRole('button', { name: '监考导航', exact: true }).click();
+  await page.getByRole('navigation', { name: '监考详情导航' }).getByRole('link', { name: '考生状态', exact: true }).click();
   await page.waitForURL(`**/dashboard/exams/${examId}/status`);
   await page.waitForFunction(previous => (window as any).__voiceTest.stops > previous, beforeLeaving);
   assert.equal((await voiceSends()).length, 3, 'leaving the monitor closes its last call');

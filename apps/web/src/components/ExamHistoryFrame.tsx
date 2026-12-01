@@ -1,18 +1,25 @@
+'use client';
+
 import type { ReactNode } from 'react';
 import Link from 'next/link';
+import { ArrowLeft } from 'lucide-react';
+import { ExamSectionMenu } from './ExamSectionMenu';
+import { examMonitorGroups } from './exam-monitor-menu';
+import styles from './ExamWorkspaceNavigation.module.css';
+import navStyles from './ProctorNavigation.module.css';
 
-export function ExamHistoryFrame({ examId, current, canViewProctorRecords, children }: {
+export function ExamHistoryFrame({ examId, current, canManage, children }: {
   examId: string;
   current: 'proctor-records' | 'recordings';
-  canViewProctorRecords: boolean;
+  canManage: boolean;
   children: ReactNode;
 }) {
-  const base = `/dashboard/exams/${encodeURIComponent(examId)}`;
-  return <div className="grid">
-    <nav className="subnav card" aria-label="考试记录导航">
-      {canViewProctorRecords ? <Link className={`button${current === 'proctor-records' ? '' : ' secondary'}`} aria-current={current === 'proctor-records' ? 'page' : undefined} href={`${base}/proctor-records`}>监考记录</Link> : null}
-      <Link className={`button${current === 'recordings' ? '' : ' secondary'}`} aria-current={current === 'recordings' ? 'page' : undefined} href={`${base}/recordings`}>历史录像</Link>
-    </nav>
-    {children}
+  const base = '/dashboard/exams/' + encodeURIComponent(examId);
+  return <div className="exam-monitoring-layout">
+    <div className="exam-monitoring-content">{children}</div>
+    <aside className={`${navStyles.sidebar} ${styles.monitorNav}`}>
+      <Link href={base + '/status'} className={styles.back}><ArrowLeft size={15} aria-hidden="true" />返回考生状态</Link>
+      <ExamSectionMenu label="监考详情导航" groups={examMonitorGroups({ base, canManage, current })} />
+    </aside>
   </div>;
 }

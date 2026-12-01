@@ -3,13 +3,14 @@ import { Prisma } from '@prisma/client';
 import { prisma } from './db';
 import { getExternalLoginSettings, getHydroSettings } from './settings';
 import { publicTestExamId } from './public-test';
-import { ExternalBoardCredentialError, ExternalBoardPayloadError, externalBoardEndpoint, externalBoardFallbackKey, externalBoardProblem, externalBoardScanSince, externalBoardSubmission, sanitizeExternalBoardText, serializeExternalBoardPayload } from './external-board-payload';
+import { ExternalBoardCredentialError, ExternalBoardPayloadError, externalBoardEndpoint, externalBoardFallbackKey, externalBoardProblem, externalBoardScanSince, externalBoardSubmission, serializeExternalBoardPayload } from './external-board-payload';
 import { appendExternalBoardLog } from './external-board-log';
 import { externalBoardTransaction } from './external-board-transaction';
 import { readNovaJudgeBoard } from './novajudge-board';
 import { HydroBoardError, readHydroBoardPage } from './hydro-board';
 
 const SCHEDULER_MS = 1_000;
+const UNCONFIGURED_POLL_MS = 5_000;
 const MAX_ACTIVE_BOARDS = 2;
 const LEASE_MS = 60_000;
 const RECEIVER_TIMEOUT_MS = 20_000;
@@ -28,6 +29,7 @@ class PushStopped extends Error {}
 class PushError extends Error {}
 const worker = globalThis as typeof globalThis & {
   externalBoardTimer?: ReturnType<typeof setInterval>;
+  externalBoardIdleUntil?: number;
   externalBoardTask?: Promise<void>;
   externalBoardDispatch?: Promise<Promise<void>[]>;
   externalBoardActive?: Map<string, Promise<void>>;
@@ -70,7 +72,11 @@ function nextNovaRecord(records: NovaScan['records'], cursor: string) {
 export async function pushExternalBoard(examId: string) {
   const startedAt = Date.now();
   const now = new Date();
-  const exam = await prisma.exam.findUnique({ where: { id: examId } });
+  const exam = await prisma.exam.findUnique({ where: { id: examId }, select: {
+    id: true, startAt: true, endAt: true, contestRule: true, platform: true, platformBaseUrl: true, platformContestId: true,
+    novaJudgeApiKey: true, novaJudgeTimezone: true, hydroBrowserApiKey: true,
+    externalBoardEnabled: true, externalBoardBaseUrl: true, externalBoardApiKey: true, externalBoardEventId: true, externalBoardIntervalSeconds: true,
+  } });
   if (!exam?.externalBoardEnabled || !exam.externalBoardBaseUrl || !exam.externalBoardEventId || exam.id === await publicTestExamId()) return;
   const intervalMs = exam.externalBoardIntervalSeconds * 1000;
   const retryMs = Math.max(intervalMs, 30_000);
@@ -144,9 +150,10 @@ export async function pushExternalBoard(examId: string) {
       leaseUntil = +renewedUntil;
     }
 
-    async function post(kind: 'problems' | 'submissions', items: unknown[]) {
+    async function post(kind: 'problems' | 'submissions', count: number, serializedItems: string) {
       await ensureActive();
-      const body = serializeExternalBoardPayload({ api_key: appKey, [kind]: items });
+      // Items were already validated and encoded for the manifest hash or byte budget.
+      const body = `{"api_key":${JSON.stringify(appKey)},"${kind}":${serializedItems}}`;
       let response: Response;
       try {
         response = await fetch(externalBoardEndpoint(exam!.externalBoardBaseUrl!, exam!.externalBoardEventId!, kind), {
@@ -164,13 +171,13 @@ export async function pushExternalBoard(examId: string) {
       if (response.status === 403 || Number(result?.code) === 403) throw new PushError('CWNUPAA 密钥未被授予外榜权限，请在官网接口管理中检查');
       if (!response.ok || Number(result?.code) !== 200) throw new PushError('CWNUPAA 拒绝接收，请检查 API 地址、密钥启用状态及赛事 ID');
       if (kind === 'submissions') {
-        const count = typeof result?.data === 'string' ? result.data.match(/^成功处理并保存了 (\d+) 条提交记录$/)?.[1] : undefined;
-        if (count === undefined || Number(count) !== items.length) {
+        const received = typeof result?.data === 'string' ? result.data.match(/^成功处理并保存了 (\d+) 条提交记录$/)?.[1] : undefined;
+        if (received === undefined || Number(received) !== count) {
           throw new PushError('官网未完整接收提交记录，请检查赛事 ID、报名审核状态及比赛账号是否与考号一致');
         }
       }
-      if (kind === 'problems') problemCount += items.length;
-      else submissionCount += items.length;
+      if (kind === 'problems') problemCount += count;
+      else submissionCount += count;
     }
 
     async function checkpoints(ids: string[]) {
@@ -200,9 +207,10 @@ export async function pushExternalBoard(examId: string) {
       { after: state.cursorId, since: scanSince, until: scanUntil }, usernames, controller.signal) : null;
     const remote = hydro || nova;
     const problems = remote ? remote.problems : definition.problems.map(problem => externalBoardProblem(problem, exam.contestRule === 'XCPC'));
-    const problemsHash = hash(serializeExternalBoardPayload(problems));
+    const manifest = serializeExternalBoardPayload(problems);
+    const problemsHash = hash(manifest);
     if (state.problemsHash !== problemsHash && problems.length) {
-      await post('problems', problems);
+      await post('problems', problems.length, manifest);
       await prisma.externalBoardSync.updateMany({ where: ownsLease, data: { problemsHash } });
     }
     if (remote) {
@@ -210,7 +218,7 @@ export async function pushExternalBoard(examId: string) {
       const offset = nova && cursor ? nextNovaRecord(nova.records, cursor) : 0;
       const candidates = remote.records.slice(offset, offset + SCAN_PAGE_SIZE).map(record => ({ record, remoteId: hash([exam.platform, record.remoteId]) }));
       const published = await checkpoints(candidates.map(({ remoteId }) => remoteId));
-      const payloads: (typeof remote.records)[number]['payload'][] = [];
+      const payloads: string[] = [];
       const sent: Checkpoint[] = [];
       let consumed = 0;
       let bytes = 0;
@@ -220,13 +228,13 @@ export async function pushExternalBoard(examId: string) {
         if (published.get(remoteId) !== payloadHash) {
           const size = Buffer.byteLength(json);
           if (payloads.length >= BATCH_SIZE || (payloads.length && bytes + size > MAX_BATCH_BYTES)) break;
-          payloads.push(record.payload);
+          payloads.push(json);
           sent.push({ remoteId, payloadHash });
           bytes += size;
         }
         consumed++;
       }
-      if (payloads.length) await post('submissions', payloads);
+      if (payloads.length) await post('submissions', payloads.length, `[${payloads.join(',')}]`);
       const last = candidates[consumed - 1]?.record.remoteId;
       let nextCursor = hydro?.nextAfter ?? null;
       if (last && offset + consumed < remote.records.length) nextCursor = hydro ? last.slice('hydro:'.length) : last;
@@ -285,7 +293,7 @@ export async function pushExternalBoard(examId: string) {
     // from the same definition used for this batch's published manifest.
     const byProblem = new Map(definition.problems.map(problem => [problem.id, problem]));
     const byCandidate = new Map(definition.candidates.map(candidate => [candidate.id, candidate]));
-    const payloads: ReturnType<typeof externalBoardSubmission>[] = [];
+    const payloads: string[] = [];
     const sent: Checkpoint[] = [];
     const batch = references.slice(0, SCAN_PAGE_SIZE);
     const published = await checkpoints(batch.map(row => `proctor:${row.id}`));
@@ -327,10 +335,10 @@ export async function pushExternalBoard(examId: string) {
         }
         // Updates that moved beyond this cutoff are revisited by the next scan.
         if (code !== undefined) {
-          payload.code = sanitizeExternalBoardText(code);
-          const size = Buffer.byteLength(serializeExternalBoardPayload(payload));
+          const json = serializeExternalBoardPayload({ ...payload, code });
+          const size = Buffer.byteLength(json);
           if (payloads.length && bytes + size > MAX_BATCH_BYTES) break;
-          payloads.push(payload);
+          payloads.push(json);
           sent.push({ remoteId: payload.rid, payloadHash });
           bytes += size;
         }
@@ -338,7 +346,7 @@ export async function pushExternalBoard(examId: string) {
       consumed++; last = ref;
     }
     if (controller.signal.aborted || Date.now() >= leaseUntil) throw new PushStopped();
-    if (payloads.length) await post('submissions', payloads);
+    if (payloads.length) await post('submissions', payloads.length, `[${payloads.join(',')}]`);
     const complete = consumed === references.length;
     await saveBatch({
       ...(last ? { cursorAt: incremental && last.updatedAt > last.createdAt ? last.updatedAt : last.createdAt, cursorId: last.id } : {}),
@@ -375,8 +383,11 @@ async function dispatchExternalBoards(active: Map<string, Promise<void>>, capaci
   const inProgress = activeIds.length ? Prisma.sql`AND e.id NOT IN (${Prisma.join(activeIds)})` : Prisma.empty;
   const enabled = Prisma.sql`e.externalBoardEnabled = TRUE AND e.externalBoardBaseUrl IS NOT NULL AND e.externalBoardEventId IS NOT NULL`;
   // Each branch can walk its own index and return at most the open worker slots.
-  const exams = await prisma.$queryRaw<{ id: string }[]>`
-    SELECT due.id FROM (
+  // An empty result means no configured boards. A NULL id means a board is
+  // configured but not due yet, so keep checking its deadline every second.
+  const exams = await prisma.$queryRaw<{ id: string | null }[]>`
+    SELECT due.id FROM (SELECT 1 FROM Exam AS e WHERE ${enabled} LIMIT 1) AS configured
+    LEFT JOIN (
       (SELECT e.id, NULL AS nextAttemptAt
        FROM Exam AS e
        WHERE ${enabled} ${inProgress}
@@ -389,14 +400,18 @@ async function dispatchExternalBoards(active: Map<string, Promise<void>>, capaci
          AND (s.leaseUntil IS NULL OR s.leaseUntil < ${now})
          AND ${enabled} ${inProgress}
        ORDER BY s.nextAttemptAt ASC, s.examId ASC LIMIT ${capacity})
-    ) AS due
+    ) AS due ON TRUE
     ORDER BY due.nextAttemptAt ASC, due.id ASC LIMIT ${capacity}`;
-  return exams.map(({ id }) => {
+  worker.externalBoardIdleUntil = exams.length ? 0 : +now + UNCONFIGURED_POLL_MS;
+  const jobs: Promise<void>[] = [];
+  for (const { id } of exams) {
+    if (id === null) continue;
     const batch = pushExternalBoard(id).catch(() => console.error('External board batch failed; will retry'))
       .finally(() => { if (active.get(id) === batch) active.delete(id); });
     active.set(id, batch);
-    return batch;
-  });
+    jobs.push(batch);
+  }
+  return jobs;
 }
 
 export function triggerExternalBoardPush() {
@@ -426,6 +441,8 @@ export function requestExternalBoardPush(examId: string) {
 
 export function startExternalBoardWorker() {
   if (worker.externalBoardTimer) return;
-  worker.externalBoardTimer = setInterval(() => { void triggerExternalBoardPush(); }, SCHEDULER_MS);
+  worker.externalBoardTimer = setInterval(() => {
+    if (Date.now() >= (worker.externalBoardIdleUntil ?? 0)) void triggerExternalBoardPush();
+  }, SCHEDULER_MS);
   worker.externalBoardTimer.unref();
 }

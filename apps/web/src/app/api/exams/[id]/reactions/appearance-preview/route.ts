@@ -28,7 +28,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
       }) : null;
       if (teamId && candidate?.examNumber !== teamId) throw new UploadSecurityError('队伍不存在', 404);
       const organizationName = candidate ? reactionLogoOrganizationName(candidate.exam.reactionLogoMatchBy, candidate) : null;
-      const badge = await resolveReactionBrandingLogo(organizationName);
+      const badge = await resolveReactionBrandingLogo(organizationName, candidate ? { matchBy: candidate.exam.reactionLogoMatchBy, school: candidate.school } : undefined);
       buffer = badge.path ? await readReactionAsset('logo-library', badge.path) : await readBuiltinReactionBadge();
     } else throw new UploadSecurityError('预览类型无效');
     return new Response(new Uint8Array(buffer), { headers: { 'content-type': 'image/png', 'content-length': String(buffer.length), 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' } });

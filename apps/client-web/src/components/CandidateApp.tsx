@@ -28,6 +28,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ClientApi, ClientApiError, absoluteMediaUrl, defaultApiBase, trustedApiBase, restoreBoundSession, isExpiredClientSessionError } from '@/lib/api';
 import { extensionForMime, publishWhip, supportedRecordingMime, whipErrorMessage, type WhipPublisher } from '@/lib/whip';
 import { readWithDeadline, startSerialPolling } from '@/lib/contest-polling';
+import { MobileAlertDelivery, type MobileAlert } from '@/lib/mobile-alert-delivery';
 import { acquireCaptureLock } from '@/lib/capture-lock';
 import { cameraErrorMessage, requestCameraStream } from '@/lib/camera';
 import CameraAccessPrompt from '@/components/CameraAccessPrompt';
@@ -665,8 +666,7 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
   const heartbeatFailuresRef = useRef(0);
   const lastVoiceAtRef = useRef('');
   const playedVoicesRef = useRef(new Set<string>());
-  const lastAlertReportsRef = useRef(new Map<string, number>());
-  const pendingAlertReportsRef = useRef(new Map<string, { eventId: string; occurredAt: string; message: string }>());
+  const alertDelivery = useMemo(() => new MobileAlertDelivery(), [apiBase, sessionId]);
 
   const selectedExam = useMemo(() => exams.find((exam) => exam.id === form.examId) || null, [exams, form.examId]);
   const api = useMemo(() => new ClientApi(apiBase, sessionToken), [apiBase, sessionToken]);
@@ -1123,40 +1123,37 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
     }
   }
 
-  const reportAlert = useCallback(
-    async (type: 'SCREEN_SWITCH' | 'MOBILE_CAMERA_LOST', alertMessage: string) => {
-      if (publicTest || !sessionId || !sessionToken || captureOwnedElsewhereRef.current) return;
-      const now = Date.now();
-      const key = `${sessionId}:${type}`;
-      const lastAt = lastAlertReportsRef.current.get(key) || 0;
-      if (now - lastAt < 5 * 60_000) return;
-      lastAlertReportsRef.current.set(key, now);
-      const event = pendingAlertReportsRef.current.get(key) || { eventId: crypto.randomUUID(), occurredAt: new Date(now).toISOString(), message: alertMessage };
-      pendingAlertReportsRef.current.set(key, event);
-      const reported = await new ClientApi(apiBase, sessionToken)
-        .request('/api/client/alerts', {
-          method: 'POST',
-          body: JSON.stringify({ sessionId, type, severity: 4, ...event })
-        })
-        .then(() => true)
-        .catch(() => false);
-      if (reported) pendingAlertReportsRef.current.delete(key);
-      else if (lastAlertReportsRef.current.get(key) === now) lastAlertReportsRef.current.delete(key);
-    },
-    [apiBase, sessionId, sessionToken, publicTest]
-  );
+  const deliverAlert = useCallback(async (event: MobileAlert) => {
+    try {
+      await new ClientApi(apiBase, sessionToken).request('/api/client/alerts', {
+        method: 'POST', body: JSON.stringify({ sessionId, ...event }),
+      });
+    } catch (error) {
+      // A finished or revoked session cannot accept this event. Other failures
+      // retain its ID and timestamp so retries remain idempotent.
+      if (error instanceof ClientApiError && (error.status === 410 || error.status === 409 && error.message.includes('考试会话已结束'))) return;
+      throw error;
+    }
+  }, [apiBase, sessionId, sessionToken]);
+
+  const reportAlert = useCallback(async (signal: Parameters<MobileAlertDelivery['record']>[0], message: string) => {
+    if (publicTest || !sessionId || !sessionToken || captureOwnedElsewhereRef.current) return 'unavailable';
+    const id = alertDelivery.record(signal, message);
+    if (!id) return 'duplicate';
+    if (!navigator.onLine) return 'queued';
+    return await alertDelivery.send(id, deliverAlert) ? 'sent' : 'queued';
+  }, [publicTest, sessionId, sessionToken, alertDelivery, deliverAlert]);
 
   useEffect(() => {
-    if (step !== 'monitor' || !sessionId || !sessionToken) return;
-    const timer = window.setInterval(() => {
-      for (const [key, event] of pendingAlertReportsRef.current) {
-        if (!key.startsWith(`${sessionId}:`)) continue;
-        const type = key.slice(sessionId.length + 1);
-        if (type === 'SCREEN_SWITCH' || type === 'MOBILE_CAMERA_LOST') void reportAlert(type, event.message);
-      }
-    }, 5_000);
-    return () => window.clearInterval(timer);
-  }, [reportAlert, sessionId, sessionToken, step]);
+    if (step !== 'monitor' || !sessionId || !sessionToken || publicTest) return;
+    const flush = (resumed = false) => {
+      if (navigator.onLine && !captureOwnedElsewhereRef.current) void alertDelivery.flush(deliverAlert, resumed);
+    };
+    const online = () => flush(true);
+    const timer = window.setInterval(flush, 15_000);
+    window.addEventListener('online', online);
+    return () => { window.clearInterval(timer); window.removeEventListener('online', online); };
+  }, [alertDelivery, deliverAlert, sessionId, sessionToken, step, publicTest]);
 
   const startPublisher = useCallback(async () => {
     if (joiningPairRef.current || testDisconnectingRef.current || !secondCameraRequired || !sessionId || !sessionToken || sessionFinished || captureMode || publisherStartingRef.current || publisherRef.current) return;
@@ -1209,7 +1206,7 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
         track.addEventListener('ended', () => {
           if (generation !== publishGenerationRef.current) return;
           setStreamState('failed');
-          void reportAlert('MOBILE_CAMERA_LOST', '浏览器第二机位摄像头轨道已停止');
+          void reportAlert('camera', '浏览器第二机位摄像头轨道已停止');
         });
       });
       if (previewRef.current) {
@@ -1262,7 +1259,7 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
       }
       setCaptureIssue(reason);
       setMessage(reason);
-      void reportAlert('MOBILE_CAMERA_LOST', `浏览器第二机位采集或 WHIP 推流异常：${reason}`);
+      void reportAlert('camera', `浏览器第二机位采集或 WHIP 推流异常：${reason}`);
     } finally {
       if (generation === publishGenerationRef.current) publisherStartingRef.current = false;
     }
@@ -1306,6 +1303,8 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
         })
       }), signal, 10_000);
       if (signal.aborted || generation !== connectionGenerationRef.current || joiningPairRef.current || testDisconnectingRef.current) return;
+      alertDelivery.observe('camera', streamState === 'connected');
+      alertDelivery.observe('connection', true);
       heartbeatFailuresRef.current = 0;
       if (result.miniProgramSessionToken && result.miniProgramSessionToken !== sessionToken) {
         localStorage.setItem(STORAGE.sessionToken, result.miniProgramSessionToken);
@@ -1337,11 +1336,12 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
       }
       const reason = cause instanceof Error ? cause.message : '心跳上报失败';
       heartbeatFailuresRef.current = Math.min(heartbeatFailuresRef.current + 1, 3);
-      void reportAlert('MOBILE_CAMERA_LOST', '第二机位网络连接中断');
+      alertDelivery.observe('camera', false);
+      if (secondCameraRequired) void reportAlert('connection', '第二机位网络连接中断');
       setConnectionLost(true);
       setMessage(/令牌/.test(reason) ? '会话已失效，请重新登录' : '网络连接中断，正在自动重连…');
     }
-  }, [apiBase, clearSession, deviceId, secondCameraRequired, sessionId, sessionToken, stopPublisher, streamState, reportAlert]);
+  }, [apiBase, clearSession, deviceId, secondCameraRequired, sessionId, sessionToken, stopPublisher, streamState, reportAlert, alertDelivery]);
 
   useEffect(() => {
     // Keep the authenticated phone connected when its camera is optional so
@@ -1383,7 +1383,7 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
   useEffect(() => {
     if (step !== 'monitor' || !secondCameraRequired || sessionFinished) return;
     const onVisibility = () => {
-      if (document.visibilityState === 'hidden') void reportAlert('SCREEN_SWITCH', '浏览器客户网页切到后台或离开第二机位监考页面');
+      if (document.visibilityState === 'hidden') void reportAlert('switch', '浏览器客户网页切到后台或离开第二机位监考页面');
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
@@ -1642,7 +1642,10 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
             {streamState === 'failed' || streamState === 'idle' ? <button type="button" onClick={() => void retryPublisher()} disabled={session?.status === 'FINISHED'}><RefreshCw /><span>{capturePermissionBlocked ? '重新获取摄像头权限' : '重新推流'}</span></button> : null}
             <button className="reconnect-control" type="button" onClick={() => void openReconnectScanner()} disabled={busy === 'reconnect' || session?.status === 'FINISHED'}><QrCode /><span>{busy === 'reconnect' ? '正在重连' : '断网重连'}</span></button>
             {!publicTest ? (!recordingVoice ? <button type="button" onClick={() => void startVoiceReply()} disabled={session?.status === 'FINISHED'}><Mic /><span>语音回复</span></button> : <button className="recording-control" type="button" onClick={() => voiceRecorderRef.current?.stop()}><CircleStop /><span>停止并发送</span></button>) : null}
-            <button type="button" onClick={() => { void reportAlert('MOBILE_CAMERA_LOST', '考生手动上报浏览器第二机位摄像头异常'); setMessage('摄像头异常已上报管理员'); }} disabled={session?.status === 'FINISHED'}><AlertTriangle /><span>异常上报</span></button>
+            <button type="button" onClick={async () => {
+              const result = await reportAlert('manual', '考生手动上报浏览器第二机位摄像头异常');
+              setMessage({ sent: '摄像头异常已上报管理员', queued: '摄像头异常已加入重试队列', duplicate: '近期已记录此次手动上报', unavailable: '当前页面不能上报异常' }[result]);
+            }} disabled={session?.status === 'FINISHED'}><AlertTriangle /><span>异常上报</span></button>
           </footer>
           <div className="monitor-message" role={!sessionFinished && captureIssue ? 'alert' : undefined}>{!sessionFinished && captureIssue || message}</div>
           {session?.status === 'WAITING_REVIEW' ? <button className="cancel-login" type="button" onClick={() => void cancelLogin()} disabled={busy === 'cancel'}>{busy === 'cancel' ? '正在取消…' : '取消登录请求'}</button> : null}

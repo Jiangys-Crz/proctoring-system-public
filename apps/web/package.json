@@ -23,7 +23,7 @@
     "test:novajudge:web": "tsx tests/novajudge-web-integration.ts",
     "test:novajudge:desktop": "tsx tests/novajudge-desktop-integration.ts",
     "test:exams": "tsx --test tests/exam-settings.test.ts",
-    "test:performance": "tsx --test tests/setting-cache.test.ts tests/media-performance.test.ts tests/submission-performance.test.ts tests/session-health.test.ts tests/pairing-create.test.ts tests/media-read-access.test.ts tests/evidence-index.test.ts tests/recording-catalog-performance.test.ts tests/session-write.test.ts tests/monitor-state-data.test.ts",
+    "test:performance": "tsx --test tests/setting-cache.test.ts tests/media-performance.test.ts tests/submission-performance.test.ts tests/session-health.test.ts tests/pairing-create.test.ts tests/media-read-access.test.ts tests/evidence-index.test.ts tests/recording-catalog-performance.test.ts tests/session-write.test.ts tests/monitor-state-data.test.ts tests/recording-incident-batch.test.ts tests/qa-event-hub.test.ts tests/contest-live-scoring.test.ts tests/admin-isolation.test.ts tests/alert-acknowledgement.test.ts tests/exam-paper-render.test.ts tests/external-board-scheduler.test.ts",
     "test:performance:login": "tsx tests/login-concurrency-integration.ts",
     "test:performance:health": "tsx tests/session-health-performance-integration.ts",
     "test:performance:materials": "tsx tests/material-upload-load-integration.ts",

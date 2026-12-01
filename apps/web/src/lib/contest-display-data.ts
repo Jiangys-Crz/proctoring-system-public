@@ -2,7 +2,7 @@ import { AuthError } from './auth';
 import { isContestDisplayChartScene, type ContestDisplayControlState, type ContestDisplayResponse, type ContestDisplaySettings } from './contest-display-contract';
 import { readContestDisplayConfig, type ContestDisplayViewer } from './contest-display-config';
 import { availableContestDisplayHistory, buildContestDisplayHistory, contestFirstSolution } from './contest-display-history';
-import { contestLiveOrganizationLogos } from './contest-live-branding';
+import { broadcastRosterTeam, contestLiveOrganizationLogos, rosterOrganizationKey } from './contest-live-branding';
 import { contestLivePhotoAccountHash } from './contest-live-broadcast';
 import { contestLiveSourceUnchanged, readContestLiveData } from './contest-live-data';
 import { signContestDisplayHistoryLogo } from './contest-live-media-token';
@@ -44,14 +44,14 @@ export async function readContestDisplayContent(examId: string, config: Config) 
   const firstSolutionHistory = firstSolution ? { current: contestFirstSolution(data), past: past.flatMap(item => {
     const first = contestFirstSolution(item.data);
     const team = item.data.teams.find(team => team.id === first?.teamId);
-    return first && team ? [{ archiveId: item.contest.id, contestLabel: item.contest.name, teamName: team.name, organization: team.organization, seconds: first.seconds }] : [];
+    return first && team ? [{ archiveId: item.contest.id, contestLabel: item.contest.name, teamName: team.name, organization: team.organization, organizationUniversity: team.organizationUniversity, seconds: first.seconds }] : [];
   }) } : undefined;
   if (!fullTimeline && (historicalChart || firstSolution)) {
     const byTeam = new Map(timelineTeams.map(id => [id, [] as typeof data.timeline]));
     for (const run of data.timeline) byTeam.get(run.teamId)?.push(run);
     data.timeline = [...byTeam.values()].flatMap(runs => runs.slice(-500));
   }
-  const logos = await contestLiveOrganizationLogos([...data.teams.map(team => team.organization), ...(firstSolutionHistory?.past ?? []).map(item => item.organization)]);
+  const logos = await contestLiveOrganizationLogos([...data.teams, ...(firstSolutionHistory?.past ?? [])]);
   return { data, charts, firstSolutionHistory, logos, photos: new Map(photoRecords.map(photo => [photo.accountHash, photo])),
     rosterRevision: live.sourceRevision,
     archives: past.map(({ contest, rosterRevision, configRevision }) => ({ id: contest.id, rosterRevision, configRevision })),
@@ -105,9 +105,9 @@ export function contestDisplayResponse(config: Config, content: Content, viewer:
     ...(charts && { charts }),
     ...(firstSolutionHistory && { firstSolutionHistory: {
       current: firstSolutionHistory.current,
-      past: firstSolutionHistory.past.map(({ organization, archiveId, ...result }) => {
+      past: firstSolutionHistory.past.map(({ organization, organizationUniversity, archiveId, ...result }) => {
         const school = normalizeReactionOrganizationName(organization);
-        const logo = logos.get(school);
+        const logo = logos.get(rosterOrganizationKey({ organization, organizationUniversity }));
         return { ...result, logoUrl: logo ? assetUrl('history-logo', logo.id, { school, archive: archiveId,
           grant: signContestDisplayHistoryLogo(data.exam.id, archiveId, config.revision, school, logo.id) }) : null };
       }),
@@ -118,10 +118,10 @@ export function contestDisplayResponse(config: Config, content: Content, viewer:
       sourceError: viewer.manage ? data.sourceError : data.sourceError ? '赛事数据同步暂时中断' : null,
       teams: data.teams.map(team => {
         const school = normalizeReactionOrganizationName(team.organization);
-        const logo = logos.get(school);
+        const logo = logos.get(rosterOrganizationKey(team));
         const photo = team.accounts.map(account => photos.get(contestLivePhotoAccountHash(account))).find(Boolean);
         return {
-          ...team,
+          ...broadcastRosterTeam(team),
           ...(viewer.manage ? {} : { account: '', accounts: [], candidateIds: [] }),
           organizationLogoUrl: logo ? assetUrl('logo', logo.id, { school }) : null,
           photoUrl: photo ? assetUrl('photo', photo.id, { team: team.id, v: String(+photo.updatedAt) }) : null,

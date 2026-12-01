@@ -2,14 +2,18 @@ import { z, type ZodSchema } from 'zod';
 import { parseBody, RequestParseError } from './http';
 import { boundedUploadForm, UploadSecurityError } from './upload-security';
 import { AUTHORING_REQUEST_MAX_BYTES } from './problem-authoring-images';
+import { AUTHORING_LIMITS } from './problem-authoring';
 import { isProblemConfigFile, MAX_PROBLEM_CONFIG_BYTES, safeProblemFileName } from './native-problem-config';
 import { MAX_PROBLEM_BYTES, MAX_PROBLEM_FILE_BYTES, readTestdataArchive, type ProblemFile } from './native-problem-package';
 
 const scopedFile = z.object({ scope: z.enum(['public', 'testdata']), name: z.string().min(1).max(255) });
+const caseText = z.string().max(AUTHORING_LIMITS.testText)
+  .refine(value => Buffer.byteLength(value) <= AUTHORING_LIMITS.testText, '单个测评数据文本不能超过 1 MiB');
 export const JudgeAuthoringSchema = z.object({
   configYaml: z.string().max(MAX_PROBLEM_CONFIG_BYTES).optional(),
   removeFiles: z.array(scopedFile).max(1500).optional(),
   renameFiles: z.array(scopedFile.extend({ newName: z.string().min(1).max(255) })).max(1500).optional(),
+  manualCases: z.array(z.object({ input: caseText, output: caseText })).max(AUTHORING_LIMITS.items).optional(),
 }).optional();
 export type JudgeAuthoringChanges = NonNullable<z.infer<typeof JudgeAuthoringSchema>>;
 

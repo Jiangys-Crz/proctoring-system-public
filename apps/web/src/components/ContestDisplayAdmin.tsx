@@ -5,6 +5,8 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'rea
 import { ArrowDown, ArrowLeft, ArrowUp, Clipboard, ExternalLink, LoaderCircle, LockOpen, Maximize, Monitor, Play, Radio, RefreshCw, RotateCcw, Square, Unlink } from 'lucide-react';
 import { contestDisplayChartScenes, contestDisplayScenes, contestDisplayTransitions, isContestDisplayChartScene, type ContestDisplayPresentationAssets, type ContestDisplayResponse, type ContestDisplaySavedPlan, type ContestDisplayScene, type ContestDisplaySceneProperties, type ContestDisplaySettings, type ContestDisplayStepOptions, type ContestDisplayTransition } from '@/lib/contest-display-contract';
 import { api } from './api';
+import { startVisiblePolling } from './monitor-polling';
+import { readContestAdminSnapshot } from './contest-admin-snapshot';
 import styles from './ContestDisplayAdmin.module.css';
 
 const sourceLabels = { local: '本机 XCPC', hydro: 'HydroOJ 浏览器', nova: 'NovaJudge' };
@@ -365,34 +367,33 @@ export function ContestDisplayAdmin({ examId, examName, historyOptions = [] }: {
   const locked = useRef(false);
 
   useEffect(() => {
-    const controller = new AbortController();
-    let requestRunning = false;
-    async function refresh() {
-      if (locked.current || requestRunning || document.hidden) return;
-      requestRunning = true;
+    let validator: string | null = null;
+    const poller = startVisiblePolling(async signal => {
+      if (locked.current) return;
       const version = requestClock.current;
       try {
-        const response = await api<ContestDisplayResponse>(endpoint, { signal: controller.signal, cache: 'no-store' });
-        if (!controller.signal.aborted && version === requestClock.current) {
-          setData(response);
-          setSnapshotRevision(response.revision);
-          setLoadError('');
-          if (!response.keyActive) setPlaybackUrl('');
+        const snapshot = await readContestAdminSnapshot<ContestDisplayResponse>(endpoint + '?view=control', validator, signal);
+        if (signal.aborted || version !== requestClock.current) return;
+        setLoadError('');
+        if (!snapshot.changed) {
+          const serverTime = Number(snapshot.headers.get('x-contest-server-time'));
+          // The freeze action becomes available when the server crosses its scheduled time.
+          setData(current => {
+            if (!current?.settings.freeze.at) return current;
+            const freeze = Date.parse(current.settings.freeze.at);
+            return current.serverTime < freeze && serverTime >= freeze ? { ...current, serverTime } : current;
+          });
+          return;
         }
+        validator = snapshot.etag;
+        setData(snapshot.data);
+        setSnapshotRevision(snapshot.data.revision);
+        if (!snapshot.data.keyActive) setPlaybackUrl('');
       } catch (reason) {
-        if (!controller.signal.aborted && version === requestClock.current) setLoadError(reason instanceof Error ? reason.message : '无法读取 XCPC 大屏配置');
-      } finally {
-        requestRunning = false;
+        if (!signal.aborted && version === requestClock.current) setLoadError(reason instanceof Error ? reason.message : '无法读取 XCPC 大屏配置');
       }
-    }
-    void refresh();
-    const timer = setInterval(() => void refresh(), 5000);
-    document.addEventListener('visibilitychange', refresh);
-    return () => {
-      controller.abort();
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', refresh);
-    };
+    }, 5000);
+    return poller.stop;
   }, [endpoint, reload]);
 
   async function perform(action: () => Promise<void>, message = '') {

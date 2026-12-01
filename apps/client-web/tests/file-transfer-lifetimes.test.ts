@@ -43,8 +43,18 @@ test('contest image requests are bounded and releasing a queued image prevents i
 
 test('a failed second login upload reuses the grant and successful photo, and duplicate submits do not start another transfer', async () => {
   const component = readFileSync(new URL('../src/components/CandidateApp.tsx', import.meta.url), 'utf8');
-  const code = component.slice(component.indexOf('function uploadPath('), component.indexOf('function useObjectUrl('))
-    + component.slice(component.indexOf('  async function submitLoginRequest()'), component.indexOf('  const reportAlert ='));
+  const source = ts.createSourceFile('CandidateApp.tsx', component, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const functions = new Map<string, string>();
+  function collect(node: ts.Node) {
+    if (ts.isFunctionDeclaration(node) && node.name && ['uploadPath', 'submitLoginRequest'].includes(node.name.text)) {
+      functions.set(node.name.text, node.getText(source));
+      return;
+    }
+    ts.forEachChild(node, collect);
+  }
+  collect(source);
+  assert.equal(functions.size, 2);
+  const code = [...functions.values()].join('\n');
   const uploads: string[] = [];
   const messages: string[] = [];
   let grants = 0, submits = 0, releaseVideo!: () => void;

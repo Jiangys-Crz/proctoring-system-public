@@ -24,6 +24,16 @@ export async function setRoomLoginIpPolicy(db: Db, examId: string, roomId: strin
     create: { key: key(examId, roomId), value }, update: { value } });
 }
 
+export async function setAllRoomLoginIpPolicies(db: Pick<Prisma.TransactionClient, '$executeRaw'>, examId: string, enabled: boolean) {
+  const value = JSON.stringify({ enabled });
+  await db.$executeRaw`
+    INSERT INTO SystemSetting (\`key\`, value, createdAt, updatedAt)
+    SELECT CONCAT(${roomIpKeyPrefix}, r.examId, ':', r.id), CAST(${value} AS JSON), UTC_TIMESTAMP(3), UTC_TIMESTAMP(3)
+    FROM ExamRoom r WHERE r.examId = ${examId} ORDER BY r.id
+    ON DUPLICATE KEY UPDATE value = CAST(${value} AS JSON), updatedAt = UTC_TIMESTAMP(3)
+  `;
+}
+
 export async function examRoomLoginIpPolicies(examId: string, db: Db = prisma) {
   const [exam, rooms] = await Promise.all([
     db.exam.findUnique({ where: { id: examId }, select: { id: true, ipLoginRestrictionEnabled: true } }),

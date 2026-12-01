@@ -6,6 +6,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ExternalLink, Eye, EyeOff, LoaderCircle, Menu, RefreshCw, Unlink } from 'lucide-react';
 import type { ContestLiveResponse, ContestLiveSettingsPatch } from '@/lib/contest-live-settings';
 import { api } from './api';
+import { startVisiblePolling } from './monitor-polling';
+import { readContestAdminSnapshot } from './contest-admin-snapshot';
 import { AnalyticsPanel, LiveSettings, MediaPanel, ScenePresets, ScoreboardPanel, SourceStatus, SpotlightPanel, TeamViewPanel, TickerPanel, TitlesPanel, WidgetControls, sourceLabels } from './ContestLivePanels';
 import { ContestLiveFloatingPreview } from './ContestLiveFloatingPreview';
 import styles from './ContestLiveAdmin.module.css';
@@ -40,6 +42,7 @@ export function ContestLiveAdmin({ examId, examName }: { examId: string; examNam
   const [history, setHistory] = useState<RefreshResult[]>([]);
   const busyRef = useRef(false);
   const requestRevision = useRef(0);
+  const pollUrl = tab === 'log' ? endpoint : endpoint + '?view=control';
   const hasFreeze = Boolean(data?.settings.freeze.at);
   const liveUnavailable = busy || !hasFreeze;
 
@@ -49,9 +52,8 @@ export function ContestLiveAdmin({ examId, examName }: { examId: string; examNam
   }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    let pending = false;
-
+    let validated: { revision: number; etag: string | null } | undefined;
+    let sourceError = '';
     function record(error: string) {
       setHistory(previous => {
         if (previous[0]?.error === error) return previous;
@@ -59,34 +61,30 @@ export function ContestLiveAdmin({ examId, examName }: { examId: string; examNam
       });
     }
 
-    async function load() {
-      if (pending || busyRef.current || document.hidden) return;
-      pending = true;
+    const poller = startVisiblePolling(async signal => {
+      if (busyRef.current) return;
       const revision = requestRevision.current;
       try {
-        const response = await api<ContestLiveResponse>(endpoint, { cache: 'no-store', signal: controller.signal });
-        if (controller.signal.aborted || revision !== requestRevision.current) return;
-        applyResponse(response);
-        record(response.contest.sourceError || '');
+        const validator = validated?.revision === revision ? validated.etag : null;
+        const snapshot = await readContestAdminSnapshot<ContestLiveResponse>(pollUrl, validator, signal);
+        if (signal.aborted || revision !== requestRevision.current) return;
+        if (snapshot.changed) {
+          validated = { revision, etag: snapshot.etag };
+          sourceError = snapshot.data.contest.sourceError || '';
+          applyResponse(snapshot.data);
+        } else {
+          setLoadError('');
+        }
+        record(sourceError);
       } catch (error) {
-        if (controller.signal.aborted || revision !== requestRevision.current) return;
+        if (signal.aborted || revision !== requestRevision.current) return;
         const message = error instanceof Error ? error.message : '无法读取直播数据';
         setLoadError(message);
         record(message);
-      } finally {
-        pending = false;
       }
-    }
-
-    void load();
-    const timer = setInterval(() => void load(), 5000);
-    document.addEventListener('visibilitychange', load);
-    return () => {
-      controller.abort();
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', load);
-    };
-  }, [applyResponse, endpoint, reload]);
+    }, 5000);
+    return poller.stop;
+  }, [applyResponse, pollUrl, reload]);
 
   async function perform(operation: () => Promise<OperationResult>, message = '已应用到直播') {
     if (busyRef.current) return false;

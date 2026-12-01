@@ -12,8 +12,12 @@ import { POST as reportAlert } from '../src/app/api/client/alerts/route';
 
 const database = new URL(process.env.DATABASE_URL || '');
 assert.equal(database.hostname, '127.0.0.1');
-assert.equal(database.port, '33319');
-assert.equal(database.pathname, '/proctor_alerts_qa');
+if (process.env.PERFORMANCE_TEST_DATABASE_URL === database.href) {
+  assert.match(database.pathname, /^\/proctor_[a-z_]*qa(?:_[a-z_]+)?$/);
+} else {
+  assert.equal(database.port, '33319');
+  assert.equal(database.pathname, '/proctor_alerts_qa');
+}
 const prefix = `ack-${randomUUID()}`;
 let examId = '';
 const RealDate = Date;
@@ -41,6 +45,7 @@ function request(f: Fixture, body: unknown) {
   return new Request('http://localhost/api/client/qa', { method: 'POST',
     headers: { 'content-type': 'application/json', 'x-proctor-session-token': f.token }, body: JSON.stringify(body) });
 }
+const physicalUsbChange = () => ({ peripheralEvents: [{ id: randomUUID(), action: 'INSERT', deviceId: 'USB\\VID_1234&PID_5678\\QA' }] });
 async function accepted(response: Response) {
   const data = await response.json(); assert.ok(response.ok, JSON.stringify({ status: response.status, data })); return data.data;
 }
@@ -99,11 +104,6 @@ try {
   for (const mode of ['new-alert', 'new-lock', 'old-healthy', 'new-offline'] as const) {
     const first = await fixture(`interleave-a-${mode}`);
     const second = await fixture(`interleave-b-${mode}`, first.candidateId);
-    if (mode === 'new-lock') {
-      await beat(second, { peripheralScanOk: false });
-      for (const row of await pending(second)) await acknowledgeAlert(row);
-      await prisma.clientSession.update({ where: { id: second.id }, data: { lockdown: false, lockdownReason: null, status: 'IN_EXAM' } });
-    }
     await prisma.candidate.update({ where: { id: first.candidateId }, data: {
       abnormal: mode === 'new-alert' || mode === 'new-lock', status: mode === 'new-alert' || mode === 'new-lock' ? 'ONLINE_ABNORMAL' : 'APPROVED'
     } });
@@ -127,7 +127,7 @@ try {
           return Reflect.get(target, key);
         }
       })), options)) as typeof originalTransaction;
-      held = beat(second, mode === 'new-alert' || mode === 'new-offline' ? { processes: ['race.exe'] } : mode === 'new-lock' ? { peripheralScanOk: false } : {});
+      held = beat(second, mode === 'new-alert' || mode === 'new-offline' ? { processes: ['race.exe'] } : mode === 'new-lock' ? physicalUsbChange() : {});
       await Promise.race([entered, held.then(() => { throw new Error('heartbeat completed before the test gate'); })]);
       if (mode === 'new-offline') await withSessionWrite(first.id, async tx => {
         await tx.clientSession.update({ where: { id: first.id }, data: { status: 'OFFLINE', desktopOfflineAt: new Date(now), lastDesktopSeenAt: new Date(now - 30_000) } });
@@ -138,8 +138,13 @@ try {
       release(); await held;
       assert.equal((await candidate(first)).abnormal, true, mode);
       assert.equal((await candidate(first)).status, mode === 'new-offline' ? 'OFFLINE' : 'ONLINE_ABNORMAL', mode);
-      assert.equal((await pending(first)).length, mode === 'new-lock' ? 0 : 1, mode);
-      if (mode === 'new-lock') assert.equal((await prisma.clientSession.findUniqueOrThrow({ where: { id: second.id } })).lockdown, true);
+      const alerts = await pending(first);
+      assert.equal(alerts.length, 1, mode);
+      if (mode === 'new-lock') {
+        await acknowledgeAlert(alerts[0]);
+        assert.equal((await prisma.clientSession.findUniqueOrThrow({ where: { id: second.id } })).lockdown, true);
+        assert.equal((await candidate(first)).abnormal, true, 'an active USB lock survives acknowledgement');
+      }
       if (mode === 'new-offline') {
         await beat(second, {}); // first bounded recheck sees the other offline session
         await beat(second, { networkRemotes: ['new-offline-incident.test'] });
@@ -154,7 +159,7 @@ try {
   }
 
   const locked = await fixture('locked');
-  await beat(locked, { peripheralScanOk: false });
+  await beat(locked, physicalUsbChange());
   for (const row of await pending(locked)) await acknowledgeAlert(row);
   assert.equal((await candidate(locked)).abnormal, true);
   assert.equal((await prisma.clientSession.findUniqueOrThrow({ where: { id: locked.id } })).lockdown, true);

@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 import type { ContestDisplayResponse, ContestDisplayScene } from '@/lib/contest-display-contract';
-import type { ContestLiveCell, ContestLiveProblem, ContestLiveStanding, ContestLiveSubmission } from '@/lib/contest-live-contract';
+import { broadcastOrganizationId, type ContestLiveCell, type ContestLiveProblem, type ContestLiveStanding, type ContestLiveSubmission } from '@/lib/contest-live-contract';
 import type { ContestLiveBroadcastTeam } from '@/lib/contest-live-settings';
 import { AdditionalDisplayScene } from './AdditionalDisplayScenes';
 import { DisplayChartScene, isChartDisplayScene } from './DisplayChartScenes';
@@ -737,15 +737,15 @@ function Team({ scene, data, elapsed, teams }: SceneProps & { teams: ContestLive
 }
 
 function Roster({ scene, data, now, elapsed, teams }: SceneProps & { teams: ContestLiveBroadcastTeam[] }) {
-  const schools = [...new Map(teams.filter(team => team.organization).map(team => [team.organization, team])).values()]
+  const schools = [...new Map(teams.filter(team => team.organization).map(team => [broadcastOrganizationId(team), team])).values()]
     .sort((a, b) => nameCollator.compare(a.organization, b.organization));
   if (scene === 'organizationLogo') {
     const { teamId, speed, durationSeconds } = data.settings;
     const byLogo = schools.filter(team => team.organizationLogoUrl);
-    const selectedSchool = teamId ? teams.find(team => team.id === teamId)?.organization : null;
-    const school = selectedSchool ? byLogo.find(team => team.organization === selectedSchool) : byLogo[Math.floor(elapsed * speed / (durationSeconds * 1000)) % byLogo.length];
+    const selected = teamId ? teams.find(team => team.id === teamId) : null;
+    const school = selected ? byLogo.find(team => broadcastOrganizationId(team) === broadcastOrganizationId(selected)) : byLogo[Math.floor(elapsed * speed / (durationSeconds * 1000)) % byLogo.length];
     return <Frame caption={presentationNames.organizationLogo} data={data} now={now}>
-      {school ? <div className={styles.logoFocus} key={school.organization}><School team={school} /><strong>{school.organization}</strong></div> : <Empty>No Organization Logos</Empty>}
+      {school ? <div className={styles.logoFocus} key={broadcastOrganizationId(school)}><School team={school} /><strong>{school.organization}</strong></div> : <Empty>No Organization Logos</Empty>}
     </Frame>;
   }
   const schoolMode = scene === 'organizationList';
@@ -753,7 +753,7 @@ function Roster({ scene, data, now, elapsed, teams }: SceneProps & { teams: Cont
   const page = scrollPage(aToZ, 20, elapsed, data.settings.speed, data.settings.scroll);
   return <Frame caption={presentationNames[scene]} data={data} now={now}>
     {page.rows.length ? <div className={styles.roster} key={page.page}>
-      {page.rows.map(team => <div className={styles.rosterCard} key={schoolMode ? team.organization : team.id}>
+      {page.rows.map(team => <div className={styles.rosterCard} key={schoolMode ? broadcastOrganizationId(team) : team.id}>
         <School team={team} /><div><strong>{schoolMode ? team.organization : team.name}</strong>
           {!schoolMode && team.organization && <small>{team.organization}</small>}</div>
       </div>)}

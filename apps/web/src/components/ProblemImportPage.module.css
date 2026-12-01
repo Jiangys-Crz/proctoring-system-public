@@ -1,0 +1,12 @@
+.layout { width: min(100%, 48rem); margin-inline: auto; display: grid; gap: 1rem; }
+.panel { display: grid; gap: .9rem; min-width: 0; padding: clamp(18px, 3vw, 32px); border: 1px solid var(--nova-border); border-radius: 14px; background: var(--nova-surface); }
+.panel label, .panel h2 { display: flex; align-items: center; gap: .6rem; margin: 0; font-size: 1.1rem; font-weight: 650; }
+.panel p { margin: 0; color: var(--nova-muted); }
+.panel .error { color: #a4271c; }
+.panel input { width: 100%; min-width: 0; padding: 12px; border: 1px dashed var(--nova-control-border); border-radius: 8px; }
+.panel button { justify-self: start; }
+.panel ul { padding: 0; margin: 0; list-style: none; }
+.panel li + li { border-top: 1px solid var(--nova-border); }
+.panel li a { display: flex; align-items: center; gap: .75rem; padding-block: .65rem; overflow-wrap: anywhere; }
+.panel li span { font-family: var(--nova-mono); color: var(--nova-muted); }
+.panel li svg { margin-inline-start: auto; flex: none; }

@@ -19,9 +19,15 @@ export function countFullRecordings(examId: string, candidate: Prisma.CandidateW
   return prisma.mediaSegment.count({ where: fullRecordingWhere(examId, candidate) });
 }
 
-export function fullRecordingSources(examId: string, candidate: Prisma.CandidateWhereInput, segmentId?: string) {
+export function fullRecordingFile(examId: string, candidate: Prisma.CandidateWhereInput, segmentId: string) {
+  return prisma.mediaSegment.findFirst({
+    where: fullRecordingWhere(examId, candidate, segmentId), select: { objectPath: true },
+  });
+}
+
+export function fullRecordingSources(examId: string, candidate: Prisma.CandidateWhereInput) {
   return prisma.mediaSegment.findMany({
-    where: fullRecordingWhere(examId, candidate, segmentId),
+    where: fullRecordingWhere(examId, candidate),
     orderBy: [{ candidateId: 'asc' }, { sessionId: 'asc' }, { channel: 'asc' }, { startedAt: 'asc' }, { id: 'asc' }],
     select: {
       id: true, examId: true, sessionId: true, candidateId: true, channel: true, objectPath: true, byteSize: true,

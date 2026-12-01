@@ -1,230 +1,128 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { ChevronDown, ChevronRight, Save } from 'lucide-react';
+import { useEffect, useState, type ReactNode } from 'react';
+import { ChevronRight, Save } from 'lucide-react';
+import dynamic from 'next/dynamic';
+import { sections, selectSystemSection, useSystemSection, type Section } from './system-settings-sections';
+import type { ExternalLoginSettings, StorageSettings } from '@/lib/settings';
 import { api } from './api';
-import { DesktopReleasePanel } from './DesktopReleasePanel';
 import { LiveApiKeysPanel } from './LiveApiKeysPanel';
-import { ContestEventFeedSettings } from './ContestEventFeedSettings';
-import { ReactionBrandingPanel } from './ReactionBrandingPanel';
-import { NativeJudgeNodesPanel } from './NativeJudgeNodesPanel';
+import styles from './SystemPageClient.module.css';
 
-interface ExternalLoginSettings {
-  apiBase: string;
-  appKey: string;
-}
+const panelLoading = () => <p className="muted" role="status">正在加载设置…</p>;
+const DesktopReleasePanel = dynamic(() => import('./DesktopReleasePanel').then(module => module.DesktopReleasePanel), { loading: panelLoading });
+const ContestEventFeedSettings = dynamic(() => import('./ContestEventFeedSettings').then(module => module.ContestEventFeedSettings), { loading: panelLoading });
+const ReactionBrandingPanel = dynamic(() => import('./ReactionBrandingPanel').then(module => module.ReactionBrandingPanel), { loading: panelLoading });
+const NativeJudgeNodesPanel = dynamic(() => import('./NativeJudgeNodesPanel').then(module => module.NativeJudgeNodesPanel), { loading: panelLoading });
 
+type Notice = { text: string; error?: boolean };
 
-interface StorageSettings {
-  provider: 'LOCAL' | 'S3';
-  localUploadDir: string;
-  s3: {
-    endpoint?: string;
-    region: string;
-    bucket?: string;
-    accessKeyId?: string;
-    secretAccessKey?: string;
-    forcePathStyle: boolean;
-    publicBaseUrl?: string;
-  };
-}
+function useEditableSetting<T>(endpoint: string, active: boolean) {
+  const [value, setValue] = useState<T | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const loaded = value !== null;
 
-const fallback: StorageSettings = {
-  provider: 'LOCAL',
-  localUploadDir: './uploads',
-  s3: {
-    region: 'auto',
-    forcePathStyle: true
+  useEffect(() => {
+    if (!active || loaded) return;
+    const controller = new AbortController();
+    setNotice(null);
+    void api<T>(endpoint, { cache: 'no-store', signal: controller.signal }).then(data => {
+      if (!controller.signal.aborted) setValue(data);
+    }).catch(error => {
+      if (!controller.signal.aborted) setNotice({ text: error instanceof Error ? error.message : '读取设置失败', error: true });
+    });
+    return () => controller.abort();
+  }, [endpoint, active, loaded, attempt]);
+
+  async function save() {
+    if (!value || saving) return;
+    setSaving(true);
+    setNotice(null);
+    try {
+      await api(endpoint, { method: 'PUT', body: JSON.stringify(value) });
+      setNotice({ text: '设置已保存。' });
+    } catch (error) {
+      setNotice({ text: error instanceof Error ? error.message : '保存失败', error: true });
+    } finally {
+      setSaving(false);
+    }
   }
-};
 
-const externalFallback: ExternalLoginSettings = {
-  apiBase: 'https://www.example.org/api',
-  appKey: ''
-};
+  return { value, setValue, saving, notice, save, retry: () => setAttempt(previous => previous + 1) };
+}
 
-type Panel = 'external' | 'storage' | 'desktop' | 'live' | 'event-feed' | 'branding' | 'native-judge';
+function SettingsForm({ loaded, saving, notice, save, retry, children }: {
+  loaded: boolean; saving: boolean; notice: Notice | null; save: () => Promise<void>; retry: () => void; children: ReactNode;
+}) {
+  return <form className={styles.settingsForm} onSubmit={event => { event.preventDefault(); void save(); }}>
+    {notice && <p className={styles.notice} role={notice.error ? 'alert' : 'status'}>{notice.text}</p>}
+    {loaded ? <fieldset className={styles.fields} disabled={saving}>
+      {children}
+      <div><button className="button" type="submit"><Save size={16} />{saving ? '保存中…' : '保存设置'}</button></div>
+    </fieldset> : notice?.error ? <div><button className="button secondary" type="button" onClick={retry}>重新读取</button></div>
+      : <p className="muted" role="status">正在读取设置…</p>}
+  </form>;
+}
 
 export function SystemPageClient() {
-  const [externalSettings, setExternalSettings] = useState<ExternalLoginSettings>(externalFallback);
-  const [storageSettings, setStorageSettings] = useState<StorageSettings>(fallback);
-  const [openPanel, setOpenPanel] = useState<Panel | null>(null);
-  const [message, setMessage] = useState('');
-  const [saving, setSaving] = useState('');
-  const [isError, setIsError] = useState(false);
+  const active = useSystemSection();
+  const current = sections.find(section => section.id === active);
+  const external = useEditableSetting<ExternalLoginSettings>('/api/settings/external-login', active === 'external-login');
+  const storage = useEditableSetting<StorageSettings>('/api/settings/storage', active === 'storage');
+  const auth = external.value;
+  const config = storage.value;
 
-  async function loadExternalSettings() {
-    setExternalSettings(await api<ExternalLoginSettings>('/api/settings/external-login'));
-  }
-
-  async function loadStorageSettings() {
-    setStorageSettings(await api<StorageSettings>('/api/settings/storage'));
-  }
-
-  useEffect(() => {
-    for (const load of [loadExternalSettings, loadStorageSettings]) {
-      void load().catch(error => { setIsError(true); setMessage(error instanceof Error ? error.message : '系统设置加载失败'); });
-    }
-  }, []);
-
-  useEffect(() => {
-    const openLinkedPanel = () => {
-      if (window.location.hash === '#reaction-branding') setOpenPanel('branding');
-      if (window.location.hash === '#contest-event-feed') setOpenPanel('event-feed');
-      if (window.location.hash === '#native-judge') setOpenPanel('native-judge');
-    };
-    openLinkedPanel(); window.addEventListener('hashchange', openLinkedPanel);
-    return () => window.removeEventListener('hashchange', openLinkedPanel);
-  }, []);
-
-  async function saveExternalSettings() {
-    setMessage('');
-    setIsError(false);
-    setSaving('external');
-    try {
-      await api('/api/settings/external-login', {
-        method: 'PUT',
-        body: JSON.stringify(externalSettings)
-      });
-      setMessage('已保存协会官网登录 API 设置');
-    } catch (error) {
-      setIsError(true);
-      setMessage(error instanceof Error ? error.message : '保存失败');
-    } finally {
-      setSaving('');
-    }
-  }
-
-  async function saveStorageSettings() {
-    setMessage('');
-    setIsError(false);
-    setSaving('storage');
-    try {
-      await api('/api/settings/storage', {
-        method: 'PUT',
-        body: JSON.stringify(storageSettings)
-      });
-      setMessage('已保存系统存储设置');
-    } catch (error) {
-      setIsError(true);
-      setMessage(error instanceof Error ? error.message : '保存失败');
-    } finally {
-      setSaving('');
-    }
-  }
-
-  function panelHeader(panel: Panel, title: string) {
-    const open = openPanel === panel;
-    return (
-      <button className="collapse-header" onClick={() => setOpenPanel(open ? null : panel)}>
-        {open ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
-        <span>{title}</span>
-      </button>
-    );
-  }
-
-  return (
-    <div className="grid management-page">
-      {message ? <div className="card" role={isError ? 'alert' : 'status'} style={{ color: isError ? '#b42318' : 'var(--accent-2)' }}>{message}</div> : null}
-
-      <section className="card form" id="native-judge">
-        {panelHeader('native-judge', '判题机管理')}
-        {openPanel === 'native-judge' && <NativeJudgeNodesPanel />}
-      </section>
-
-      <section className="card form">
-        {panelHeader('desktop', '客户端发布与安装包管理')}
-        {openPanel === 'desktop' && <DesktopReleasePanel />}
-      </section>
-
-      <section className="card form">
-        {panelHeader('live', '直播 API Key 管理')}
-        {openPanel === 'live' && <LiveApiKeysPanel />}
-      </section>
-
-      <section className="card form" id="contest-event-feed">
-        {panelHeader('event-feed', 'NovaJudge Event Feed 凭据')}
-        {openPanel === 'event-feed' && <ContestEventFeedSettings />}
-      </section>
-
-      <section className="card form" id="reaction-branding">
-        {panelHeader('branding', 'Reaction 组织徽章与默认徽章')}
-        {openPanel === 'branding' && <ReactionBrandingPanel />}
-      </section>
-
-      <section className="card form">
-        {panelHeader('external', '协会官网登录API管理')}
-        {openPanel === 'external' ? (
-          <>
-            <label>
-              API 基础地址
-              <input value={externalSettings.apiBase} onChange={(event) => setExternalSettings({ ...externalSettings, apiBase: event.target.value })} placeholder="https://www.example.org/api" />
-            </label>
-            <label>
-              AppKey
-              <input type="password" value={externalSettings.appKey} onChange={(event) => setExternalSettings({ ...externalSettings, appKey: event.target.value })} placeholder="请输入协会官网分配的 AppKey" />
-            </label>
-            <button className="button" onClick={() => void saveExternalSettings()} disabled={saving === 'external'}>
-              <Save size={18} />
-              {saving === 'external' ? '保存中' : '保存协会官网登录API设置'}
-            </button>
-          </>
-        ) : null}
-      </section>
-
-      <section className="card form">
-        {panelHeader('storage', '存储设置')}
-        {openPanel === 'storage' ? (
-          <>
-        <label>
-          存储模式
-          <select value={storageSettings.provider} onChange={(event) => setStorageSettings({ ...storageSettings, provider: event.target.value as 'LOCAL' | 'S3' })}>
-            <option value="LOCAL">本机 uploads</option>
-            <option value="S3">对象存储（S3 兼容）</option>
-          </select>
-        </label>
-        <label>
-          本机上传目录
-          <input value={storageSettings.localUploadDir} onChange={(event) => setStorageSettings({ ...storageSettings, localUploadDir: event.target.value })} />
-        </label>
-        <div className="grid two">
-          <label>
-            S3 Endpoint
-            <input value={storageSettings.s3.endpoint || ''} onChange={(event) => setStorageSettings({ ...storageSettings, s3: { ...storageSettings.s3, endpoint: event.target.value || undefined } })} />
-          </label>
-          <label>
-            Region
-            <input value={storageSettings.s3.region} onChange={(event) => setStorageSettings({ ...storageSettings, s3: { ...storageSettings.s3, region: event.target.value } })} />
-          </label>
-          <label>
-            Bucket
-            <input value={storageSettings.s3.bucket || ''} onChange={(event) => setStorageSettings({ ...storageSettings, s3: { ...storageSettings.s3, bucket: event.target.value || undefined } })} />
-          </label>
-          <label>
-            Public Base URL
-            <input value={storageSettings.s3.publicBaseUrl || ''} onChange={(event) => setStorageSettings({ ...storageSettings, s3: { ...storageSettings.s3, publicBaseUrl: event.target.value || undefined } })} />
-          </label>
-          <label>
-            Access Key ID
-            <input value={storageSettings.s3.accessKeyId || ''} onChange={(event) => setStorageSettings({ ...storageSettings, s3: { ...storageSettings.s3, accessKeyId: event.target.value || undefined } })} />
-          </label>
-          <label>
-            Secret Access Key
-            <input type="password" value={storageSettings.s3.secretAccessKey || ''} onChange={(event) => setStorageSettings({ ...storageSettings, s3: { ...storageSettings.s3, secretAccessKey: event.target.value || undefined } })} />
-          </label>
-        </div>
-        <label>
-          <span>
-            <input type="checkbox" role="switch" className="settings-switch" checked={storageSettings.s3.forcePathStyle} onChange={(event) => setStorageSettings({ ...storageSettings, s3: { ...storageSettings.s3, forcePathStyle: event.target.checked } })} /> 使用 Path Style
-          </span>
-        </label>
-        <button className="button" onClick={() => void saveStorageSettings()} disabled={saving === 'storage'}>
-          <Save size={18} />
-          {saving === 'storage' ? '保存中' : '保存存储设置'}
-        </button>
-          </>
-        ) : null}
+  return <div className={`management-page ${styles.page}`}>
+    <h1 className={styles.title}>系统设置</h1>
+    <div className={styles.layout}>
+      <nav className={styles.navigation} aria-label="系统设置分类">
+        {sections.map(({ id, title, icon: Icon }) => <button key={id} type="button" aria-current={active === id ? 'page' : undefined}
+          className={styles.navItem} onClick={() => selectSystemSection(id)}>
+          <Icon size={18} aria-hidden="true" /><span>{title}</span><ChevronRight size={15} aria-hidden="true" className={styles.chevron} />
+        </button>)}
+        <select aria-label="选择系统设置分类" className={styles.mobileNav} value={active ?? 'live-api-keys'} onChange={event => selectSystemSection(event.target.value as Section)}>
+          {sections.map(({ id, title }) => <option key={id} value={id}>{title}</option>)}
+        </select>
+      </nav>
+      <section key={active} id={active ?? undefined} aria-label={current?.title} aria-busy={!active} tabIndex={0} className={styles.content}>
+        {!active && <p className="muted">正在读取设置…</p>}
+        {current && active !== 'live-api-keys' && active !== 'organizations' && <h2 className={styles.panelTitle}>{current.title}</h2>}
+        {active === 'live-api-keys' && <LiveApiKeysPanel />}
+        {active === 'organizations' && <ReactionBrandingPanel />}
+        {active === 'native-judge' && <NativeJudgeNodesPanel />}
+        {active === 'desktop-releases' && <div className="form"><DesktopReleasePanel /></div>}
+        {active === 'contest-event-feed' && <ContestEventFeedSettings />}
+        {active === 'external-login' && <SettingsForm {...external} loaded={Boolean(auth)}>
+          {auth && <div className={styles.fieldGrid}>
+            <label>API 基础地址<input value={auth.apiBase} onChange={event => external.setValue({ ...auth, apiBase: event.target.value })} placeholder="https://www.example.org/api" /></label>
+            <label>AppKey<input type="password" value={auth.appKey} onChange={event => external.setValue({ ...auth, appKey: event.target.value })} placeholder="请输入协会官网分配的 AppKey" /></label>
+          </div>}
+        </SettingsForm>}
+        {active === 'storage' && <SettingsForm {...storage} loaded={Boolean(config)}>
+          {config && <>
+            <div className={styles.fieldGrid}>
+              <label>存储模式<select value={config.provider} onChange={event => storage.setValue({ ...config, provider: event.target.value as StorageSettings['provider'] })}>
+                <option value="LOCAL">本机 uploads</option><option value="S3">对象存储（S3 兼容）</option>
+              </select></label>
+              <label>本机上传目录<input value={config.localUploadDir} onChange={event => storage.setValue({ ...config, localUploadDir: event.target.value })} /></label>
+            </div>
+            <fieldset className={styles.s3}>
+              <legend>S3 对象存储</legend>
+              <div className={styles.fieldGrid}>
+                <label>S3 Endpoint<input value={config.s3.endpoint || ''} onChange={event => storage.setValue({ ...config, s3: { ...config.s3, endpoint: event.target.value || undefined } })} /></label>
+                <label>Region<input value={config.s3.region} onChange={event => storage.setValue({ ...config, s3: { ...config.s3, region: event.target.value } })} /></label>
+                <label>Bucket<input value={config.s3.bucket || ''} onChange={event => storage.setValue({ ...config, s3: { ...config.s3, bucket: event.target.value || undefined } })} /></label>
+                <label>Public Base URL<input value={config.s3.publicBaseUrl || ''} onChange={event => storage.setValue({ ...config, s3: { ...config.s3, publicBaseUrl: event.target.value || undefined } })} /></label>
+                <label>Access Key ID<input value={config.s3.accessKeyId || ''} onChange={event => storage.setValue({ ...config, s3: { ...config.s3, accessKeyId: event.target.value || undefined } })} /></label>
+                <label>Secret Access Key<input type="password" value={config.s3.secretAccessKey || ''} onChange={event => storage.setValue({ ...config, s3: { ...config.s3, secretAccessKey: event.target.value || undefined } })} /></label>
+              </div>
+              <label className={styles.switchLabel}><input type="checkbox" role="switch" className="settings-switch" checked={config.s3.forcePathStyle} onChange={event => storage.setValue({ ...config, s3: { ...config.s3, forcePathStyle: event.target.checked } })} />使用 Path Style</label>
+            </fieldset>
+          </>}
+        </SettingsForm>}
       </section>
     </div>
-  );
+  </div>;
 }

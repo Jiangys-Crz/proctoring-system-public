@@ -8,7 +8,7 @@ import { canManageExam, examManagementScope } from '@/lib/permissions';
 import { fail, ok, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 import type { Prisma, User } from '@prisma/client';
 
-async function scope(user: User, kind: 'MEDIA' | 'INSTALLER', examId?: string): Promise<Prisma.FileDeletionJobWhereInput> {
+async function scope(user: Pick<User, 'id' | 'role'>, kind: 'MEDIA' | 'INSTALLER', examId?: string): Promise<Prisma.FileDeletionJobWhereInput> {
   if (kind === 'INSTALLER' && user.role !== 'SUPER_ADMIN') throw new AuthError('需要超级管理员权限', 403);
   if (user.role === 'SUPER_ADMIN') return { kind, ...(examId ? { examId } : {}) };
   if (examId) {

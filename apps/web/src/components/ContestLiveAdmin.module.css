@@ -1,26 +1,4 @@
-.navigation {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 10px;
-}
-
-.navigation a {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 38px;
-  padding: 7px 12px;
-  border-radius: 6px;
-  color: #39495d;
-  font-weight: 600;
-  text-decoration: none;
-}
-
-.navigation a:hover { background: #f3f7fc; }
-.navigation a[aria-current] { color: #1553a3; background: #e8f1ff; }
-
+.listTitle { margin: 0; padding: 0 4px; color: var(--nova-text); font-size: 1.125rem; line-height: 1.4; }
 .header { display: flex; align-items: flex-end; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
 .header h1 { margin: 6px 0 0; font-size: clamp(1.25rem, 2.4vw, 1.85rem); }
 .back { display: inline-flex; align-items: center; gap: 6px; color: #466080; font-size: .875rem; }

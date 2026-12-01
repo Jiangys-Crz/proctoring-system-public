@@ -113,7 +113,7 @@ test('separate offline incidents preserve both queued event IDs and timestamps t
   const eventIds = h.requests.map(item => item.eventId);
   assert.equal(new Set(eventIds).size, 2);
   h.transport.online = true;
-  await h.context.flushPendingAlerts();
+  await h.context.flushPendingAlerts(true);
   assert.deepEqual(h.requests.slice(2).map(item => item.eventId), eventIds);
   assert.equal(h.saved.size, 0);
   assert.equal(h.pending.size, 0);
@@ -286,4 +286,36 @@ test('short process recoveries and missing or widely separated healthy scans nev
   await h.observe({ disallowedProcesses: [] });
   await h.observe({ disallowedProcesses: ['a.exe'] });
   assert.equal(h.requests.length, 1, 'unknown sampling breaks the recovery run');
+});
+
+test('repeated screen and connection failures report separately and rearm only after stable healthy samples', async () => {
+  const h = harness();
+  assert.equal(await h.context.reportAlert('SCREEN_CAPTURE_LOST', 5, 'screen stopped'), true);
+  assert.equal(await h.context.reportAlert('CLIENT_OFFLINE', 4, 'connection lost'), true);
+  h.clock.now += 600_000;
+  assert.equal(await h.context.reportAlert('SCREEN_CAPTURE_LOST', 5, 'same screen outage'), false);
+  assert.equal(await h.context.reportAlert('CLIENT_OFFLINE', 4, 'same network outage'), false);
+  for (let seconds = 0; seconds <= 30; seconds += 5) {
+    h.context.observeLocalCondition(h.state.deliveryConditions, 'SCREEN_CAPTURE_LOST', false, 5, h.clock.now + 1000 * seconds);
+  }
+  h.clock.now += 31_000;
+  assert.equal(await h.context.reportAlert('SCREEN_CAPTURE_LOST', 5, 'new screen outage'), true);
+  assert.equal(await h.context.reportAlert('CLIENT_OFFLINE', 4, 'network still offline'), false);
+  assert.deepEqual(h.requests.map(report => report.type), ['SCREEN_CAPTURE_LOST', 'CLIENT_OFFLINE', 'SCREEN_CAPTURE_LOST']);
+});
+
+test('expired sessions stop replaying rejected alerts; transient failures survive restart', async () => {
+  const h = harness();
+  h.transport.online = false;
+  await h.context.reportAlert('SCREEN_SWITCH', 4, 'hidden');
+  const [record] = h.saved.values();
+  assert(record.retryAt >= h.clock.now + 12000 && record.retryAt <= h.clock.now + 15000);
+  h.pending.clear();
+  await h.context.flushPendingAlerts();
+  assert.equal(h.requests.length, 1);
+  h.clock.now += 16000;
+  h.context.fetchJsonFromRenderer = async () => { throw Object.assign(new Error('session revoked'), { status: 410 }); };
+  await h.context.flushPendingAlerts();
+  assert.equal(h.saved.size, 0);
+  assert.equal(h.pending.size, 0);
 });

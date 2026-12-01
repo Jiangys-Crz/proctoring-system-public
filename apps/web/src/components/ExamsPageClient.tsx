@@ -3,8 +3,9 @@
 import { NATIVE_CONTEST_RULES, type ExamPlatform } from '@cwnupaa/proctor-shared';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
-import { ArrowRight, CalendarDays, Clock3, LoaderCircle, Plus, RefreshCw, Search, Users } from 'lucide-react';
+import { ArrowRight, CalendarDays, ChevronDown, Clock3, LoaderCircle, PencilLine, Plus, RefreshCw, Search, Users, Video } from 'lucide-react';
 import { api } from './api';
+import styles from './ExamsPageClient.module.css';
 import { compareExamStart } from '@/lib/exam-list-order';
 
 interface ExamSummary {
@@ -12,6 +13,7 @@ interface ExamSummary {
   contestRule: 'GPLT' | 'XCPC' | 'LANQIAO' | 'ACM' | 'OI' | 'IOI' | 'KS'; canManage: boolean;
   _count?: { candidates: number };
 }
+const listDate = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 const ruleLabels = { GPLT: 'GPLT', XCPC: 'XCPC', LANQIAO: 'LANQIAO', ACM: 'XCPC', OI: 'OI', IOI: 'IOI', KS: 'KS' };
 const platformLabels = { HYDRO: '本平台答题', NOVAJUDGE: 'NovaJudge', HYDRO_BROWSER: 'HydroOJ 浏览器' };
 const statusLabels = { upcoming: '未开始', ongoing: '进行中', ended: '已结束' };
@@ -37,7 +39,7 @@ export function ExamsPageClient({ role }: { role: 'ADMIN' | 'SUPER_ADMIN' }) {
   const [loading, setLoading] = useState(true);
   async function load() {
     setLoading(true); setError('');
-    try { setExams(await api<ExamSummary[]>('/api/exams')); setNow(Date.now()); }
+    try { setExams(await api<ExamSummary[]>('/api/exams?view=list')); setNow(Date.now()); }
     catch (err) { setError(err instanceof Error ? err.message : '加载失败'); }
     finally { setLoading(false); }
   }
@@ -47,11 +49,14 @@ export function ExamsPageClient({ role }: { role: 'ADMIN' | 'SUPER_ADMIN' }) {
   const visibleExams = exams.filter(exam => (!rule || ruleLabels[exam.contestRule] === rule)
     && (!platform || exam.platform === platform)
     && (!status || examStatus(exam, now) === status)
-    && exam.name.toLocaleLowerCase().includes(keyword)
+    && (exam.name.toLocaleLowerCase().includes(keyword) || exam.examCode.toLocaleLowerCase().includes(keyword))
   ).sort((a, b) => compareExamStart(a, b, now));
 
-  return <div className="grid management-page exam-publish-page">
-    <div className="card management-toolbar">
+  const filtered = Boolean(keyword || rule || platform || status);
+  function clearFilters() { setQuery(''); setRule(''); setPlatform(''); setStatus(''); }
+
+  return <div className={'management-page ' + styles.page}>
+    <div className={'card management-toolbar ' + styles.toolbar}>
       <div className="exam-list-filters">
         <select aria-label="考试赛制" value={rule} onChange={event => setRule(event.target.value)}>
           <option value="">全部赛制</option>
@@ -70,35 +75,51 @@ export function ExamsPageClient({ role }: { role: 'ADMIN' | 'SUPER_ADMIN' }) {
       </div>
       <div className="management-search">
         <Search size={17} aria-hidden="true" />
-        <input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索考试名称" aria-label="搜索考试名称" />
+        <input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索名称或考试编号" aria-label="搜索考试名称或编号" />
       </div>
       <div className="management-actions">
         <button className="button secondary" disabled={loading} onClick={() => void load()}><RefreshCw size={16} className={loading ? 'spin' : ''} />{loading ? '刷新中' : '刷新'}</button>
-        {role === 'SUPER_ADMIN' ? <Link className="button" href="/dashboard/exams/new"><Plus size={17} />添加考试</Link> : null}
+        {role === 'SUPER_ADMIN' ? <Link className="button" href="/dashboard/exams/new"><Plus size={17} />发布考试</Link> : null}
       </div>
     </div>
     {error ? <div className="exam-editor-error" role="alert">{error}</div> : null}
-    <div className="exam-publish-list">
+    <div className={styles.list} aria-label="考试列表" role="region" aria-busy={loading}>
+      <div className={styles.resultHeader}>
+        <span>{filtered ? '筛选结果' : '全部考试'}<strong>{loading && !exams.length ? '…' : visibleExams.length}</strong></span>
+        {filtered && <button type="button" onClick={clearFilters}>清除筛选</button>}
+      </div>
       {visibleExams.map(exam => {
         const currentStatus = examStatus(exam, now);
-        return <article className="exam-publish-item" key={exam.id}>
-          <Link className="exam-publish-main-link" href={`/dashboard/exams/${exam.id}`}>
-            <div className="exam-publish-content">
-              <div className="exam-list-title"><h2>{exam.name}</h2><span className="management-badge" data-status={currentStatus}>{statusLabels[currentStatus]}</span></div>
-              <div className="exam-publish-meta">
-                <span title="考试编号">#{exam.examCode}</span>
-                <span className="management-badge" data-status="info">{ruleLabels[exam.contestRule]}</span>
-                <span>{platformLabels[exam.platform]}</span>
-                <span title="开始时间"><CalendarDays size={16} /><time dateTime={exam.startAt}>{new Date(exam.startAt).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })}</time></span>
-                <span title="考试时长"><Clock3 size={16} />{durationLabel(exam.durationMinutes)}</span>
-                <span title="参与人数"><Users size={16} />{exam._count?.candidates || 0} 人</span>
-              </div>
+        const href = '/dashboard/exams/' + encodeURIComponent(exam.id);
+        return <article className={styles.row} key={exam.id}>
+          <div className={styles.identity}>
+            <div className={styles.titleLine}>
+              <h2><Link prefetch={false} href={exam.canManage ? href : href + '/status'}>{exam.name}<ArrowRight size={15} aria-hidden="true" /></Link></h2>
+              <span className="management-badge" data-status={currentStatus}>{statusLabels[currentStatus]}</span>
             </div>
-            <span className="exam-publish-open">查看详情 <ArrowRight size={17} /></span>
-          </Link>
+            <div className={styles.meta}><span>#{exam.examCode}</span><span>{ruleLabels[exam.contestRule]}</span><span>{platformLabels[exam.platform]}</span></div>
+          </div>
+          <div className={styles.timing}>
+            <time dateTime={exam.startAt} title="开始时间"><CalendarDays size={15} aria-hidden="true" />{listDate.format(new Date(exam.startAt))}</time>
+            <div className={styles.meta}><span title="考试时长"><Clock3 size={14} aria-hidden="true" />{durationLabel(exam.durationMinutes)}</span><span title="考生"><Users size={14} aria-hidden="true" />{exam._count?.candidates || 0} 人</span></div>
+          </div>
+          <div className={styles.actions}>
+            <details name="exam-list-actions">
+              <summary><Video size={15} aria-hidden="true" />考试监考<ChevronDown size={13} aria-hidden="true" /></summary>
+              <Link prefetch={false} href={href + '/status'}>考生状态</Link>
+              <Link prefetch={false} href={href + '/monitor'}>视频监考</Link>
+              <Link prefetch={false} href={href + '/login'}>登录请求</Link>
+            </details>
+            {exam.canManage && <details name="exam-list-actions">
+              <summary><PencilLine size={15} aria-hidden="true" />考试管理<ChevronDown size={13} aria-hidden="true" /></summary>
+              <Link prefetch={false} href={href + '/settings'}>编辑考试</Link>
+              <Link prefetch={false} href={href + '/settings/rooms'}>考室管理</Link>
+              <Link prefetch={false} href={href + '/settings/candidates'}>考生管理</Link>
+            </details>}
+          </div>
         </article>;
       })}
-      {!visibleExams.length ? <div className="exam-list-empty" role="status">{loading ? <><LoaderCircle className="spin" size={20} /> 正在加载考试…</> : error ? '暂时无法加载考试' : keyword || rule || platform || status ? '没有匹配的考试' : '暂无考试'}</div> : null}
+      {!visibleExams.length ? <div className="exam-list-empty" role="status">{loading ? <><LoaderCircle className="spin" size={20} /> 正在加载考试…</> : error ? '暂时无法加载考试' : filtered ? '没有匹配的考试' : '暂无考试'}</div> : null}
     </div>
   </div>;
 }

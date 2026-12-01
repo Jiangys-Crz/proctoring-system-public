@@ -16,7 +16,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     const form = await boundedUploadForm(request, REACTION_ASSET_MAX_BYTES + 16384);
     const file = form.get('file'), kind = form.get('kind');
     if (!(file instanceof File) || form.getAll('file').length !== 1) throw new UploadSecurityError('请选择一张图片');
-    if (kind === 'logo') throw new UploadSecurityError('组织徽章已统一移至系统设置，请由超级管理员维护', 410);
+    if (kind === 'logo') throw new UploadSecurityError('组织 LOGO 由协会官网同步，请在「系统设置 → 组织管理」查看', 410);
     if (kind !== 'background') throw new UploadSecurityError('此入口仅允许上传背景图片');
     const storage = await getStorageSettings();
     const asset = await storeReactionAsset(id, file, kind, { signal: request.signal, storage });

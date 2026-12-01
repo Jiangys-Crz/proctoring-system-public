@@ -1,152 +1,116 @@
-/** Real System Settings UI acceptance. Writes only uniquely named test organizations.
- * Never changes the global default. Coordinate with tests that restore full settings.
- */
+/** Acceptance test against a local instance. Synchronization reads the public association directory. */
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import sharp from 'sharp';
-import { chromium, type Page, type Response as BrowserResponse } from 'playwright-core';
+import { chromium } from 'playwright-core';
 import { prisma } from '../src/lib/db';
 import { createSessionToken } from '../src/lib/auth';
-import { deleteStoredObject } from '../src/lib/storage';
 import type { ReactionBrandingView } from '../src/lib/reaction-branding-contract';
 
 const base = (process.env.REACTION_TEST_BASE || process.env.APP_BASE_URL || 'http://localhost:4031').replace(/\/$/, '');
 const output = path.resolve(process.env.REACTION_BRANDING_UI_OUTPUT || '.local/reaction-branding-ui');
 const database = new URL(process.env.DATABASE_URL || 'mysql://invalid/invalid');
 assert(['localhost', '127.0.0.1', '[::1]'].includes(new URL(base).hostname), 'A local HTTP server is required');
-assert(['localhost', '127.0.0.1', '[::1]'].includes(database.hostname) && /reaction/i.test(database.pathname), 'A local isolated Reaction database is required');
-const prefix = 'UI徽章验收-' + randomBytes(5).toString('hex');
-const renamed = prefix + '-改名';
-const startedAt = new Date();
+assert(['localhost', '127.0.0.1', '[::1]'].includes(database.hostname) && (/reaction/i.test(database.pathname) || database.pathname === '/settingsqa'), 'A local isolated Reaction database is required');
 const endpoint = base + '/api/settings/reaction-branding';
-const logoIds = new Set<string>();
-const report: { startedAt: string; checks: { name: string; result: 'PASS' | 'FAIL'; evidence?: unknown }[]; pageErrors: string[]; cleanupErrors: string[]; defaultModified: boolean; passed?: boolean } = {
-  startedAt: startedAt.toISOString(), checks: [], pageErrors: [], cleanupErrors: [], defaultModified: false
-};
-let cookie = '', adminId = '';
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
-let page: Page | undefined;
-let originalDefault: ReactionBrandingView['defaultBadge'] | undefined;
-async function check(name: string, run: () => Promise<unknown>) {
-  try { const evidence = await run(); report.checks.push({ name, result: 'PASS', evidence }); console.log('PASS ' + name); }
-  catch (error) { report.checks.push({ name, result: 'FAIL', evidence: error instanceof Error ? error.message : 'Operation failed' }); throw error; }
-}
-function remember(value: ReactionBrandingView) {
-  for (const organization of value.organizations) if (organization.name.startsWith(prefix)) logoIds.add(organization.logoId);
-  return value;
-}
-async function read() {
-  const response = await fetch(endpoint, { headers: { cookie } }); assert.equal(response.status, 200);
-  return remember((await response.json()).data as ReactionBrandingView);
-}
-async function mutation(method: string, action: () => Promise<unknown>, expected = 200) {
-  const observed = page!.waitForResponse(response => response.url() === endpoint && response.request().method() === method);
-  await action(); const response: BrowserResponse = await observed; assert.equal(response.status(), expected);
-  const payload = await response.json();
-  if (payload.ok && payload.data?.organizations) remember(payload.data);
-  return payload;
-}
+
 try {
   await fs.mkdir(output, { recursive: true });
-  const admin = await prisma.user.findFirstOrThrow({ where: { role: 'SUPER_ADMIN', status: 'ACTIVE' } }); adminId = admin.id;
-  cookie = 'cwnupaa_proctor_session=' + createSessionToken(admin);
-  originalDefault = (await read()).defaultBadge;
-  const makeImage = (color: string) => sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512"><rect x="16" y="16" width="480" height="480" rx="80" fill="${color}"/><text x="256" y="292" text-anchor="middle" font-family="Arial" font-size="112" fill="white">TEST</text></svg>`)).png().toBuffer();
-  const first = await makeImage('#2468ad'), second = await makeImage('#a94d75');
-  browser = await chromium.launch({ executablePath: process.env.REACTION_CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
-  const context = await browser.newContext({ viewport: { width: 1440, height: 1080 } });
-  await context.addCookies([{ name: 'cwnupaa_proctor_session', value: cookie.slice(cookie.indexOf('=') + 1), url: base, httpOnly: true }]);
-  page = await context.newPage(); page.on('pageerror', error => report.pageErrors.push(error.message));
-  const panel = page.locator('#reaction-branding');
-  await check('System deep link opens the branding panel and default preview', async () => {
-    const response = await page!.goto(base + '/dashboard/system#reaction-branding'); assert.equal(response?.status(), 200);
-    await panel.getByLabel('组织名称', { exact: true }).waitFor();
-    await panel.getByAltText('当前全局默认徽章', { exact: true }).waitFor();
-    await page!.waitForFunction(() => { const image = document.querySelector('#reaction-branding img[alt="当前全局默认徽章"]') as HTMLImageElement | null; return Boolean(image?.complete && image.naturalWidth > 0); });
-    return { route: '/dashboard/system#reaction-branding', defaultReadOnly: true };
+  const admin = await prisma.user.findFirstOrThrow({ where: { role: 'SUPER_ADMIN', status: 'ACTIVE' } });
+  browser = await chromium.launch({ executablePath: process.env.REACTION_CHROME_PATH, headless: true });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1080 }, reducedMotion: 'reduce' });
+  await context.addCookies([{ name: 'cwnupaa_proctor_session', value: createSessionToken(admin), url: base, httpOnly: true }]);
+  const page = await context.newPage();
+  page.setDefaultNavigationTimeout(90_000);
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const panel = page.locator('#organizations');
+  const response = await page.goto(base + '/dashboard/system#reaction-branding', { waitUntil: 'domcontentloaded' });
+  assert.equal(response?.status(), 200);
+  await panel.getByRole('heading', { name: '组织管理', exact: true }).waitFor();
+  assert.equal(await panel.locator('input[type=file]').count(), 0);
+  assert.equal(await panel.getByRole('link', { name: '协会官网' }).getAttribute('href'), 'https://example.org');
+
+  const synchronize = panel.getByRole('button', { name: '同步组织', exact: true });
+  const [syncResponse] = await Promise.all([
+    page.waitForResponse(response => response.url() === endpoint && response.request().method() === 'POST', { timeout: 600_000 }),
+    synchronize.click(),
+  ]);
+  const syncResult = await syncResponse.json();
+  assert.equal(syncResponse.status(), 200, syncResult.message);
+  const view: ReactionBrandingView = syncResult.data;
+  assert(view.syncedAt && view.organizations.length > 0, 'The public association directory must contain an organization with a logo');
+  await panel.getByRole('status').filter({ hasText: `组织目录已同步，共 ${view.organizations.length} 个组织。` }).waitFor();
+  assert.equal(await panel.locator('time').getAttribute('datetime'), view.syncedAt);
+  const first = view.organizations[0];
+  const search = panel.getByRole('searchbox', { name: '搜索组织' });
+  await search.fill(first.name);
+  const firstLogo = panel.getByRole('img', { name: `${first.name} LOGO`, exact: true }).first();
+  await firstLogo.evaluate((image: HTMLImageElement) => image.decode());
+  assert.equal(await firstLogo.getAttribute('src'), first.previewUrl + '?size=thumbnail');
+  const cookie = 'cwnupaa_proctor_session=' + createSessionToken(admin);
+  let thumbnailBytes = 0, originalBytes = 0;
+  for (const source of new Set(view.organizations.map(item => item.previewUrl))) {
+    const fullUrl = new URL(source, base), thumbUrl = new URL(source + '?size=thumbnail', base);
+    const original = await fetch(fullUrl, { headers: { cookie } });
+    assert.equal(original.status, 200);
+    assert.equal(original.headers.get('content-type'), 'image/png');
+    originalBytes += (await original.arrayBuffer()).byteLength;
+    const resized = await fetch(thumbUrl, { headers: { cookie } });
+    assert.equal(resized.status, 200);
+    assert.equal(resized.headers.get('content-type'), 'image/webp');
+    assert.match(resized.headers.get('cache-control') || '', /private, no-cache/);
+    const bytes = Buffer.from(await resized.arrayBuffer());
+    const image = await sharp(bytes).metadata();
+    assert(image.width && image.height && Math.max(image.width, image.height) <= 128);
+    thumbnailBytes += bytes.length;
+    const etag = resized.headers.get('etag');
+    assert(etag);
+    const hit = await fetch(thumbUrl, { headers: { cookie, 'if-none-match': etag } });
+    assert.equal(hit.status, 304);
+    assert.equal((await hit.arrayBuffer()).byteLength, 0);
+    assert.equal((await fetch(thumbUrl, { headers: { 'if-none-match': etag } })).status, 401);
+  }
+  console.log(`Official organization LOGOs: ${originalBytes} original bytes, ${thumbnailBytes} preview bytes. Conditional responses were empty and required a session.`);
+  await search.fill('____no_matching_organization____');
+  await panel.getByText('没有匹配的学校或学院').waitFor();
+  await search.fill('');
+
+  await panel.getByRole('button', { name: '更改', exact: true }).click();
+  const options = await panel.getByLabel('选择默认标识').locator('option').evaluateAll(items => items.map(item => (item as HTMLOptionElement).value));
+  assert.deepEqual(new Set(options), new Set(['', ...view.organizations.map(org => org.logoId)]));
+  await panel.getByRole('button', { name: '取消', exact: true }).click();
+
+  // Simulate an inaccessible source without modifying the directory or the default.
+  const failSync = async (route: import('playwright-core').Route) => route.fulfill({
+    status: 502, contentType: 'application/json', body: JSON.stringify({ ok: false, message: '协会官网暂不可用' }),
   });
-  await check('Actual form adds organization and shows decoded badge preview', async () => {
-    await panel.getByLabel('组织名称', { exact: true }).fill(prefix);
-    await panel.getByLabel('新增组织徽章图片', { exact: true }).setInputFiles({ name: 'test-organization.png', mimeType: 'image/png', buffer: first });
-    await mutation('POST', () => panel.getByRole('button', { name: '添加组织徽章', exact: true }).click());
-    await panel.getByAltText(prefix + ' 徽章', { exact: true }).waitFor();
-    await panel.getByAltText(prefix + ' 徽章', { exact: true }).evaluate((image: HTMLImageElement) => image.decode());
-    assert(await panel.getByAltText(prefix + ' 徽章', { exact: true }).evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0));
-    const value = await read(); const entry = value.organizations.find(item => item.name === prefix); assert(entry); return { logoId: entry.logoId };
+  await page.route(endpoint, failSync);
+  await synchronize.click();
+  await panel.getByRole('alert').filter({ hasText: '协会官网暂不可用' }).waitFor();
+  await firstLogo.waitFor();
+  assert.equal(await panel.locator('time').getAttribute('datetime'), view.syncedAt);
+  await page.unroute(endpoint, failSync);
+  await page.goto(base + '/dashboard/system#organizations', { waitUntil: 'domcontentloaded' });
+  await page.reload();
+  await firstLogo.waitFor();
+
+  await panel.getByRole('img').evaluateAll(async elements => {
+    await Promise.all(elements.map(async element => {
+      const image = element as HTMLImageElement;
+      image.loading = 'eager';
+      await image.decode();
+    }));
   });
-  await check('Organization can be renamed without re-upload', async () => {
-    const old = (await read()).organizations.find(item => item.name === prefix)!;
-    await panel.getByRole('button', { name: `修改 ${prefix} 名称`, exact: true }).click();
-    await panel.getByLabel(`重命名 ${prefix}`, { exact: true }).fill(renamed);
-    await mutation('PATCH', () => panel.getByRole('button', { name: '保存名称', exact: true }).click());
-    await panel.getByAltText(renamed + ' 徽章', { exact: true }).waitFor();
-    assert.equal((await read()).organizations.find(item => item.name === renamed)?.logoId, old.logoId);
-  });
-  await check('Replacement uploads an immutable new image and updates preview', async () => {
-    const old = (await read()).organizations.find(item => item.name === renamed)!;
-    await panel.getByRole('button', { name: `替换 ${renamed} 徽章`, exact: true }).click();
-    await panel.getByLabel(`选择 ${renamed} 新徽章`, { exact: true }).setInputFiles({ name: 'replacement.png', mimeType: 'image/png', buffer: second });
-    await mutation('POST', () => panel.getByRole('button', { name: '保存替换', exact: true }).click());
-    const updated = (await read()).organizations.find(item => item.name === renamed)!; assert.notEqual(updated.logoId, old.logoId);
-    await page!.waitForFunction(({ alt, url }) => Array.from(document.images).some(image => image.alt === alt && image.getAttribute('src') === url), { alt: renamed + ' 徽章', url: updated.previewUrl });
-    await panel.getByAltText(renamed + ' 徽章', { exact: true }).evaluate((image: HTMLImageElement) => image.decode());
-    assert.equal(await panel.getByAltText(renamed + ' 徽章', { exact: true }).getAttribute('src'), updated.previewUrl);
-    return { oldLogoId: old.logoId, replacementLogoId: updated.logoId };
-  });
-  await check('Duplicate organization is rejected visibly without replacing its image', async () => {
-    const existing = (await read()).organizations.find(item => item.name === renamed)!;
-    await panel.getByLabel('组织名称', { exact: true }).fill(renamed);
-    await panel.getByLabel('新增组织徽章图片', { exact: true }).setInputFiles({ name: 'duplicate.png', mimeType: 'image/png', buffer: first });
-    await mutation('POST', () => panel.getByRole('button', { name: '添加组织徽章', exact: true }).click(), 409);
-    await panel.getByRole('alert').waitFor(); assert.equal((await read()).organizations.find(item => item.name === renamed)?.logoId, existing.logoId);
-    await panel.getByRole('button', { name: '刷新', exact: true }).click();
-    await panel.getByRole('status').filter({ hasText: '组织徽章设置已刷新' }).waitFor();
-  });
-  await check('Desktop and narrow layouts show circular badge backing without overflow', async () => {
-    await panel.screenshot({ path: path.join(output, 'system-branding.png') });
-    await page!.setViewportSize({ width: 390, height: 844 });
-    await panel.scrollIntoViewIfNeeded();
-    assert(await panel.evaluate(element => element.scrollWidth <= element.clientWidth + 2), 'Branding panel must fit narrow viewport');
-    const appearance = await panel.getByAltText(renamed + ' 徽章', { exact: true }).evaluate((image: HTMLImageElement) => ({ radius: getComputedStyle(image.parentElement!).borderRadius, loaded: image.complete && image.naturalWidth > 0 }));
-    assert.equal(appearance.radius, '50%'); assert(appearance.loaded);
-    await panel.screenshot({ path: path.join(output, 'system-branding-mobile.png') });
-    return { narrowViewport: '390x844', backingBorderRadius: appearance.radius };
-  });
-  await check('Delete removes only the selected organization mapping', async () => {
-    await panel.getByRole('button', { name: `删除 ${renamed} 徽章`, exact: true }).click();
-    await mutation('DELETE', () => panel.getByRole('button', { name: `确认删除 ${renamed} 徽章`, exact: true }).click());
-    await panel.getByAltText(renamed + ' 徽章', { exact: true }).waitFor({ state: 'detached' });
-    assert(!(await read()).organizations.some(item => item.name.startsWith(prefix)));
-  });
-  await check('Global default remains unchanged and page has no runtime errors', async () => {
-    assert.deepEqual((await read()).defaultBadge, originalDefault); assert.deepEqual(report.pageErrors, []);
-  });
-  report.passed = true;
-} catch (error) {
-  report.passed = false; process.exitCode = 1; console.error(error instanceof Error ? error.message : 'System branding UI test failed');
-  if (page) await page.locator('#reaction-branding').screenshot({ path: path.join(output, 'failure.png') }).catch(() => {});
+  await panel.screenshot({ path: path.join(output, 'system-organizations.png') });
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'Organization panel must fit narrow viewport');
+  await panel.screenshot({ path: path.join(output, 'system-organizations-mobile.png') });
+  assert.deepEqual(errors, []);
+  console.log(`Verified ${view.organizations.length} synchronized organizations, LOGO preview, directory search, default options, sync failure and mobile layout.`);
 } finally {
   await browser?.close();
-  if (cookie) {
-    try {
-      const current = await read();
-      for (const item of current.organizations.filter(value => value.name.startsWith(prefix))) {
-        const response = await fetch(endpoint, { method: 'DELETE', headers: { cookie, origin: base, 'content-type': 'application/json' }, body: JSON.stringify({ name: item.name }) });
-        assert.equal(response.status, 200, 'Test-owned organization cleanup failed');
-      }
-      const remaining = await read();
-      for (const id of logoIds) {
-        if (remaining.defaultBadge.logoId === id || remaining.organizations.some(item => item.logoId === id)) { report.cleanupErrors.push('Test logo remains referenced: ' + id); continue; }
-        const record = await prisma.reactionLogo.findUnique({ where: { id } });
-        if (!record) continue;
-        assert(record.createdById === adminId && record.createdAt >= startedAt && record.label.includes(prefix), 'Only exactly captured test-created logo IDs may be removed');
-        await prisma.reactionLogo.delete({ where: { id } }); await deleteStoredObject(record.objectPath);
-      }
-    } catch (error) { report.cleanupErrors.push(error instanceof Error ? error.message : 'Cleanup failed'); process.exitCode = 1; }
-  }
-  if (report.cleanupErrors.length) report.passed = false;
-  await fs.writeFile(path.join(output, 'report.json'), JSON.stringify(report, null, 2));
   await prisma.$disconnect();
 }

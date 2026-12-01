@@ -1,7 +1,8 @@
 'use client';
 
-import { Download, File, Pencil, Trash2, Upload } from 'lucide-react';
+import { Download, File, Pencil, Plus, Trash2, Upload } from 'lucide-react';
 import { useRef, useState } from 'react';
+import { AUTHORING_LIMITS } from '@/lib/problem-authoring';
 import styles from './ProblemCreateDialog.module.css';
 
 export type AuthoringFileScope = 'testdata' | 'public';
@@ -9,15 +10,17 @@ type FileName = { scope: AuthoringFileScope; name: string };
 export type AuthoringFile = FileName & { size: number; downloadUrl: string };
 type PendingFile = FileName & { file: globalThis.File };
 type Rename = FileName & { newName: string };
-export type AuthoringFileChanges = { added: PendingFile[]; removed: FileName[]; renamed: Rename[] };
-export const emptyAuthoringFileChanges: AuthoringFileChanges = { added: [], removed: [], renamed: [] };
+export type ManualTestCase = { input: string; output: string };
+export type AuthoringFileChanges = { added: PendingFile[]; removed: FileName[]; renamed: Rename[]; manualCases: ManualTestCase[] };
+export const emptyAuthoringFileChanges: AuthoringFileChanges = { added: [], removed: [], renamed: [], manualCases: [] };
 const identity = ({ scope, name }: FileName) => scope + ':' + name;
 const isConfig = ({ scope, name }: FileName) => scope === 'testdata' && /^config\.(?:ya?ml|ini)$/i.test(name);
 const fileSize = (bytes: number) => bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(1)} MiB`
   : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;
+const textEncoder = new TextEncoder();
 
 export function hasAuthoringFileChanges(files: AuthoringFileChanges) {
-  return Boolean(files.added.length || files.removed.length || files.renamed.length);
+  return Boolean(files.added.length || files.removed.length || files.renamed.length || files.manualCases.length);
 }
 
 export function hasTestdataZip(files: AuthoringFileChanges) {
@@ -25,9 +28,13 @@ export function hasTestdataZip(files: AuthoringFileChanges) {
 }
 
 export function authoringRequest(payload: Record<string, unknown>, changes: AuthoringFileChanges, configYaml?: string) {
-  const { added, removed, renamed } = changes;
-  const judge = configYaml !== undefined || removed.length || renamed.length
-    ? { configYaml, removeFiles: removed.length ? removed : undefined, renameFiles: renamed.length ? renamed : undefined } : undefined;
+  const { added, removed, renamed, manualCases } = changes;
+  const judge = configYaml !== undefined || removed.length || renamed.length || manualCases.length ? {
+    configYaml,
+    removeFiles: removed.length ? removed : undefined,
+    renameFiles: renamed.length ? renamed : undefined,
+    manualCases: manualCases.length ? manualCases : undefined,
+  } : undefined;
   const content = JSON.stringify({ ...payload, judge });
   if (!added.length) return content;
   const data = new FormData();
@@ -73,10 +80,10 @@ function asFileName({ scope, name }: FileName) {
   return { scope, name };
 }
 
-export function ProblemAuthoringFiles({ files, changes, configYaml, onChange, disabled }: {
+export function ProblemAuthoringFiles({ files, changes, configYaml, onChange, onAddManualCase, disabled }: {
   files: readonly AuthoringFile[]; changes: AuthoringFileChanges;
   configYaml?: string;
-  onChange: (changes: AuthoringFileChanges) => void; disabled?: boolean;
+  onChange: (changes: AuthoringFileChanges) => void; onAddManualCase?: () => void; disabled?: boolean;
 }) {
   const [scope, setScope] = useState<AuthoringFileScope>('testdata');
   const [selected, setSelected] = useState<string[]>([]);
@@ -120,6 +127,7 @@ export function ProblemAuthoringFiles({ files, changes, configYaml, onChange, di
     const originals = rows.flatMap(row => row.original ? [asFileName(row.original)] : []);
     const originalKeys = new Set(originals.map(identity));
     onChange({
+      ...changes,
       added: changes.added.filter(item => !keys.has(identity(item))),
       removed: [...changes.removed, ...originals],
       renamed: changes.renamed.filter(item => !originalKeys.has(identity(item))),
@@ -170,7 +178,7 @@ export function ProblemAuthoringFiles({ files, changes, configYaml, onChange, di
     finally { setDownloading(false); }
   }
 
-  return <section className={styles.manageSection} aria-label="文件管理">
+  return <section id="problem-files" tabIndex={-1} className={styles.manageSection} aria-label="文件管理">
     <div className={styles.itemHeader}><h3>文件管理</h3><div className={styles.actions}>
       {(['testdata', 'public'] as const).map(item => <button type="button" key={item}
         className={`button ${scope === item ? '' : 'secondary'}`} aria-pressed={scope === item} onClick={() => {
@@ -182,6 +190,8 @@ export function ProblemAuthoringFiles({ files, changes, configYaml, onChange, di
       <input ref={picker} type="file" multiple hidden aria-label="选择题目文件" disabled={disabled} onChange={event => {
         upload(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = '';
       }} />
+      {scope === 'testdata' && onAddManualCase ? <button type="button" className="button secondary"
+        disabled={disabled || changes.manualCases.length >= AUTHORING_LIMITS.items} onClick={onAddManualCase}><Plus size={15} />添加测试数据</button> : null}
       <button type="button" className="button secondary" disabled={disabled} onClick={() => picker.current?.click()}><Upload size={15} />上传文件</button>
       <button type="button" className="button secondary" disabled={!scoped.length || downloading} onClick={() => void download(selectedRows.length ? selectedRows : scoped)}>
         <Download size={15} />{downloading ? '正在下载…' : selectedRows.length ? '下载所选' : '下载全部'}
@@ -189,7 +199,20 @@ export function ProblemAuthoringFiles({ files, changes, configYaml, onChange, di
       <button type="button" className="button secondary" disabled={disabled || !selectedRows.some(row => !isConfig(row))}
         onClick={() => remove(selectedRows.filter(row => !isConfig(row)))}><Trash2 size={15} />删除所选</button>
     </div>
-    {scope === 'testdata' ? <p className={styles.note}>测试数据 ZIP 在保存时自动解包。包内的 config.yaml 或 config.yml 会更新评测设置。</p> : null}
+    {scope === 'testdata' ? <>
+      <p className={styles.note}>测试数据 ZIP 在保存时自动解包。包内的 config.yaml 或 config.yml 会更新评测设置。</p>
+      {changes.manualCases.length ? <div className={styles.cases}>
+        <p className={onAddManualCase ? styles.note : styles.fieldError}>
+          {onAddManualCase ? '手动添加的测试数据将在保存题目时写入。' : '手动添加的测试数据仅用于传统题，请切换回传统题或移除这些测试数据。'}
+        </p>
+        {changes.manualCases.map(({ input, output }, index) => <div className={styles.testRow} key={index}>
+          <strong>待保存测试点 {index + 1}</strong>
+          <span>输入 {fileSize(textEncoder.encode(input).length)} ／ 输出 {fileSize(textEncoder.encode(output).length)}</span>
+          <button type="button" className="icon-button" aria-label={`移除待保存测试点 ${index + 1}`} disabled={disabled}
+            onClick={() => onChange({ ...changes, manualCases: changes.manualCases.filter((_, indexToKeep) => indexToKeep !== index) })}><Trash2 size={16} /></button>
+        </div>)}
+      </div> : null}
+    </> : null}
     {error ? <p className={styles.fieldError} role="alert">{error}</p> : null}
     {scoped.length ? <div className={styles.fileTableScroll}><table className={styles.fileTable}>
       <thead><tr><th><input type="checkbox" aria-label="选择全部可管理文件" disabled={!removable.length}
@@ -214,6 +237,7 @@ export function ProblemAuthoringFiles({ files, changes, configYaml, onChange, di
             </> : null}
           </div></td></tr>;
       })}</tbody>
-    </table></div> : <p className={styles.note}>{scope === 'testdata' ? '尚无测试数据' : '尚无公开附件'}</p>}
+    </table></div> : scope === 'public' || !changes.manualCases.length
+      ? <p className={styles.note}>{scope === 'testdata' ? '尚无测试数据' : '尚无公开附件'}</p> : null}
   </section>;
 }

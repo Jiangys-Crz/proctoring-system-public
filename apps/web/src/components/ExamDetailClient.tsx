@@ -8,8 +8,13 @@ import { ExamBrowserPolicyPanel } from './ExamBrowserPolicyPanel';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
-import { usePathname, useRouter } from 'next/navigation';
-import { Check, ChevronLeft, ChevronRight, Download, FileText, LockOpen, Maximize2, Mic, Minimize2, Phone, Play, Printer, RefreshCw, Save, Search, Square, Trash2, Upload, UserPlus, X } from 'lucide-react';
+import Link from 'next/link';
+import styles from './ExamWorkspaceNavigation.module.css';
+import navStyles from './ProctorNavigation.module.css';
+import { ExamSectionMenu } from './ExamSectionMenu';
+import { examMonitorGroups, examSettingsGroups, type MonitorMenuOptions } from './exam-monitor-menu';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { ArrowLeft, Menu, Check, ChevronLeft, ChevronRight, Download, FileText, LockOpen, Maximize2, Mic, Minimize2, Phone, Play, Printer, RefreshCw, Save, Search, Square, Trash2, Upload, UserPlus, X } from 'lucide-react';
 import { api } from './api';
 import { playProctorWebRtcVideo, type ProctorWebRtcStatus } from '../../public/live-webrtc.js';
 import { ExamLoginRestrictionsPanel } from './ExamLoginRestrictionsPanel';
@@ -19,7 +24,7 @@ import { MarkdownContent } from './MarkdownComposer';
 import { ExamScreenControlPanel } from './ExamScreenControlPanel';
 import { ExternalBoardSettings } from './ExternalBoardSettings';
 import { VoiceCallPanel } from './VoiceCallPanel';
-import { AlertEvidencePlayer, type AlertEvidence } from './AlertEvidencePlayer';
+import { MonitorAlertPanel, type MonitorAlert } from './MonitorAlertPanel';
 import { candidateCredentialHeaders, type parseCandidateCsv } from '@/lib/candidate-import';
 import { participationOptions, normalizeParticipationGroup, participationGroupLabel, isXcpcLeaderboard } from '@cwnupaa/proctor-shared/leaderboard';
 import { candidateImportTemplateRows, readCandidateImportFile } from '@/lib/candidate-import-file';
@@ -140,19 +145,6 @@ interface Session {
   miniProgramOfflineAt: string | null;
 }
 
-interface Alert {
-  id: string;
-  sessionId: string | null;
-  type: string;
-  severity: number;
-  message: string;
-  evidencePath: string | null;
-  evidence?: AlertEvidence;
-  acknowledgedAt: string | null;
-  createdAt: string;
-  candidate: Candidate | null;
-}
-
 interface CurrentUser {
   id: string;
   username: string | null;
@@ -214,7 +206,7 @@ interface ExamState {
   candidates: Candidate[];
   loginRequests: LoginRequest[];
   sessions: Session[];
-  alerts: Alert[];
+  alerts: MonitorAlert[];
   mediaSegments: MediaSegment[];
   liveFrames: LiveFrame[];
   liveReadySessionIds?: string[];
@@ -253,6 +245,14 @@ type CandidateDraft = {
   isTeamLeader: boolean;
   ranked: boolean;
 };
+
+function LockReason({ reason }: { reason: string }) {
+  if (reason.length <= 80 && !reason.includes('\n')) return <p className="monitor-lock-reason">{reason}</p>;
+  return <details className="monitor-lock-reason">
+    <summary>{reason.split('\n', 1)[0].slice(0, 32) || '锁定原因'}…（查看全文）</summary>
+    <p>{reason}</p>
+  </details>;
+}
 
 function displayName(candidate: Candidate) {
   return candidate.teamName || candidate.name || candidate.examNumber;
@@ -471,24 +471,6 @@ function connectionText(lastSeenAt: string | null, offlineAt: string | null, fin
   return Date.now() - new Date(lastSeenAt).getTime() > 20_000 ? '掉线' : '在线';
 }
 
-function alertTypeText(type: string) {
-  const labels: Record<string, string> = {
-    CLIENT_OFFLINE: '客户端掉线',
-    SECOND_CAMERA_OFFLINE: '第二机位掉线',
-    SCREEN_SWITCH: '切屏',
-    SCREEN_CAPTURE_LOST: '屏幕采集异常',
-    CAMERA_CAPTURE_LOST: '电脑摄像头异常',
-    MOBILE_CAMERA_LOST: '第二机位采集异常',
-    PROCESS_POLICY: '进程异常',
-    NETWORK_POLICY: '网络异常',
-    PERIPHERAL_CHANGED: 'USB 外设异常',
-    VIRTUAL_MACHINE: '虚拟机',
-    MANUAL_NOTE: '人工记录',
-    OJ_LOGIN_FAILED: '考试浏览器登录失败'
-  };
-  return labels[type] || type;
-}
-
 function splitProctorLines(value: string) {
   return value.split(/[\n,，、;；]+/).flatMap(line => /[+＋]/.test(line) ? [line.trim()] : splitLines(line)).filter(Boolean);
 }
@@ -542,6 +524,43 @@ function candidateToDraft(candidate?: Candidate): CandidateDraft {
   };
 }
 
+function VideoNavigation({ options }: { options: MonitorMenuOptions }) {
+  const [open, setOpen] = useState(false);
+  const container = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    function outside(event: PointerEvent) {
+      if (!container.current?.contains(event.target as Node)) setOpen(false);
+    }
+    document.addEventListener('pointerdown', outside);
+    return () => document.removeEventListener('pointerdown', outside);
+  }, [open]);
+
+  function dismiss() {
+    trigger.current?.focus();
+    setOpen(false);
+  }
+  return <div ref={container} className={navStyles.videoNavigation}
+    onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}
+    onKeyDown={event => {
+      if (open && event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dismiss(); }
+    }}>
+    <button type="button" ref={trigger} className="button secondary" aria-controls={open ? 'video-proctor-menu' : undefined}
+      aria-expanded={open} onClick={() => setOpen(previous => !previous)}><Menu size={16} />监考导航</button>
+    {open && <div id="video-proctor-menu" className={navStyles.videoPanel} onClick={event => {
+      if (event.target instanceof Element && event.target.closest('a[href]')) dismiss();
+    }}>
+      <Link className={styles.back} href={options.canManage ? options.base : '/dashboard/exams'}><ArrowLeft size={15} />{options.canManage ? '考试详情' : '考试列表'}</Link>
+      <ExamSectionMenu compact label="监考详情导航" groups={examMonitorGroups({
+        ...options,
+        onAlerts: options.onAlerts && (() => { dismiss(); options.onAlerts?.(); }),
+      })} />
+    </div>}
+  </div>;
+}
+
 export function ExamDetailClient({
   examId,
   canManage = false,
@@ -573,7 +592,7 @@ export function ExamDetailClient({
   const [candidateSearch, setCandidateSearch] = useState('');
   const [candidateAddMode, setCandidateAddMode] = useState<'batch' | 'single'>('batch');
   const [candidateDraft, setCandidateDraft] = useState<CandidateDraft>(candidateToDraft());
-  const [candidateEditorOpen, setCandidateEditorOpen] = useState(false);
+  const searchParams = useSearchParams();
   const [candidateDraftRoomId, setCandidateDraftRoomId] = useState('__none');
   const [candidateImportRows, setCandidateImportRows] = useState<ReturnType<typeof parseCandidateCsv>>([]);
   const [candidateImportFileName, setCandidateImportFileName] = useState('');
@@ -593,8 +612,17 @@ export function ExamDetailClient({
   const [problemBalloonColors, setProblemBalloonColors] = useState<Record<string, string | null>>({});
   const [roomImportRows, setRoomImportRows] = useState<ReturnType<typeof parseRoomRows>>([]);
   const [roomImportError, setRoomImportError] = useState('');
-  const [roomEditorOpen, setRoomEditorOpen] = useState(false);
-  const [roomImportOpen, setRoomImportOpen] = useState(false);
+  const editor = canManage && tab === 'settings' && (settingsTab === 'candidates' || settingsTab === 'rooms')
+    ? searchParams.get('editor') : null;
+  const recordId = searchParams.get('id') || '';
+  const isEditing = editor === 'edit';
+  const showEditor = editor === 'new' || isEditing || (settingsTab === 'rooms' && editor === 'import');
+  const editorKey = showEditor ? JSON.stringify([examId, settingsTab, editor, recordId]) : '';
+  const [preparedEditor, setPreparedEditor] = useState('');
+  const editorHeading = useRef<HTMLHeadingElement>(null);
+  const candidateEditorOpen = showEditor && settingsTab === 'candidates' && preparedEditor === editorKey;
+  const roomEditorOpen = showEditor && settingsTab === 'rooms' && editor !== 'import' && preparedEditor === editorKey;
+  const roomImportOpen = showEditor && settingsTab === 'rooms' && editor === 'import';
   const [roomProctorAddOpen, setRoomProctorAddOpen] = useState(false);
   const [roomCandidateAddOpen, setRoomCandidateAddOpen] = useState(false);
   const [roomProctorInput, setRoomProctorInput] = useState('');
@@ -611,9 +639,6 @@ export function ExamDetailClient({
   const legacyRule = examForm !== null && !NATIVE_CONTEST_RULES.some(rule => rule === examForm.contestRule);
   const [examFormDirty, setExamFormDirty] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
-  const [loadedAlertVideoIds, setLoadedAlertVideoIds] = useState<string[]>([]);
-  const [alertFilter, setAlertFilter] = useState<'pending' | 'all'>('pending');
-  const [expandedAlertGroups, setExpandedAlertGroups] = useState<string[]>([]);
   const statePollerRef = useRef<ReturnType<typeof createMonitorPoller> | null>(null);
   const [selectedLoginRequestIds, setSelectedLoginRequestIds] = useState<string[]>([]);
   const [selectedPrintJob, setSelectedPrintJob] = useState<PrintJob | null>(null);
@@ -633,19 +658,30 @@ export function ExamDetailClient({
   const examInProgress = Boolean(state && Number.isFinite(examStartMs) && Number.isFinite(examEndMs) && Date.now() >= examStartMs && Date.now() < examEndMs);
   const examActionTitle = examInProgress ? undefined : '不在考试时间内，不能进行此操作';
 
-  function routeTo(nextTab: DetailRoute, nextSettingsTab = settingsTab) {
-    if (nextTab === 'status') router.push(`/dashboard/exams/${examId}/status`);
-    if (nextTab === 'login') router.push(`/dashboard/exams/${examId}/login`);
-    if (nextTab === 'login-restrictions') router.push(`/dashboard/exams/${examId}/login-restrictions`);
-    if (nextTab === 'qa') router.push(`/dashboard/exams/${examId}/qa`);
-    if (nextTab === 'print') router.push(`/dashboard/exams/${examId}/print`);
-    if (nextTab === 'monitor') router.push(`/dashboard/exams/${examId}/monitor`);
-    if (nextTab === 'screen') router.push(`/dashboard/exams/${examId}/screen`);
-    if (nextTab === 'settings') router.push(`/dashboard/exams/${examId}/settings/${nextSettingsTab}`);
+  const examPath = '/dashboard/exams/' + encodeURIComponent(examId);
+
+  function routeTo(nextTab: DetailRoute) {
+    router.push(examPath + '/' + nextTab);
   }
 
-  function routeToSettings(nextSettingsTab: SettingsRoute) {
-    router.push(`/dashboard/exams/${examId}/settings/${nextSettingsTab}`);
+  function openEditor(action: 'new' | 'edit' | 'import', id?: string) {
+    if (busyAction) return;
+    const url = new URL(window.location.href);
+    url.searchParams.set('editor', action);
+    if (id) url.searchParams.set('id', id);
+    else url.searchParams.delete('id');
+    window.history.pushState({ examRosterEditor: true }, '', url);
+  }
+
+  function closeEditor() {
+    const url = new URL(window.location.href);
+    if (url.pathname !== pathname || url.searchParams.get('editor') !== editor || (url.searchParams.get('id') || '') !== recordId) return;
+    if (window.history.state?.examRosterEditor) window.history.back();
+    else {
+      url.searchParams.delete('editor');
+      url.searchParams.delete('id');
+      window.history.replaceState(null, '', url);
+    }
   }
 
   async function readState(signal: AbortSignal) {
@@ -919,14 +955,7 @@ export function ExamDetailClient({
   }, [tab, monitorPage, selectedCandidateId]);
 
   const unreadAlerts = useMemo(() => state?.alerts.filter((alert) => !alert.acknowledgedAt) || [], [state]);
-  const handledAlerts = useMemo(() => state?.alerts.filter((alert) => alert.acknowledgedAt) || [], [state]);
-  const panelAlerts = useMemo(
-    () => (alertFilter === 'pending' ? unreadAlerts : [...unreadAlerts, ...handledAlerts]),
-    [alertFilter, unreadAlerts, handledAlerts]
-  );
   const unreadAlertGroups = useMemo(() => groupMonitorAlerts(unreadAlerts), [unreadAlerts]);
-  const panelAlertGroups = useMemo(() => groupMonitorAlerts(panelAlerts).sort((a, b) => Number(Boolean(a.alerts[0].acknowledgedAt)) - Number(Boolean(b.alerts[0].acknowledgedAt))), [panelAlerts]);
-  const alertVideoSource = (alert: Alert) => alert.evidence?.segments[0]?.objectPath || alert.evidencePath || '';
   const activeCheatingByCandidate = useMemo(() => {
     const map = new Map<string, CheatingRecord>();
     state?.cheatingRecords.forEach((record) => {
@@ -967,55 +996,51 @@ export function ExamDetailClient({
       });
   }, [roomCandidateSearch, roomCandidates, state]);
 
-  function editCandidate(candidate?: Candidate) {
-    setError('');
-    setCandidateAddMode(candidate ? 'single' : 'batch');
-    setCandidateDraft(candidateToDraft(candidate));
-    setCandidateDraftRoomId(candidate ? state?.rooms.find((room) => room.candidates.some(({ candidate: item }) => item.id === candidate.id))?.id || '__none' : '__none');
-    if (!candidate) {
-      setCandidateImportRows([]);
-      setCandidateImportFileName('');
-      setCandidateImportError('');
-    }
-    routeToSettings('candidates');
-    setCandidateEditorOpen(true);
-  }
-
   function toggleCandidateSelection(candidateId: string) {
     setSelectedCandidateIds((current) => (current.includes(candidateId) ? current.filter((id) => id !== candidateId) : [...current, candidateId]));
   }
 
-  function editRoom(room: Room) {
-    setSelectedSettingsRoomId(room.id);
-    setRoomName(room.name);
-    setRoomProctors(room.proctors.map(({ user }) => user.realName && user.numberId ? `${user.realName}+${user.numberId}` : user.numberId || '').filter(Boolean).join('\n'));
-    setRoomCandidates(room.candidates.map(({ candidate }) => candidate.examNumber).join('\n'));
-    setRoomRequireSecondCamera(room.requireSecondCamera);
-    setRoomRequireFrontCamera(room.requireFrontCamera);
-    setRoomLoginMode(room.loginMode);
-    setRoomLoginReviewMode(room.loginReviewMode);
-    setRoomCandidateSearch('');
-    setRoomProctorAddOpen(false);
-    setRoomCandidateAddOpen(false);
-    routeToSettings('rooms');
-    setRoomEditorOpen(true);
-  }
+  // Initialize once per editor visit. Background state refreshes must preserve drafts.
+  useEffect(() => {
+    if (!editorKey) { setPreparedEditor(''); return; }
+    if (!state || editorKey === preparedEditor) return;
+    setError('');
+    if (settingsTab === 'candidates') {
+      const candidate = isEditing ? state.candidates.find(item => item.id === recordId) : undefined;
+      if (isEditing && !candidate) return;
+      setCandidateAddMode(isEditing ? 'single' : 'batch');
+      setCandidateDraft(candidateToDraft(candidate));
+      setCandidateDraftRoomId(candidate ? state.rooms.find(room => room.candidates.some(item => item.candidate.id === recordId))?.id || '__none' : '__none');
+      setCandidateImportRows([]);
+      setCandidateImportFileName('');
+      setCandidateImportError('');
+      setCandidateImportReading(false);
+    } else {
+      const room = isEditing ? state.rooms.find(item => item.id === recordId) : undefined;
+      if (isEditing && !room) return;
+      setSelectedSettingsRoomId(room?.id || '');
+      setRoomName(room?.name || '');
+      setRoomProctors(room?.proctors.map(({ user }) => user.realName && user.numberId ? `${user.realName}+${user.numberId}` : user.numberId || '').filter(Boolean).join('\n') || '');
+      setRoomCandidates(room?.candidates.map(({ candidate }) => candidate.examNumber).join('\n') || '');
+      setRoomRequireSecondCamera(room?.requireSecondCamera ?? true);
+      setRoomRequireFrontCamera(room?.requireFrontCamera ?? true);
+      setRoomLoginMode(room?.loginMode ?? 'CREDENTIALS');
+      setRoomLoginReviewMode(room?.loginReviewMode ?? 'AUTO');
+      setRoomCandidateSearch('');
+      setRoomProctorAddOpen(false);
+      setRoomCandidateAddOpen(false);
+      setRoomProctorInput('');
+      setRoomCandidateInput('');
+      setRoomCandidateInputError('');
+      setRoomImportRows([]);
+      setRoomImportError('');
+    }
+    setPreparedEditor(editorKey);
+  }, [state, editorKey, preparedEditor, settingsTab, isEditing, recordId]);
 
-  function addRoom() {
-    setSelectedSettingsRoomId('');
-    setRoomName('');
-    setRoomProctors('');
-    setRoomCandidates('');
-    setRoomRequireSecondCamera(true);
-    setRoomRequireFrontCamera(true);
-    setRoomLoginMode('CREDENTIALS');
-    setRoomLoginReviewMode('AUTO');
-    setRoomCandidateSearch('');
-    setRoomProctorAddOpen(false);
-    setRoomCandidateAddOpen(false);
-    routeToSettings('rooms');
-    setRoomEditorOpen(true);
-  }
+  useEffect(() => {
+    if (editorKey && preparedEditor === editorKey) editorHeading.current?.focus();
+  }, [editorKey, preparedEditor]);
 
   function setUniqueLines(setter: (value: string) => void, current: string, additions: string[]) {
     setter(Array.from(new Set([...(setter === setRoomProctors ? splitProctorLines(current) : splitLines(current)), ...additions])).join('\n'));
@@ -1168,7 +1193,7 @@ export function ExamDetailClient({
         // Only the explicitly reviewed snapshot is acknowledged. New alerts
         // arriving during this operation must stay pending.
         for (const alertId of alertIds) {
-          const updated = await api<Alert>(`/api/alerts/${alertId}/ack`, { method: 'POST' });
+          const updated = await api<MonitorAlert>(`/api/alerts/${alertId}/ack`, { method: 'POST' });
           setState((current) => current ? {
             ...current,
             alerts: current.alerts.map((alert) => alert.id === alertId ? { ...alert, acknowledgedAt: updated.acknowledgedAt } : alert)
@@ -1241,7 +1266,7 @@ export function ExamDetailClient({
           method: 'POST',
           body: JSON.stringify({ rows: candidateImportRows })
         });
-        setCandidateEditorOpen(false);
+        closeEditor();
         await load();
       } catch (err) {
         setCandidateImportError(err instanceof Error ? err.message : '导入失败，请重试');
@@ -1290,7 +1315,7 @@ export function ExamDetailClient({
       });
       if (candidateDraft.id) await saveCandidateRoomAssignment(candidateDraft.examNumber, previousCandidateId, previousExamNumber);
       setCandidateDraft(candidateToDraft());
-      setCandidateEditorOpen(false);
+      closeEditor();
       await load();
     });
   }
@@ -1356,7 +1381,7 @@ export function ExamDetailClient({
           candidateExamNumbers: splitLines(roomCandidates)
         })
       });
-      setRoomEditorOpen(false);
+      closeEditor();
       await load();
     });
   }
@@ -1388,7 +1413,7 @@ export function ExamDetailClient({
         method: 'POST',
         body: JSON.stringify({ rooms: roomImportRows })
       });
-      setRoomImportOpen(false);
+      closeEditor();
       setRoomImportRows([]);
       await load();
     });
@@ -1489,18 +1514,21 @@ export function ExamDetailClient({
     const input = event.currentTarget;
     const file = input.files?.[0];
     if (!file) return;
+    const current = () => input.isConnected && input.files?.[0] === file;
     setCandidateImportReading(true);
     setCandidateImportFileName(file.name);
     setCandidateImportError('');
     setCandidateImportRows([]);
     try {
       const { rows } = await readCandidateImportFile(file, state?.exam);
-      setCandidateImportRows(rows);
+      if (current()) setCandidateImportRows(rows);
     } catch (err) {
+      if (!current()) return;
+      setCandidateImportReading(false);
       input.value = '';
       setCandidateImportError(err instanceof Error ? err.message : '文件读取失败，请使用考生导入模板');
     } finally {
-      setCandidateImportReading(false);
+      if (current()) setCandidateImportReading(false);
     }
   }
 
@@ -1559,11 +1587,21 @@ export function ExamDetailClient({
     );
   }
 
+  const editorMissing = isEditing && (settingsTab === 'rooms' ? !state.rooms.some(room => room.id === recordId) : !state.candidates.some(candidate => candidate.id === recordId));
+  const editorTitle = settingsTab === 'candidates' ? (isEditing ? '修改考生信息' : '添加考生') : editor === 'import' ? '批量导入考室' : isEditing ? '修改考室' : '添加考室';
   const showBalloonColor = state.exam.contestRule === 'XCPC';
   const savingProblemSettings = busyAction === 'saveProblemScores';
   const browserRoster = isBrowserExam(state.exam.platform);
   const teamRosterImport = state.exam.contestType === 'TEAM';
   const [[candidateAccountLabel], [candidatePasswordLabel]] = candidateCredentialHeaders(state.exam.platform);
+  const monitorOptions: MonitorMenuOptions = {
+    base: examPath, canManage, current: tab, loginCount: pendingLoginRequestCount,
+    printCount: state.printJobs.filter(job => job.status === 'PENDING').length,
+    alertCount: unreadAlertGroups.length, alertsOpen: notificationsOpen, onAlerts: () => setNotificationsOpen(true),
+  };
+  const alertButton = <button type="button" className={`button ${notificationsOpen ? '' : 'secondary'}`} aria-expanded={notificationsOpen} aria-controls="exam-monitor-alerts" onClick={() => setNotificationsOpen(open => !open)}>
+    异常提醒{unreadAlertGroups.length ? <span className="nav-badge monitor-alert-count">{unreadAlertGroups.length}</span> : null}
+  </button>;
   return (
     <div className={tab === 'monitor' ? 'grid monitor-page' : 'grid'}>
       {pendingLock && !usbHandling ? (
@@ -1571,7 +1609,7 @@ export function ExamDetailClient({
           <section className="modal-panel usb-handling-modal" role="alertdialog" aria-modal="true" aria-labelledby="client-lock-title">
             <div className="modal-title"><h2 id="client-lock-title">考生电脑已锁定，请监考处理</h2></div>
             <p><strong>{displayName(pendingLock.candidate)}</strong> · 考号 {pendingLock.candidate.examNumber} · 座位 {pendingLock.candidate.seatNo || '未分配'}</p>
-            <p role="status">{pendingLock.session.lockdownReason || '客户端已锁定，等待监考解锁'}</p>
+            <LockReason reason={pendingLock.session.lockdownReason || '客户端已锁定，等待监考解锁'} />
             <p className="muted">当前有 {pendingLocks.length} 位考生等待处理。请核查原因后解锁，客户端联网后会自动恢复。</p>
             {error ? <div className="exam-editor-error" role="alert">{error}</div> : null}
             <label>解锁原因（必填）<textarea value={lockResolutionReason} onChange={event => setLockResolutionReason(event.target.value)} maxLength={480} rows={3} placeholder="请填写核查经过及解锁原因" /></label>
@@ -1600,7 +1638,7 @@ export function ExamDetailClient({
       {tab !== 'settings' && tab !== 'monitor' ? (
         <div className="exam-monitoring-layout">
           <main className="exam-monitoring-content">
-          {tab === 'login-restrictions' ? <ExamLoginRestrictionsPanel examId={examId} /> : null}
+          {tab === 'login-restrictions' ? <ExamLoginRestrictionsPanel key={examId} examId={examId} /> : null}
           {tab === 'status' || tab === 'login' ? <div className="login-request-layout">
           {tab === 'status' ?
           <section className="card grid candidate-status-panel">
@@ -1799,8 +1837,8 @@ export function ExamDetailClient({
           ) : null}
           </> : null}
         </div> : null}
-        {tab === 'qa' ? <ExamQAPanel examId={examId} canManage={canManage} /> : null}
-        {tab === 'screen' && canManage ? <ExamScreenControlPanel examId={examId} /> : null}
+        {tab === 'qa' ? <ExamQAPanel key={examId} examId={examId} canManage={canManage} /> : null}
+        {tab === 'screen' && canManage ? <ExamScreenControlPanel key={examId} examId={examId} /> : null}
         {tab === 'print' ? <section className="print-admin-page">
           <div className="print-admin-hero">
             <div><span>PRINT QUEUE</span><h2>打印审核</h2><p>统一处理所有考室提交的实体打印任务</p></div>
@@ -1825,21 +1863,10 @@ export function ExamDetailClient({
           </div> : null}
         </section> : null}
           </main>
-          <nav className="subnav exam-monitoring-subnav card" aria-label="监考详情导航">
-            <h2>监考详情</h2>
-            <button className={`button ${tab === 'status' ? '' : 'secondary'}`} onClick={() => routeTo('status')}>考生状态</button>
-            <button className={`button ${tab === 'login' ? '' : 'secondary'}`} onClick={() => routeTo('login')}>登录请求{pendingLoginRequestCount ? <span className="nav-badge">{pendingLoginRequestCount}</span> : null}</button>
-            <button className={`button ${tab === 'login-restrictions' ? '' : 'secondary'}`} onClick={() => routeTo('login-restrictions')}>登录限制</button>
-            <button className="button secondary" onClick={() => routeTo('monitor')}>视频监考</button>
-            <button type="button" className={`button ${notificationsOpen ? '' : 'secondary'}`} aria-expanded={notificationsOpen} aria-controls="exam-monitor-alerts" onClick={() => setNotificationsOpen(open => !open)}>
-              异常提醒{unreadAlertGroups.length ? <span className="nav-badge monitor-alert-count">{unreadAlertGroups.length}</span> : null}
-            </button>
-            <button className={`button ${tab === 'qa' ? '' : 'secondary'}`} onClick={() => routeTo('qa')}>赛时答疑</button>
-            {canManage ? <button className={`button ${tab === 'screen' ? '' : 'secondary'}`} onClick={() => routeTo('screen')}>屏幕控制</button> : null}
-            <button className={`button ${tab === 'print' ? '' : 'secondary'}`} onClick={() => routeTo('print')}>打印{state.printJobs.some(job => job.status === 'PENDING') ? <span className="nav-badge">{state.printJobs.filter(job => job.status === 'PENDING').length}</span> : null}</button>
-            <button className="button secondary" onClick={() => router.push(`/dashboard/exams/${examId}/proctor-records`)}>监考记录</button>
-            <button className="button secondary" onClick={() => router.push(`/dashboard/exams/${examId}/recordings`)}>历史录像</button>
-          </nav>
+          <aside className={`${navStyles.sidebar} ${styles.monitorNav}`}>
+            <Link href={canManage ? examPath : '/dashboard/exams'} className={styles.back}><ArrowLeft size={15} />{canManage ? '考试详情' : '考试列表'}</Link>
+            <ExamSectionMenu label="监考详情导航" groups={examMonitorGroups(monitorOptions)} />
+          </aside>
         </div>
       ) : null}
 
@@ -1851,6 +1878,8 @@ export function ExamDetailClient({
               <span>{new Date(state.exam.startAt).toLocaleString()} - {new Date(state.exam.endAt).toLocaleString()}</span>
             </div>
             <div className="monitor-head-actions">
+              <VideoNavigation options={monitorOptions} />
+              {alertButton}
               <div className="monitor-search" role="search" aria-label="搜索监考考生">
                 <select aria-label="搜索方式" value={monitorSearchField} onChange={event => { setMonitorSearchField(event.target.value as MonitorSearchField); setMonitorPageIndex(0); }}>
                   <option value="name">姓名</option>
@@ -1932,7 +1961,7 @@ export function ExamDetailClient({
                       <span>客户端：{desktopConnection}</span>
                       <span>第二机位：{secondCameraConnection}</span>
                     </div>
-                    {session?.lockdown ? <em>{session.lockdownReason || '已锁定'}</em> : null}
+                    {session?.lockdown ? <LockReason reason={session.lockdownReason || '已锁定'} /> : null}
                     {!startedAt && candidate.lateStartAllowedAt ? <small className="muted">已允许继续考试，可登录并确认开始</small> : missedStart ? <small className="muted">已过最晚开考时间，需监考老师允许继续考试</small> : null}
                     <div className="monitor-candidate-actions">
                       <div className="monitor-candidate-action-row">
@@ -2051,94 +2080,22 @@ export function ExamDetailClient({
         </>
       ) : null}
 
-      {notificationsOpen ? (
-        <section id="exam-monitor-alerts" className="notification-panel monitor-alert-panel" aria-label="异常提醒">
-          <div className="panel-head">
-            <div>
-              <strong>异常提醒</strong>
-              <div className="muted">
-                待处理 {unreadAlertGroups.length} 组（{unreadAlerts.length} 条记录）{handledAlerts.length ? `，已处理 ${handledAlerts.length} 条` : ''}
-                <div>最多显示 80 条，待处理优先。同一考生 15 分钟内的同类异常合并提醒，记录与录像均保留。</div>
-              </div>
-            </div>
-            <div className="alert-filter-toggle">
-              <button className={alertFilter === 'all' ? 'active' : ''} onClick={() => setAlertFilter('all')}>全部</button>
-              <button className={alertFilter === 'pending' ? 'active' : ''} onClick={() => setAlertFilter('pending')}>待处理</button>
-            </div>
-            <button className="button secondary icon-button" onClick={() => setNotificationsOpen(false)} title="关闭">
-              <X size={16} />
-            </button>
-          </div>
-          {panelAlertGroups.map((group) => (
-            <div className="monitor-alert-group" key={group.id}>
-              {group.alerts.length > 1 ? <div className="monitor-alert-group-summary">
-                <span>同类异常 {group.alerts.length} 次</span>
-                {!group.alerts[0].acknowledgedAt ? <button className="button secondary compact-button" disabled={Boolean(busyAction)} onClick={() => void ackAlerts(group.alerts.map(alert => alert.id))}>本组全部标记已处理</button> : null}
-                <button className="button secondary compact-button" aria-expanded={expandedAlertGroups.includes(group.id)} onClick={() => setExpandedAlertGroups(ids => ids.includes(group.id) ? ids.filter(id => id !== group.id) : [...ids, group.id])}>
-                  {expandedAlertGroups.includes(group.id) ? '收起重复记录' : `展开其余 ${group.alerts.length - 1} 条`}
-                </button>
-              </div> : null}
-              {(expandedAlertGroups.includes(group.id) ? group.alerts : group.alerts.slice(0, 1)).map((alert) => (
-            <article
-              key={alert.id}
-              className={`notice-item alert-notice-item ${alert.acknowledgedAt ? 'handled' : ''}`}
-              onClick={() => {
-                if (alert.candidate) focusMonitorCandidate(alert.candidate.id);
-              }}
-            >
-              <div className="alert-notice-text">
-                <strong>{alert.candidate ? `${displayName(alert.candidate)}同学` : '未绑定考生'}{alert.message || `${alert.type}异常`}</strong>
-                <div className="muted">{new Date(alert.createdAt).toLocaleString()}</div>
-                <div className="muted">类型：{alertTypeText(alert.type)} · 等级：{alert.severity}/5</div>
-                {alert.acknowledgedAt ? (
-                  <div className="muted">已处理：{new Date(alert.acknowledgedAt).toLocaleString()}</div>
-                ) : (
-                  <button className="button secondary compact-button" onClick={(event) => { event.stopPropagation(); void ackAlerts([alert.id]); }} disabled={Boolean(busyAction)}>
-                    {busyAction === `ackAlert-${alert.id}` ? '处理中' : '标记已处理'}
-                  </button>
-                )}
-              </div>
-              {alertVideoSource(alert) ? (
-                loadedAlertVideoIds.includes(alert.id) ? (
-                  <AlertEvidencePlayer
-                    key={alert.id}
-                    className="alert-notice-video"
-                    evidence={alert.evidence}
-                    fallback={alertVideoSource(alert)}
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    className="alert-video-empty alert-video-load-button"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      setLoadedAlertVideoIds((ids) => [...ids, alert.id]);
-                    }}
-                  >
-                    点击加载录像
-                  </button>
-                )
-              ) : (
-                <div className="alert-video-empty">暂无视频</div>
-              )}
-            </article>
-              ))}
-            </div>
-          ))}
-          {!panelAlerts.length ? <div className="muted">{alertFilter === 'pending' ? '暂无待处理异常提醒' : '暂无异常提醒'}</div> : null}
-        </section>
-      ) : null}
+      {notificationsOpen && !pendingLock && !usbHandling ? <MonitorAlertPanel
+        sidebar={tab === 'monitor'} alerts={state.alerts} pendingGroups={unreadAlertGroups}
+        examName={state.exam.name} busy={Boolean(busyAction)} error={error}
+        acknowledge={ackAlerts} focusCandidate={focusMonitorCandidate} onClose={() => setNotificationsOpen(false)}
+      /> : null}
 
       {tab === 'settings' && canManage ? (
-        <div className="grid exam-management-layout">
-          <nav className="subnav exam-management-subnav card" aria-label="考试管理导航">
-            <button className={`button ${settingsTab === 'problems' ? '' : 'secondary'}`} onClick={() => routeToSettings('problems')}>题目管理</button>
-            <button className={`button ${settingsTab === 'rooms' ? '' : 'secondary'}`} onClick={() => routeToSettings('rooms')}>考室管理</button>
-            <button className={`button ${settingsTab === 'candidates' ? '' : 'secondary'}`} onClick={() => routeToSettings('candidates')}>考生管理</button>
-            <button className={`button ${settingsTab === 'external-board' ? '' : 'secondary'}`} onClick={() => routeToSettings('external-board')}>外榜推送</button>
-            {isBrowserExam(state.exam.platform) ? <button className={`button ${settingsTab === 'browser-policy' ? '' : 'secondary'}`} onClick={() => routeToSettings('browser-policy')}>浏览器拦截</button> : null}
-          </nav>
-
+        <div className={showEditor ? styles.editorPage : styles.settingsLayout}>
+          {showEditor ? <header className={styles.editorHeader}>
+            <button className={styles.back} type="button" onClick={closeEditor} disabled={Boolean(busyAction)}><ArrowLeft size={16} />返回{settingsTab === 'candidates' ? '考生' : '考室'}列表</button>
+            <div><p>{state.exam.name}</p><h1 id="roster-title" ref={editorHeading} tabIndex={-1}>{editorTitle}</h1></div>
+          </header> : <aside className={navStyles.sidebar}>
+            <Link href={examPath} className={styles.back}><ArrowLeft size={15} />考试详情</Link>
+            <ExamSectionMenu label="考试管理导航" groups={examSettingsGroups({ base: examPath, current: settingsTab, browser: browserRoster })} />
+          </aside>}
+          {editorMissing && <p className={styles.editorBody} role="alert">记录已移除或无权查看。</p>}
           {settingsTab === 'browser-policy' && isBrowserExam(state.exam.platform) ? <ExamBrowserPolicyPanel key={examId} examId={examId} /> : null}
           {settingsTab === 'external-board' ? <ExternalBoardSettings key={examId} examId={examId} hydroBrowser={state.exam.platform === 'HYDRO_BROWSER'} /> : null}
 
@@ -2147,7 +2104,10 @@ export function ExamDetailClient({
             <section className="card grid exam-problem-management">
               <div className="table-toolbar">
                 <div><h2 style={{ margin: 0 }}>题目管理</h2><div className="muted">考试分数即本场题目满分。实际得分按原题得分 ÷ 原题满分 × 考试分数计算。题号最多 6 个字符。</div></div>
-                <button className="button" onClick={() => void saveProblemScores()} disabled={savingProblemSettings}><Save size={18} />{savingProblemSettings ? '保存中' : showBalloonColor ? '保存题目设置' : '保存题目分值'}</button>
+                <div className="management-actions">
+                  <Link className="button secondary" href={`/dashboard/exams/${encodeURIComponent(examId)}/settings#exam-problems`}>选择题目</Link>
+                  <button className="button" onClick={() => void saveProblemScores()} disabled={savingProblemSettings}><Save size={18} />{savingProblemSettings ? '保存中' : showBalloonColor ? '保存题目设置' : '保存题目分值'}</button>
+                </div>
               </div>
               <div className="table-scroll"><table className={`table exam-problem-score-table${showBalloonColor ? ' has-balloon-color' : ''}`}>
                 <thead><tr><th>题目编号</th><th>题目名称</th><th>原题满分</th><th>考试分数</th><th>本场满分</th>{showBalloonColor ? <th>气球颜色</th> : null}</tr></thead>
@@ -2266,14 +2226,14 @@ export function ExamDetailClient({
 
           {settingsTab === 'candidates' ? (
             <div className="grid">
-              <section className="card grid candidate-list-card" style={{ gridColumn: '1 / -1' }}>
+              {!showEditor && <section className="card grid candidate-list-card" style={{ gridColumn: '1 / -1' }}>
                 <div className="table-toolbar candidate-list-toolbar">
                   <div>
                     <h2 style={{ margin: 0 }}>考生列表</h2>
                     <div className="muted">共 {state.candidates.length} 名考生，当前显示 {filteredCandidates.length} 名，已选择 {selectedCandidateIds.length} 名</div>
                   </div>
                   <div className="candidate-list-actions">
-                    <button className="button secondary" onClick={() => editCandidate()}>
+                    <button className="button secondary" onClick={() => openEditor('new')}>
                       <UserPlus size={18} />
                       新增考生
                     </button>
@@ -2345,7 +2305,7 @@ export function ExamDetailClient({
                           <td>{candidate.ranked ? '是' : '否'}</td>
                           <td>
                             <div className="row-actions">
-                              <button className="button secondary compact-button" onClick={() => editCandidate(candidate)}>修改</button>
+                              <button className="button secondary compact-button" onClick={() => openEditor('edit', candidate.id)}>修改</button>
                               <button className="button danger compact-button" onClick={() => void deleteCandidates([candidate.id])} disabled={busyAction === 'deleteCandidates'}>{busyAction === 'deleteCandidates' ? '删除中' : '删除'}</button>
                             </div>
                           </td>
@@ -2359,17 +2319,9 @@ export function ExamDetailClient({
                     </tbody>
                   </table>
                 </div>
-              </section>
-              {candidateEditorOpen ? (
-                <div className="modal-backdrop" role="presentation" onMouseDown={() => { if (!candidateImportReading && busyAction !== 'importCandidates') setCandidateEditorOpen(false); }}>
-                  <section className="modal-panel form" onMouseDown={(event) => event.stopPropagation()}>
-                    <div className="modal-title">
-                      <h2 style={{ margin: 0 }}>{candidateDraft.id ? '修改考生信息' : '添加考生'}</h2>
-                      <button type="button" className="button secondary icon-button" disabled={candidateImportReading || busyAction === 'importCandidates'} onClick={() => setCandidateEditorOpen(false)} aria-label="关闭">
-                        <X size={18} />
-                      </button>
-                    </div>
-                    {error ? <div className="exam-editor-error" role="alert">{error}</div> : null}
+              </section>}
+              {candidateEditorOpen && !editorMissing ? (
+                  <section className={`form ${styles.editorBody}`} aria-labelledby="roster-title">
                     {!candidateDraft.id ? <label>添加方式<select value={candidateAddMode} onChange={event => setCandidateAddMode(event.target.value as 'batch' | 'single')}><option value="batch">批量导入</option><option value="single">单独添加</option></select></label> : null}
                     <div hidden={!candidateDraft.id && candidateAddMode !== 'single'}>
                     <div className="grid two">
@@ -2449,14 +2401,13 @@ export function ExamDetailClient({
                       </section>
                     ) : null}
                   </section>
-                </div>
               ) : null}
             </div>
           ) : null}
 
           {settingsTab === 'rooms' ? (
             <div className="grid">
-              <section className="card grid room-management-card">
+              {!showEditor && <section className="card grid room-management-card">
                 <div className="table-toolbar">
                   <div>
                     <h2 style={{ margin: 0 }}>考室列表</h2>
@@ -2464,11 +2415,11 @@ export function ExamDetailClient({
                   </div>
                   <div className="room-toolbar-actions">
                     <div className={unassignedCandidates.length ? 'coverage-badge warn' : 'coverage-badge ok'}>未分配考生 {unassignedCandidates.length}</div>
-                    <button className="button secondary" onClick={() => { setRoomImportRows([]); setRoomImportError(''); setRoomImportOpen(true); }}>
+                    <button className="button secondary" onClick={() => openEditor('import')}>
                       <Upload size={18} />
                       批量导入
                     </button>
-                    <button className="button" onClick={addRoom}>
+                    <button className="button" onClick={() => openEditor('new')}>
                       <UserPlus size={18} />
                       添加考室
                     </button>
@@ -2484,7 +2435,7 @@ export function ExamDetailClient({
                         </div>
                         <div className="room-card-actions">
                           <button type="button" className="button secondary room-action-button" aria-haspopup="dialog" onClick={() => setRoomDetail(room)}>查看详情</button>
-                          <button className="button secondary room-action-button" onClick={() => editRoom(room)}>编辑考室</button>
+                          <button className="button secondary room-action-button" onClick={() => openEditor('edit', room.id)}>编辑考室</button>
                           <button className="button danger room-action-button" onClick={() => void deleteRoom(room.id, room.name)} disabled={busyAction === `deleteRoom-${room.id}`}>
                             {busyAction === `deleteRoom-${room.id}` ? '删除中' : '删除考室'}
                           </button>
@@ -2509,17 +2460,10 @@ export function ExamDetailClient({
                   ))}
                   {!state.rooms.length ? <div className="muted">暂无考室，请点击添加考室。</div> : null}
                 </div>
-              </section>
+              </section>}
 
-              {roomEditorOpen ? (
-                <div className="modal-backdrop" role="presentation" onMouseDown={() => setRoomEditorOpen(false)}>
-                  <section className="modal-panel form" onMouseDown={(event) => event.stopPropagation()}>
-                    <div className="modal-title">
-                      <h2 style={{ margin: 0 }}>{selectedSettingsRoomId ? '修改考室' : '添加考室'}</h2>
-                      <button type="button" className="button secondary icon-button" onClick={() => setRoomEditorOpen(false)} aria-label="关闭">
-                        <X size={18} />
-                      </button>
-                    </div>
+              {roomEditorOpen && !editorMissing ? (
+                  <section className={`form ${styles.editorBody}`} aria-labelledby="roster-title">
                     <label>
                       考室名称
                       <input value={roomName} onChange={(event) => setRoomName(event.target.value)} placeholder="本次考试唯一" />
@@ -2538,6 +2482,21 @@ export function ExamDetailClient({
                         </div>
                         <button type="button" className="button secondary compact-button" onClick={() => setRoomProctorAddOpen(true)}>添加监考</button>
                       </div>
+                      {roomProctorAddOpen ? (
+                        <section className={`form ${styles.inlineFields}`} aria-label="考室监考录入">
+                          <div className="modal-title">
+                            <h3 style={{ margin: 0 }}>添加监考</h3>
+                            <button type="button" className="button secondary icon-button" onClick={() => setRoomProctorAddOpen(false)} aria-label="关闭">
+                              <X size={18} />
+                            </button>
+                          </div>
+                          <label>
+                            监考学号
+                            <textarea rows={5} value={roomProctorInput} onChange={(event) => setRoomProctorInput(event.target.value)} placeholder="一行一个学号；重号请填写姓名+学号" />
+                          </label>
+                          <button type="button" className="button" onClick={addRoomProctors}>添加到名单</button>
+                        </section>
+                      ) : null}
                       <div className="room-detail-list">
                         {roomProctorRows.map((proctor) => (
                           <div className="room-detail-row" key={proctor.numberId}>
@@ -2559,6 +2518,30 @@ export function ExamDetailClient({
                         </div>
                         <button type="button" className="button secondary compact-button" onClick={() => { setRoomCandidateInputError(''); setRoomCandidateAddOpen(true); }}>添加考生</button>
                       </div>
+                      {roomCandidateAddOpen ? (
+                        <section className={`form ${styles.inlineFields}`} aria-label="考室考生录入">
+                          <div className="modal-title">
+                            <h3 style={{ margin: 0 }}>添加考生</h3>
+                            <button type="button" className="button secondary icon-button" onClick={() => setRoomCandidateAddOpen(false)} aria-label="关闭">
+                              <X size={18} />
+                            </button>
+                          </div>
+                          <label>
+                            添加方式
+                            <select aria-label="添加方式" value={roomCandidateInputType} onChange={event => { setRoomCandidateInputType(event.target.value as RoomCandidateInputType); setRoomCandidateInputError(''); }}>
+                              <option value="EXAM_NUMBER">按考号添加</option>
+                              <option value="STUDENT_ID">按学号添加</option>
+                            </select>
+                          </label>
+                          <label>
+                            {roomCandidateInputType === 'STUDENT_ID' ? '考生学号' : '考生考号'}
+                            <textarea aria-label={roomCandidateInputType === 'STUDENT_ID' ? '考生学号' : '考生考号'} rows={5} value={roomCandidateInput} onChange={(event) => { setRoomCandidateInput(event.target.value); setRoomCandidateInputError(''); }} placeholder={roomCandidateInputType === 'STUDENT_ID' ? '一行一个学号' : '一行一个考号'} />
+                          </label>
+                          <p className="muted">考生须已导入本场考试。学号重复时请按考号添加；团队统一账号可填写成员学号。</p>
+                          {roomCandidateInputError ? <div className="exam-editor-error" role="alert">{roomCandidateInputError}</div> : null}
+                          <button type="button" className="button" onClick={addRoomCandidates}>添加到名单</button>
+                        </section>
+                      ) : null}
                       <label className="candidate-search-field room-search-field">
                         <Search size={17} />
                         <input
@@ -2611,48 +2594,6 @@ export function ExamDetailClient({
                       {busyAction === 'importRoom' ? '保存中' : '保存考室'}
                     </button>
                   </section>
-
-                  {roomProctorAddOpen ? (
-                    <section className="room-inline-dialog form" onMouseDown={(event) => event.stopPropagation()}>
-                      <div className="modal-title">
-                        <h3 style={{ margin: 0 }}>添加监考</h3>
-                        <button type="button" className="button secondary icon-button" onClick={() => setRoomProctorAddOpen(false)} aria-label="关闭">
-                          <X size={18} />
-                        </button>
-                      </div>
-                      <label>
-                        监考学号
-                        <textarea rows={5} value={roomProctorInput} onChange={(event) => setRoomProctorInput(event.target.value)} placeholder="一行一个学号；重号请填写姓名+学号" />
-                      </label>
-                      <button type="button" className="button" onClick={addRoomProctors}>添加到名单</button>
-                    </section>
-                  ) : null}
-
-                  {roomCandidateAddOpen ? (
-                    <section className="room-inline-dialog form" onMouseDown={(event) => event.stopPropagation()}>
-                      <div className="modal-title">
-                        <h3 style={{ margin: 0 }}>添加考生</h3>
-                        <button type="button" className="button secondary icon-button" onClick={() => setRoomCandidateAddOpen(false)} aria-label="关闭">
-                          <X size={18} />
-                        </button>
-                      </div>
-                      <label>
-                        添加方式
-                        <select aria-label="添加方式" value={roomCandidateInputType} onChange={event => { setRoomCandidateInputType(event.target.value as RoomCandidateInputType); setRoomCandidateInputError(''); }}>
-                          <option value="EXAM_NUMBER">按考号添加</option>
-                          <option value="STUDENT_ID">按学号添加</option>
-                        </select>
-                      </label>
-                      <label>
-                        {roomCandidateInputType === 'STUDENT_ID' ? '考生学号' : '考生考号'}
-                        <textarea aria-label={roomCandidateInputType === 'STUDENT_ID' ? '考生学号' : '考生考号'} rows={5} value={roomCandidateInput} onChange={(event) => { setRoomCandidateInput(event.target.value); setRoomCandidateInputError(''); }} placeholder={roomCandidateInputType === 'STUDENT_ID' ? '一行一个学号' : '一行一个考号'} />
-                      </label>
-                      <p className="muted">考生须已导入本场考试。学号重复时请按考号添加；团队统一账号可填写成员学号。</p>
-                      {roomCandidateInputError ? <div className="exam-editor-error" role="alert">{roomCandidateInputError}</div> : null}
-                      <button type="button" className="button" onClick={addRoomCandidates}>添加到名单</button>
-                    </section>
-                  ) : null}
-                </div>
               ) : null}
 
               {roomDetail ? (
@@ -2673,20 +2614,13 @@ export function ExamDetailClient({
                   </div>
                   <footer className="nova-dialog-footer">
                     <button type="button" className="button secondary" onClick={() => roomDetailDialog.current?.close()}>关闭</button>
-                    <button type="button" className="button" onClick={() => { roomDetailDialog.current?.close(); editRoom(roomDetail); }}>编辑考室</button>
+                    <button type="button" className="button" onClick={() => { roomDetailDialog.current?.close(); openEditor('edit', roomDetail.id); }}>编辑考室</button>
                   </footer>
                 </dialog>
               ) : null}
 
               {roomImportOpen ? (
-                <div className="modal-backdrop" role="presentation" onMouseDown={() => setRoomImportOpen(false)}>
-                  <section className="modal-panel form" onMouseDown={(event) => event.stopPropagation()}>
-                    <div className="modal-title">
-                      <h2 style={{ margin: 0 }}>批量导入考室</h2>
-                      <button type="button" className="button secondary icon-button" onClick={() => setRoomImportOpen(false)} aria-label="关闭">
-                        <X size={18} />
-                      </button>
-                    </div>
+                  <section className={`form ${styles.editorBody}`} aria-labelledby="roster-title">
                     <button className="button secondary" type="button" onClick={() => void downloadRoomTemplate()}>
                       <Download size={18} />
                       下载模板
@@ -2701,7 +2635,6 @@ export function ExamDetailClient({
                       {busyAction === 'importRoomsBatch' ? '导入中' : '批量导入考室'}
                     </button>
                   </section>
-                </div>
               ) : null}
             </div>
           ) : null}

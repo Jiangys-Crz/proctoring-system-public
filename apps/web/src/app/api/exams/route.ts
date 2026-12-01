@@ -9,10 +9,25 @@ import { ExamSettingsError } from '@/lib/exam-settings';
 import { options, fail, ok, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 import { publicDto } from '@/lib/public-dto';
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
     const user = await requireUser();
     const [testExamId, candidateScope] = await Promise.all([publicTestExamId(), monitorCandidateScope(user)]);
+    const view = new URL(request.url).searchParams.get('view');
+    if (view === 'list' || view === 'monitor') {
+      const exams = await prisma.exam.findMany({
+        where: { id: { not: testExamId }, ...examAccessScope(user), ...(view === 'monitor' ? { endAt: { gt: new Date() } } : {}) },
+        select: {
+          id: true, examCode: true, name: true, platform: true, startAt: true, endAt: true, durationMinutes: true, contestRule: true,
+          _count: { select: { candidates: { where: candidateScope }, administrators: { where: { userId: user.id } } } },
+        },
+        orderBy: { startAt: 'desc' },
+      });
+      const now = Date.now();
+      return ok(exams.sort((a, b) => compareExamStart(a, b, now)).map(({ _count, ...exam }) => ({
+        ...exam, canManage: user.role === 'SUPER_ADMIN' || _count.administrators > 0, _count: { candidates: _count.candidates },
+      })));
+    }
     const include = { _count: { select: { candidates: { where: candidateScope },
       loginRequests: { where: { candidate: candidateScope } }, alerts: { where: { candidate: candidateScope } }, problems: true } },
       problems: { select: { id: true } }, administrators: { select: { userId: true } } } as const;
@@ -40,6 +55,10 @@ export async function POST(request: Request) {
     const user = await requireSuperAdmin(request);
     const input = await parseBody(request, CreateExamSchema);
     const exam = await saveExam(input, user.id);
+    if (exam.externalBoardEnabled) {
+      const { requestExternalBoardPush } = await import('@/lib/external-board');
+      requestExternalBoardPush(exam.id);
+    }
     return ok(exam, { status: 201 });
   } catch (error) {
     if (error instanceof AuthError) return fail(error.message, error.status);

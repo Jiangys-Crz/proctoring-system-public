@@ -34,7 +34,7 @@ async function loadBroadcast(request: Request, { params }: Context) {
     if (!sourceUnchanged || !contestLiveViewerUnchanged(viewer, latest)) {
       throw new AuthError('直播访问授权或设置已更新，正在重新同步', 409);
     }
-    if (query.get('overlay') === '1') {
+    if (query.get('overlay') === '1' || (viewer.manage && query.get('view') === 'control')) {
       // The overlay consumes standings and media state. The upstream read clock
       // may change even when all displayed values are identical.
       const etag = `W/"${createHash('sha256').update(JSON.stringify({ ...broadcast,

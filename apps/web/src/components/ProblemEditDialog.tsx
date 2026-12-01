@@ -8,8 +8,10 @@ import { api } from './api';
 import { HydroProblemStatement } from './HydroProblemStatement';
 import { MarkdownComposer } from './MarkdownComposer';
 import { ProblemAuthoringFiles, authoringRequest, emptyAuthoringFileChanges, hasAuthoringFileChanges, hasTestdataZip, type AuthoringFile } from './ProblemAuthoringFiles';
-import { ProblemJudgeSettings, judgeYamlIssue } from './ProblemJudgeSettings';
-import { ProblemAuthoringWindow, ProblemCreateDialog } from './ProblemCreateDialog';
+import { useManualProblemCase } from './ManualProblemCase';
+import { ProblemJudgeSettings, judgeModeOfYaml, judgeYamlIssue } from './ProblemJudgeSettings';
+import { ProblemAuthoringPage } from './ProblemAuthoringPage';
+import { ProblemCreateEditor } from './ProblemCreateDialog';
 import { ProblemDeleteButton } from './ProblemDeleteButton';
 import { useProblemAuthoringImages } from './useProblemAuthoringImages';
 import styles from './ProblemCreateDialog.module.css';
@@ -22,40 +24,40 @@ type Authoring = {
   title: string;
   content: string;
   tags: string[];
-  difficulty: number;
   configYaml: string;
   files: AuthoringFile[];
 };
 
-export function ProblemEditDialog({ problemId, onClose, onSaved, onDeleted }: {
+export function ProblemEditEditor({ problemId, onClose, onSaved, onDeleted }: {
   problemId: string; onClose: () => void; onSaved: () => void; onDeleted?: () => void;
 }) {
   const [authoring, setAuthoring] = useState<Authoring | null>(null);
   const [tags, setTags] = useState('');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
-  const [fullScreen, setFullScreen] = useState(true);
   const [baseline, setBaseline] = useState<Authoring | null>(null);
   const [activeLanguage, setActiveLanguage] = useState<string | null>(null);
   const [statementEdits, setStatementEdits] = useState(() => new Map<string | null, string>());
   const [configYaml, setConfigYaml] = useState<string>();
   const [fileChanges, setFileChanges] = useState(emptyAuthoringFileChanges);
+  const manualCase = useManualProblemCase(setFileChanges);
   const form = useRef<HTMLFormElement>(null);
   const errorMessage = useRef<HTMLParagraphElement>(null);
   const savingRef = useRef(false);
   const images = useProblemAuthoringImages();
   const path = `/api/problems/${encodeURIComponent(problemId)}/authoring`;
-  const windowMode = { fullScreen, onFullScreenChange: setFullScreen };
   const rawStatement = authoring && !authoring.draft ? authoring.content : '';
+  const effectiveYaml = configYaml ?? authoring?.configYaml ?? '';
+  const canAddManualCase = useMemo(() => judgeModeOfYaml(effectiveYaml) === 'default', [effectiveYaml]);
   const statement = useMemo(() => parseProblemAuthoringContent(rawStatement, activeLanguage), [rawStatement, activeLanguage]);
   const statementText = statementEdits.get(statement.language) ?? statement.text;
   const dirty = !!authoring && !!baseline && !authoring.draft && (
     authoring.pid !== baseline.pid || authoring.title !== baseline.title || statementEdits.size > 0
-    || authoring.difficulty !== baseline.difficulty || tags !== baseline.tags.join('，')
+    || tags !== baseline.tags.join('，')
     || configYaml !== undefined || hasAuthoringFileChanges(fileChanges)
   );
   function close() {
-    if (savingRef.current || (dirty && !window.confirm('题目修改尚未保存，确定关闭？'))) return;
+    if (savingRef.current || (dirty && !window.confirm('题目修改尚未保存，确定离开？'))) return;
     onClose();
   }
 
@@ -103,7 +105,7 @@ export function ProblemEditDialog({ problemId, onClose, onSaved, onDeleted }: {
     savingRef.current = true;
     setSaving(true);
     setError('');
-    const { pid, title, difficulty, revisionId } = authoring;
+    const { pid, title, revisionId } = authoring;
     try {
       let content: string | undefined;
       if (statementEdits.size) {
@@ -115,7 +117,7 @@ export function ProblemEditDialog({ problemId, onClose, onSaved, onDeleted }: {
       const attachedImages = content === undefined ? undefined : await images.serialize([...statementEdits.values()].join('\n'));
       await api(path, {
         method: 'PATCH',
-        body: authoringRequest({ revisionId, pid, title: title === baseline?.title ? undefined : title, content, difficulty,
+        body: authoringRequest({ revisionId, pid, title: title === baseline?.title ? undefined : title, content,
           tags: tags.split(/[,，]/).map(tag => tag.trim()).filter(Boolean), images: attachedImages }, fileChanges, configYaml)
       });
       onSaved();
@@ -128,17 +130,14 @@ export function ProblemEditDialog({ problemId, onClose, onSaved, onDeleted }: {
   }
 
   if (authoring?.draft) {
-    return <ProblemCreateDialog open editing={{ ...authoring, draft: authoring.draft }} onClose={onClose} onSaved={onSaved} onDeleted={onDeleted} windowMode={windowMode} />;
+    return <ProblemCreateEditor editing={{ ...authoring, draft: authoring.draft }} onClose={onClose} onSaved={onSaved} onDeleted={onDeleted} />;
   }
 
-  return <ProblemAuthoringWindow open title="编辑题目" {...windowMode} closingDisabled={saving} onClose={close}
+  return <ProblemAuthoringPage title="编辑题目" backLabel="返回题目" sections={Boolean(authoring)} closingDisabled={saving} onClose={close} step={manualCase.step}
     onSave={authoring ? () => { if (!savingRef.current) form.current?.requestSubmit(); } : undefined}>
       {authoring ? <form ref={form} onSubmit={event => { event.preventDefault(); void saveMetadata(); }}>
-        <fieldset className={styles.form} disabled={saving}>
-          <div className={styles.parameters}>
-            <label>题号<input value={authoring.pid} maxLength={100} onChange={event => setAuthoring({ ...authoring, pid: event.target.value })} /></label>
-            <label>难度<input type="number" min={0} max={10} value={authoring.difficulty} onChange={event => setAuthoring({ ...authoring, difficulty: Number(event.target.value) })} /></label>
-          </div>
+        <fieldset className={styles.form} id="problem-content" tabIndex={-1} disabled={saving}>
+          <label className={styles.field}>题号<input value={authoring.pid} maxLength={100} onChange={event => setAuthoring({ ...authoring, pid: event.target.value })} /></label>
           <label className={styles.field}>题目名称<input value={authoring.title} required maxLength={200} onChange={event => setAuthoring({ ...authoring, title: event.target.value })} /></label>
           <label className={styles.field}>标签<input value={tags} onChange={event => setTags(event.target.value)} placeholder="用逗号分隔多个标签" /></label>
           <div className={`${styles.field} ${styles.primaryStatement}`}>
@@ -158,8 +157,8 @@ export function ProblemEditDialog({ problemId, onClose, onSaved, onDeleted }: {
           </div>
           <ProblemJudgeSettings configYaml={configYaml ?? authoring.configYaml} files={authoring.files} fileChanges={fileChanges}
             onChange={value => setConfigYaml(value === authoring.configYaml ? undefined : value)} disabled={saving} />
-          <ProblemAuthoringFiles files={authoring.files} changes={fileChanges} configYaml={configYaml ?? authoring.configYaml}
-            onChange={setFileChanges} disabled={saving} />
+          <ProblemAuthoringFiles files={authoring.files} changes={fileChanges} configYaml={effectiveYaml}
+            onChange={setFileChanges} onAddManualCase={canAddManualCase ? manualCase.open : undefined} disabled={saving} />
         </fieldset>
         {error ? <p ref={errorMessage} tabIndex={-1} className={styles.error} role="alert">{error}</p> : null}
         <footer className={styles.footer}>
@@ -171,5 +170,5 @@ export function ProblemEditDialog({ problemId, onClose, onSaved, onDeleted }: {
         {error ? <p ref={errorMessage} tabIndex={-1} className={styles.error} role="alert">{error}</p> : <div className={styles.form} role="status"><LoaderCircle className="spin" size={18} /> 正在读取题目</div>}
         <footer className={styles.footer}><button type="button" className="button secondary" onClick={close}>关闭</button></footer>
       </>}
-  </ProblemAuthoringWindow>;
+  </ProblemAuthoringPage>;
 }

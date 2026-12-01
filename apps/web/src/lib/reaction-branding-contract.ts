@@ -1,14 +1,23 @@
 /** Browser-safe shared contract. No storage, credentials, database or Node imports. */
-export const REACTION_BRANDING_ORGANIZATION_LIMIT = 500;
+export const REACTION_BRANDING_ORGANIZATION_LIMIT = 5000;
 export const REACTION_BUILTIN_BADGE_URL = '/api/settings/reaction-branding/logos/builtin';
+export type OrganizationKind = 'university' | 'school';
+export type LogoOrganization = {
+  name: string;
+  logoId: string;
+  kind?: OrganizationKind;
+  universityName?: string;
+  requiresContext?: boolean;
+};
 export type ReactionBrandingSettings = {
   version: 1;
-  organizations: { name: string; logoId: string }[];
+  organizations: LogoOrganization[];
   defaultLogoId: string | null;
 };
 export type ReactionBrandingView = {
   version: 1;
-  organizations: { name: string; logoId: string; previewUrl: string }[];
+  syncedAt: string | null;
+  organizations: { name: string; logoId: string; previewUrl: string; kind: OrganizationKind; universityName: string }[];
   defaultBadge: { logoId: string | null; previewUrl: string };
   limit: number;
 };

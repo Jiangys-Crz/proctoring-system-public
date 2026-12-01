@@ -16,7 +16,7 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
 export async function PATCH(request: Request, context: { params: Promise<{ id: string; logoId: string }> }) {
   try {
     const { id } = await context.params; await requireReactionAdmin(id, request);
-    return fail('组织徽章已统一移至系统设置，请由超级管理员维护', 410);
+    return fail('组织 LOGO 由协会官网同步，请在「系统设置 → 组织管理」查看', 410);
   } catch (error) { return reactionRouteError(error); }
 }
 export const POST = PATCH;

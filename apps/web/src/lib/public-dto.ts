@@ -2,8 +2,18 @@
 function mapPublicValue<T>(value: T, sensitive: (key: string) => boolean): T {
   if (Array.isArray(value)) return value.map(item => mapPublicValue(item, sensitive)) as T;
   if (!value || typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype) return value;
-  return Object.fromEntries(Object.entries(value).filter(([key]) => !sensitive(key))
-    .map(([key, item]) => [key, mapPublicValue(item, sensitive)])) as T;
+  const result: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    if (sensitive(key)) continue;
+    const item = mapPublicValue((value as Record<string, unknown>)[key], sensitive);
+    // JSON can contain "__proto__" as an ordinary own property.
+    if (key === '__proto__') {
+      Object.defineProperty(result, key, { value: item, writable: true, enumerable: true, configurable: true });
+    } else {
+      result[key] = item;
+    }
+  }
+  return result as T;
 }
 
 export const PUBLIC_USER_SELECT = {

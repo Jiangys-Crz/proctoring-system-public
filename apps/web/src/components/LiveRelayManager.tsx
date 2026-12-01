@@ -4,6 +4,8 @@ import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { Archive, CircleCheck, Copy, LoaderCircle, Plus, Radio, RefreshCw, Search, X } from 'lucide-react';
 import { api } from './api';
+import { startVisiblePolling } from './monitor-polling';
+import styles from './LiveRelayManager.module.css';
 
 type Stream = { id: string; name: string; enabled: boolean; online: boolean };
 type State = { configured: boolean; rtmpBase: string; rtmpsBase: string; onlineCount: number; registrationLimit: number; mediaError: string; streams: Stream[] };
@@ -46,23 +48,15 @@ export function LiveRelayManager({ canUseSystemKeys }: { canUseSystemKeys: boole
   }, [notice]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    let pending = false;
-    const load = async () => {
-      if (pending || document.hidden) return;
-      pending = true;
+    const poller = startVisiblePolling(async signal => {
       try {
-        const next = await api<State>('/api/live-relay/streams', { signal: controller.signal, cache: 'no-store' });
-        if (!controller.signal.aborted) { setState(next); setLoadError(''); }
+        const next = await api<State>('/api/live-relay/streams', { signal, cache: 'no-store' });
+        if (!signal.aborted) { setState(next); setLoadError(''); }
       } catch (error) {
-        if (!controller.signal.aborted) setLoadError(error instanceof Error ? error.message : '读取直播失败');
-      } finally {
-        pending = false;
+        if (!signal.aborted) setLoadError(error instanceof Error ? error.message : '读取直播失败');
       }
-    };
-    void load();
-    const timer = setInterval(() => void load(), 5000);
-    return () => { controller.abort(); clearInterval(timer); };
+    }, 5000);
+    return poller.stop;
   }, [reload]);
 
   useEffect(() => {
@@ -143,23 +137,29 @@ export function LiveRelayManager({ canUseSystemKeys }: { canUseSystemKeys: boole
   }
 
   return <div className="grid management-page">
-    <div className="card management-toolbar live-relay-toolbar">
-      <div className="management-search">
-        <Search size={17} aria-hidden="true" />
-        <input type="search" aria-label="搜索流 ID" placeholder="搜索流 ID" value={query} onChange={event => setQuery(event.target.value)} />
-      </div>
-      <div className="management-actions">
-        <button type="button" className="button" aria-haspopup="dialog" disabled={!state?.configured || busy} onClick={openCreateDialog}><Plus size={17} />新建流</button>
-        <button type="button" className="button secondary" disabled={busy} onClick={() => setReload(n => n + 1)}><RefreshCw size={16} />刷新</button>
-      </div>
-    </div>
-
     <section className="card live-relay-summary" aria-label="直播流概况">
-      <div className="live-relay-summary-metrics">
-        <span><Radio size={17} />正在推流 <strong>{state?.configured && !state.mediaError ? state.onlineCount : '—'}</strong> 路</span>
-        <span>已登记 <strong>{state ? `${state.streams.length}/${state.registrationLimit}` : '—'}</strong> 路</span>
-        {copyKey ? <span>复制链接使用 <strong>{copyKey.name}</strong></span> : null}
+      <div className={styles.summaryRow}>
+        <div className={`live-relay-summary-metrics ${styles.metrics}`}>
+          <span><Radio size={17} aria-hidden="true" />正在推流 <strong>{state?.configured && !state.mediaError ? state.onlineCount : '—'}</strong> 路</span>
+          <span>已登记 <strong>{state ? `${state.streams.length}/${state.registrationLimit}` : '—'}</strong> 路</span>
+          {copyKey ? <span>复制链接使用 <strong>{copyKey.name}</strong></span> : null}
+        </div>
+        <div className="management-actions">
+          <button type="button" className="button" aria-haspopup="dialog" disabled={!state?.configured || busy} onClick={openCreateDialog}><Plus size={17} />新建流</button>
+          <button type="button" className="button secondary" disabled={busy} onClick={() => setReload(n => n + 1)}><RefreshCw size={16} />刷新</button>
+        </div>
+        <div className="management-search">
+          <Search size={17} aria-hidden="true" />
+          <input type="search" aria-label="搜索流 ID" placeholder="搜索流 ID" value={query} onChange={event => setQuery(event.target.value)} />
+        </div>
       </div>
+      {state?.rtmpBase && <details className={styles.servers}>
+        <summary>推流服务器地址</summary>
+        <div>
+          <label>RTMP 服务器<input readOnly value={state.rtmpBase} /></label>
+          {state.rtmpsBase && <label>RTMPS 服务器<input readOnly value={state.rtmpsBase} /></label>}
+        </div>
+      </details>}
       {state && !state.configured ? <p>直播转发尚未启用。</p> : null}
       {state?.mediaError ? <p role="alert">{state.mediaError}，暂时无法统计。</p> : null}
       {canUseSystemKeys && state && !keysError && !copyKey ? <p>请在<Link href="/dashboard/system">系统设置</Link>中启用可复制的直播密钥，以复制完整链接。</p> : null}
@@ -174,16 +174,12 @@ export function LiveRelayManager({ canUseSystemKeys }: { canUseSystemKeys: boole
       {visibleStreams.map(stream => {
         const status = !stream.enabled ? 'ended' : state.mediaError ? 'unknown' : stream.online ? 'ongoing' : 'idle';
         const statusLabel = { ended: '已停用', unknown: '状态未知', ongoing: '正在推流', idle: '等待推流' }[status];
-        return <section className="card form live-relay-card" key={stream.id}>
+        return <section className={`card form live-relay-card ${styles.stream}`} key={stream.id}>
           <header className="live-relay-card-header">
             <span className="live-relay-card-icon"><Radio size={20} aria-hidden="true" /></span>
             <div><small>流 ID</small><h2>{stream.id}</h2></div>
             <span className="management-badge" data-status={status}>{statusLabel}</span>
           </header>
-          <div className="live-relay-servers">
-            <label>RTMP 服务器<input readOnly value={state.rtmpBase} /></label>
-            {state.rtmpsBase ? <label>RTMPS 服务器<input readOnly value={state.rtmpsBase} /></label> : null}
-          </div>
           {linkFields.map(({ kind, label }) => <div className="live-relay-address" key={kind}>
             <label>{label}<input readOnly value={streamLink(origin, stream.id, kind, '系统API-KEY')} /></label>
             {canUseSystemKeys ? <button type="button" className="button secondary" aria-label={`复制${label}`} disabled={busy || !copyKey} onClick={() => void copyUrl(stream.id, kind, label)}><Copy size={15} />复制</button> : null}

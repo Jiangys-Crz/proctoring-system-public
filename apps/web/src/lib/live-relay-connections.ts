@@ -1,25 +1,32 @@
 import { randomUUID } from 'node:crypto';
-import type { LiveRelayWebRtcConnection } from '@prisma/client';
+import { Prisma, type LiveRelayWebRtcConnection } from '@prisma/client';
 import { AuthError } from './auth';
 import { prisma } from './db';
 import { kickRelayMediaConnection, readRelayConnectionIds, type RelayMediaProtocol } from './live-relay-media';
 import { lockRelayCapacity } from './live-relay-lock';
 import { relayHash, relayStreamLimit, relayUuid, verifyRelaySignalToken } from './live-relay-token';
-import { settleReads } from './request-admission';
 
 export type RelayOwner = { keyId: string; credential: string; adminId?: string; expiresAt: Date };
+// All decisions use one fresh database snapshot. Stream IDs are case-sensitive,
+// even on installations with a case-insensitive default MySQL collation.
+export async function readRelayAccess(streamId: string, key: { id: string } | { hash: string }, adminId?: string | null) {
+  const keyWhere = 'id' in key ? Prisma.sql`k.id = ${key.id}` : Prisma.sql`k.keyHash = ${key.hash}`;
+  const adminAllowed = adminId ? Prisma.sql`EXISTS (
+    SELECT 1 FROM User u WHERE u.id = ${adminId} AND u.status = 'ACTIVE' AND u.role IN ('ADMIN', 'SUPER_ADMIN')
+  )` : Prisma.sql`1`;
+  const [row] = await prisma.$queryRaw<Array<{ keyId: string | null; streamAllowed: bigint; adminAllowed: bigint }>>`
+    SELECT (SELECT k.id FROM LiveApiKey k WHERE ${keyWhere} AND k.enabled = TRUE) AS keyId,
+      EXISTS (SELECT 1 FROM LiveRelayStream s WHERE s.id = ${streamId}
+        AND CAST(s.id AS BINARY) = CAST(${streamId} AS BINARY) AND s.enabled = TRUE AND s.archived = FALSE) AS streamAllowed,
+      ${adminAllowed} AS adminAllowed
+  `;
+  return { keyId: row.keyId, streamAllowed: Boolean(row.streamAllowed), adminAllowed: Boolean(row.adminAllowed) };
+}
+
 export async function relayConnectionAllowed(row: Pick<LiveRelayWebRtcConnection, 'streamId' | 'keyId' | 'adminId' | 'expiresAt'>) {
   if (+row.expiresAt <= Date.now()) return false;
-  const [stream, key] = await settleReads([
-    prisma.liveRelayStream.findFirst({ where: { id: row.streamId, enabled: true, archived: false }, select: { id: true } }),
-    prisma.liveApiKey.findUnique({ where: { id: row.keyId }, select: { enabled: true } }),
-  ]);
-  if (!stream || stream.id !== row.streamId || !key?.enabled) return false;
-  if (row.adminId) {
-    const admin = await prisma.user.findUnique({ where: { id: row.adminId }, select: { status: true, role: true } });
-    if (admin?.status !== 'ACTIVE' || !['ADMIN', 'SUPER_ADMIN'].includes(admin.role)) return false;
-  }
-  return true;
+  const access = await readRelayAccess(row.streamId, { id: row.keyId }, row.adminId);
+  return Boolean(access.keyId && access.streamAllowed && access.adminAllowed);
 }
 export function relayViewerLimit() {
   const n = Number(process.env.LIVE_RELAY_MAX_CONNECTIONS || 16);

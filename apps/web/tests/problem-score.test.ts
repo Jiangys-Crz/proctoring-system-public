@@ -69,7 +69,10 @@ test('exam setup keeps the native revision full score and defaults to normalized
     $queryRaw: async (sql: TemplateStringsArray) => sql.join('').includes('FROM NativeProblem') && !bankDeleted
       ? [{ id: 9, revisionId: 'native-version' }] : [],
     contestLiveSettings: { findUnique: async () => null },
-    exam: { update: async () => ({ id: 'e' }) },
+    exam: {
+      findUniqueOrThrow: async () => ({ contestType: 'INDIVIDUAL', teamAccountMode: 'MEMBER_ACCOUNTS' }),
+      update: async () => ({ id: 'e' }),
+    },
     examProblem: { findMany: async () => [], deleteMany: async () => ({}), create: async ({ data }: any) => { writes.push(data); return data; } },
   }));
   const input = CreateExamSchema.parse({ name: 'Import', startAt: '2026-11-01T07:10:00Z', latestStartAt: '2026-11-01T07:10:00Z',

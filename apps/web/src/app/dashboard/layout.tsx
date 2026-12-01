@@ -8,19 +8,6 @@ export default async function DashboardLayout({ children }: { children: React.Re
   const user = await getCurrentUser();
   if (!user) redirect('/login');
 
-  const nav = [
-    [
-      '/dashboard/exams',
-      '考试管理',
-      '发布考试、选择题目和编辑考试信息'
-    ] as const,
-    ['/dashboard/live', 'XCPC 工具', '管理推流、XCPC Live 和 XCPC 大屏'] as const,
-    ...(user.role === 'SUPER_ADMIN' ? [
-      ['/dashboard/problems', '题库管理', '实时查看和管理题目'] as const,
-      ['/dashboard/users', '用户管理', '管理用户和权限'] as const,
-      ['/dashboard/system', '系统设置', '配置系统信息'] as const,
-    ] : []),
-  ] as const;
   return (
     <div className="hydro-shell hydro-top-shell dashboard-theme">
       <header className="hydro-header">
@@ -29,7 +16,7 @@ export default async function DashboardLayout({ children }: { children: React.Re
           <img src="/brand/logo.png" alt="西华师范大学 Logo" />
           <span><strong>程序设计算法协会</strong><small>线上考试与监考平台</small></span>
           </Link>
-          <HydroNav items={nav} />
+          <HydroNav superAdmin={user.role === 'SUPER_ADMIN'} />
           <div className="hydro-user">
             <span className="hydro-avatar">{(user.nickname || user.username || user.numberId || 'A').slice(0, 1).toUpperCase()}</span>
             <span className="hydro-user-copy"><strong>{user.nickname || user.username || user.numberId}</strong><small>{user.role === 'SUPER_ADMIN' ? '超级管理员' : '管理员'}</small></span>

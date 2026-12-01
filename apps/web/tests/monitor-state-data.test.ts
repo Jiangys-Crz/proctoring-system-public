@@ -58,6 +58,52 @@ test('failed shared exam reads are evicted and the next request retries', async 
   assert.equal((globalThis as { monitorExamReads?: Map<string, unknown> }).monitorExamReads?.size, 0);
 });
 
+test('the scoped roster supplies four related collections and only active sessions request frames', async context => {
+  const known = { id: 'known', name: 'Known' };
+  const added = { id: 'new', name: 'New' };
+  const reads: any[] = [];
+  const scope = { examId: 'exam', rooms: { some: { room: { examId: 'exam', proctors: { some: { userId: 'proctor' } } } } } };
+  replaceMethod(context, prisma.candidate, 'findMany', async (query: any) => {
+    reads.push(query);
+    return query.where.id ? [added] : [known];
+  });
+  for (const model of [prisma.loginRequest, prisma.alert, prisma.cheatingRecord]) {
+    replaceMethod(context, model, 'findMany', async (query: any) => {
+      assert.equal(query.include?.candidate, undefined);
+      assert.deepEqual(query.where.candidate, scope);
+      return ['known', 'new', 'revoked'].map(candidateId => ({ candidateId }));
+    });
+  }
+  replaceMethod(context, prisma.examRoom, 'findMany', async (query: any) => {
+    assert.equal(query.include.candidates.include, undefined);
+    assert.deepEqual(query.where.proctors, { some: { userId: 'proctor' } });
+    return [{ id: 'room', candidates: ['known', 'new', 'revoked'].map(candidateId => ({ candidateId })) }];
+  });
+  for (const model of [prisma.mediaSegment, prisma.printJob]) replaceMethod(context, model, 'findMany', async () => []);
+  let active = true;
+  replaceMethod(context, prisma.clientSession, 'findMany', async () => [
+    { id: 'ended', status: 'FINISHED' }, { id: 'revoked', status: 'IN_EXAM', revokedAt: new Date(0) },
+    ...(active ? [{ id: 'active', status: 'IN_EXAM' }] : []),
+  ]);
+  let frameReads = 0;
+  replaceMethod(context, prisma.liveFrame, 'findMany', async (query: any) => {
+    frameReads++;
+    assert.deepEqual(query.where.sessionId, { in: ['active'] });
+    assert.deepEqual(query.where.candidate, scope);
+    return [{ id: 'active-frame' }];
+  });
+  const data = await loadMonitorData('exam', 'proctor', false);
+  assert.deepEqual(reads.map(query => query.where), [scope, { ...scope, id: { in: ['new', 'revoked'] } }]);
+  assert.ok(reads.every(query => query.omit.password));
+  for (const rows of [data.alerts, data.loginRequests, data.cheatingRecords, data.rooms[0].candidates]) {
+    assert.deepEqual(rows.map(row => row.candidate), [known, added]);
+  }
+  assert.equal(data.liveFrames[0].id, 'active-frame');
+  active = false;
+  assert.deepEqual((await loadMonitorData('exam', 'proctor', false)).liveFrames, []);
+  assert.equal(frameReads, 1);
+});
+
 test('many independent exams do not grow the pending-read map without bound', async context => {
   const release = deferred();
   let calls = 0;

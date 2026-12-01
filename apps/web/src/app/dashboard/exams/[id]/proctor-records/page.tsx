@@ -96,7 +96,7 @@ export default async function ProctorRecordsPage({ params }: { params: Promise<{
     })
     .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime());
 
-  return <ExamHistoryFrame examId={id} current="proctor-records" canViewProctorRecords>
+  return <ExamHistoryFrame examId={id} current="proctor-records" canManage={manageable}>
     <ProctorRecordsPageClient exam={{ ...exam, startAt: exam.startAt.toISOString(), endAt: exam.endAt.toISOString() }} rows={rows} />
   </ExamHistoryFrame>;
 }

@@ -1,7 +1,7 @@
 import type { ContestLiveData } from './contest-live-contract';
 import type { contestLiveViewer } from './contest-live-access';
 import { digestContestLiveValue, normalizeContestLiveAccount } from './contest-live-access';
-import { contestLiveOrganizationLogos } from './contest-live-branding';
+import { broadcastRosterTeam, contestLiveOrganizationLogos, rosterOrganizationKey } from './contest-live-branding';
 import { prisma } from './db';
 import { monitorLiveStatus } from './monitor-live-status';
 import { contestLiveActiveTeams, contestLiveSessionStatuses, contestLiveTeamChannelAllowed } from './contest-live-media';
@@ -41,7 +41,7 @@ export async function contestLiveBroadcast(data: ContestLiveData, viewer: Awaite
       where: { examId, accountHash: { in: photoHashes } },
       select: { id: true, accountHash: true, updatedAt: true },
     }) : [],
-    contestLiveOrganizationLogos(data.teams.map(team => team.organization)),
+    contestLiveOrganizationLogos(data.teams),
   ]);
   const { bySession } = await monitorLiveStatus.readyChannels(sessions);
   type Session = typeof sessions[number];
@@ -83,11 +83,11 @@ export async function contestLiveBroadcast(data: ContestLiveData, viewer: Awaite
           photoQuery.set('target', signContestLivePhotoTarget(examId, team.id, photo.id, access));
         }
         const school = normalizeReactionOrganizationName(team.organization);
-        const logo = logos.get(school);
+        const logo = logos.get(rosterOrganizationKey(team));
         const logoQuery = new URLSearchParams({ school });
         if (key) logoQuery.set('key', key);
         return {
-          ...team,
+          ...broadcastRosterTeam(team),
           ...(manage ? {} : { account: '', accounts: [], candidateIds: [] }),
           photoUrl: photo ? `${base}/photos/${encodeURIComponent(photo.id)}?${photoQuery}` : null,
           organizationLogoUrl: logo ? `${base}/logos/${encodeURIComponent(logo.id)}?${logoQuery}` : null,

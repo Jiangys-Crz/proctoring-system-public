@@ -111,7 +111,8 @@ export type ContestLiveSettings = {
 };
 
 export type ContestLivePublishedSettings = ContestLiveSettings & { obsKeyActive: boolean };
-export type ContestLiveBroadcastTeam = ContestLiveTeam & {
+export type ContestLiveBroadcastTeam = Omit<ContestLiveTeam, 'organizationUniversity'> & {
+  organizationId?: string;
   photoUrl: string | null;
   organizationLogoUrl: string | null;
   media: { screenUrl: string | null; cameraUrl: string | null };

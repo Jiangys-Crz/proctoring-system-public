@@ -10,6 +10,7 @@ import type { CcsEvent } from '../src/lib/reaction-domain';
 import { createHydroReactionPollState, pollHydroReactions, type HydroReactionPollState } from '../src/lib/reaction-hydro-recorder';
 import { consumeHydroCcsFeed } from '../src/lib/reaction-hydro-ccs';
 import { reactionSource } from '../src/lib/reaction-source';
+import { refreshOrganizationCatalogIfDue } from '../src/lib/reaction-branding';
 import { processFileDeletions } from '../src/lib/file-deletion';
 
 const token=crypto.randomUUID();
@@ -160,7 +161,17 @@ async function tick() {
 for(const signal of ['SIGINT','SIGTERM'] as const) process.on(signal,()=>{stopped=true;for(const c of feeds.values())c.abort();});
 console.log('[reaction] recorder started; single FFmpeg job; credentials stay server-side');
 scheduleMediaJob();
+let organizationSync: Promise<void> | undefined;
+function checkOrganizationCatalog() {
+  organizationSync ??= refreshOrganizationCatalogIfDue()
+    .catch(() => console.error('[organizations] directory sync unavailable; will retry'))
+    .finally(() => { organizationSync = undefined; });
+}
+checkOrganizationCatalog();
+const catalogTimer = setInterval(checkOrganizationCatalog, 5 * 60_000);
 while(!stopped) {try{await tick();}catch{console.error('[reaction] maintenance unavailable; will retry');}await delay(2000);}
+clearInterval(catalogTimer);
+await organizationSync;
 clearTimeout(mediaWake);
 while(mediaBusy) await delay(200);
 await prisma.reactionConfig.updateMany({where:{leaseToken:token},data:{leaseUntil:null,leaseToken:null,feedStatus:'STOPPED'}});

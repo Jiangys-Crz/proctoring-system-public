@@ -4,6 +4,10 @@ export function isContestLiveSupported(platform: string, rule: string) {
   return platform === 'HYDRO_BROWSER' || platform === 'NOVAJUDGE' || (platform === 'HYDRO' && (rule === 'XCPC' || rule === 'ACM'));
 }
 
+export function broadcastOrganizationId(team: { organization: string; organizationId?: string }) {
+  return team.organizationId ?? team.organization;
+}
+
 export type ContestLiveProblem = { id: string; label: string; name: string; color: string | null; maxScore: number };
 
 export type ContestLiveTeam = {
@@ -13,6 +17,8 @@ export type ContestLiveTeam = {
   candidateIds: string[];
   name: string;
   organization: string;
+  /** Parent university when the exam identifies teams by college. */
+  organizationUniversity?: string;
   group: string;
   members: string[];
   isOutOfContest: boolean;

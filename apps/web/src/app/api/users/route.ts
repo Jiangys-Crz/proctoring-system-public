@@ -58,13 +58,15 @@ export async function POST(request: Request) {
     for (const [label, values] of duplicateFields) {
       if (new Set(values).size !== values.length) throw new RequestParseError(`导入内容中存在重复${label}`);
     }
-    const rows = await Promise.all(input.users.map(async user => ({
-      ...user,
-      email: user.email || null,
-      passwordHash: await bcrypt.hash(digestPasswordForStorage(user.password), 12)
-    })));
-    const imported = await prisma.$transaction(async tx => {
-      const result = [];
+    // bcryptjs yields between CPU slices on this event loop. Starting every
+    // hash at once would queue one slice per account before other work runs.
+    type ImportRow = Omit<typeof input.users[number], 'password' | 'email'> & { email: string | null; passwordHash: string };
+    const rows: ImportRow[] = [];
+    for (const { password, ...user } of input.users) {
+      const passwordHash = await bcrypt.hash(digestPasswordForStorage(password), 12);
+      rows.push({ ...user, email: user.email || null, passwordHash });
+    }
+    await prisma.$transaction(async tx => {
       for (const row of rows) {
         const matches = await tx.user.findMany({
           where: { OR: [{ username: row.username }, { realName: row.realName, numberId: row.numberId }, ...(row.email ? [{ email: row.email }] : [])] },
@@ -73,12 +75,11 @@ export async function POST(request: Request) {
         if (matches.some(user => user.associationImported)) throw new RequestParseError(`用户 ${row.username} 已属于协会账号，请通过编辑修改`);
         const ids = Array.from(new Set(matches.map(item => item.id)));
         if (ids.length > 1) throw new RequestParseError(`用户 ${row.username} 的用户名、学号/工号或邮箱分别属于不同账号`);
-        const data = { username: row.username, realName: row.realName, school: row.school, numberId: row.numberId, email: row.email, passwordHash: row.passwordHash, status: row.status, role: row.role };
-        result.push(ids[0] ? await tx.user.update({ where: { id: ids[0] }, data }) : await tx.user.create({ data }));
+        if (ids[0]) await tx.user.update({ where: { id: ids[0] }, data: row, select: { id: true } });
+        else await tx.user.create({ data: row, select: { id: true } });
       }
-      return result;
     });
-    return ok({ imported: imported.length });
+    return ok({ imported: rows.length });
   } catch (error) {
     if (error instanceof AuthError) return fail(error.message, error.status);
     if (error instanceof RequestParseError) return fail(error.message, 400, error.details);

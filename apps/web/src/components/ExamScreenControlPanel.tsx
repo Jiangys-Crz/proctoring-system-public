@@ -1,8 +1,9 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, CalendarClock, Check, Download, ImagePlus, LoaderCircle, Monitor, Play, RefreshCw, Save, Square, Trash2, Upload, X } from 'lucide-react';
 import { api } from './api';
+import { startVisiblePolling } from './monitor-polling';
 import { datetimeLocalToIso } from '@/lib/datetime-local';
 import { SCREEN_CONTROL_MAX_IMAGES } from '@/lib/screen-control-policy';
 import type { ScreenTemplateGroup, ScreenTemplateImage } from './ScreenControlTemplateEditor';
@@ -25,6 +26,8 @@ export function ExamScreenControlPanel({ examId }: { examId: string }) {
   const [busy, setBusy] = useState('');
   const actionBusy = useRef(false);
   const readGeneration = useRef(0);
+  const mutating = useRef(false);
+  const poller = useRef<ReturnType<typeof startVisiblePolling> | null>(null);
   const [uploadName, setUploadName] = useState('');
   const [files, setFiles] = useState<File[]>([]);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -40,30 +43,36 @@ export function ExamScreenControlPanel({ examId }: { examId: string }) {
   const [previewImage, setPreviewImage] = useState<ImageItem | null>(null);
   const previewDialog = useRef<HTMLDialogElement>(null);
 
-  const load = useCallback(async () => {
-    const generation = ++readGeneration.current;
-    const next = await api<ScreenState>(base, { cache: 'no-store' });
-    if (generation !== readGeneration.current) return;
-    setData(next);
-    setSelectedGroupId(current => next.groups.some(group => group.id === current) ? current : next.groups[0]?.id || '');
-  }, [base]);
-
   useEffect(() => {
-    let disposed = false;
-    const refresh = () => { if (!actionBusy.current) void load().catch(err => { if (!disposed) setError(err instanceof Error ? err.message : '屏幕控制加载失败'); }); };
-    refresh();
-    const timer = window.setInterval(refresh, 3000);
-    return () => { disposed = true; readGeneration.current++; window.clearInterval(timer); };
-  }, [load]);
+    const active = startVisiblePolling(async signal => {
+      if (mutating.current) return;
+      const generation = readGeneration.current;
+      try {
+        const next = await api<ScreenState>(base, { cache: 'no-store', signal });
+        if (signal.aborted || generation !== readGeneration.current) return;
+        setData(next);
+        setSelectedGroupId(current => next.groups.some(group => group.id === current) ? current : next.groups[0]?.id || '');
+      } catch (err) {
+        if (!signal.aborted && generation === readGeneration.current) setError(err instanceof Error ? err.message : '屏幕控制加载失败');
+      }
+    }, 3000);
+    poller.current = active;
+    return () => { active.stop(); poller.current = null; };
+  }, [base]);
 
   async function act(key: string, operation: () => Promise<unknown>, success: string) {
     if (actionBusy.current) return;
     actionBusy.current = true;
+    mutating.current = true;
     readGeneration.current++;
     setBusy(key); setError(''); setNotice('');
-    try { await operation(); await load(); setNotice(success); }
-    catch (err) { setError(err instanceof Error ? err.message : '操作失败'); }
-    finally { setBusy(''); actionBusy.current = false; }
+    try {
+      await operation();
+      mutating.current = false;
+      await poller.current?.refresh();
+      setNotice(success);
+    } catch (err) { setError(err instanceof Error ? err.message : '操作失败'); }
+    finally { mutating.current = false; setBusy(''); actionBusy.current = false; }
   }
 
   async function uploadGroup() {
@@ -115,7 +124,7 @@ export function ExamScreenControlPanel({ examId }: { examId: string }) {
   return <div className="screen-control-panel">
     <section className={`card screen-control-status ${data?.current ? 'showing' : ''}`}>
       <div className="screen-control-heading"><div><span className="screen-control-eyebrow">屏幕控制</span><h2><Monitor size={22} />{data?.current ? `正在展示 · ${data.current.groupName}` : '当前无图片展示'}</h2><p>面向本场考试所有桌面客户端，每张图片全屏展示 5 秒并循环播放。</p></div>
-        {data?.current ? <button className="button danger" disabled={!!busy} onClick={() => void act('stop', () => api(base, { method: 'PATCH', body: JSON.stringify({ action: 'STOP', displayId: data.current!.id }) }), '当前展示已关闭，客户端将恢复原界面')}><Square size={16} />{busy === 'stop' ? '关闭中…' : '关闭当前展示'}</button> : <button className="button secondary" disabled={!!busy} onClick={() => void act('refresh', load, '已刷新')}><RefreshCw size={16} />刷新</button>}
+        {data?.current ? <button className="button danger" disabled={!!busy} onClick={() => void act('stop', () => api(base, { method: 'PATCH', body: JSON.stringify({ action: 'STOP', displayId: data.current!.id }) }), '当前展示已关闭，客户端将恢复原界面')}><Square size={16} />{busy === 'stop' ? '关闭中…' : '关闭当前展示'}</button> : <button className="button secondary" disabled={!!busy} onClick={() => { setError(''); void poller.current?.refresh(); }}><RefreshCw size={16} />刷新</button>}
       </div>
       {data?.current ? <div className="screen-control-status-facts"><span>开始：{dateTime(data.current.startsAt)}</span><span>截止：{dateTime(data.current.endsAt)}</span><span>{data.current.images.length + Number(data.current.showParticipantCard)} 张图片 · 5 秒 / 张</span></div> : null}
     </section>

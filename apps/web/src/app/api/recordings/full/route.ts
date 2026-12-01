@@ -2,7 +2,7 @@ import type { Prisma } from '@prisma/client';
 import { requireUser, AuthError } from '@/lib/auth';
 import { candidateRoomScope, getExamAccess, monitorRoomScope } from '@/lib/permissions';
 import { fail, ok, options } from '@/lib/http';
-import { countFullRecordings, fullRecordingPlayback, fullRecordingSources, fullRecordingZipEntries } from '@/lib/full-recordings';
+import { countFullRecordings, fullRecordingFile, fullRecordingPlayback, fullRecordingSources, fullRecordingZipEntries } from '@/lib/full-recordings';
 import { publicObjectUrl } from '@/lib/storage';
 import { streamStoredZip } from '@/lib/stored-zip';
 import { holdAttachment } from '@/lib/attachment-admission';
@@ -36,11 +36,12 @@ export async function GET(request: Request) {
       return segmentCount ? ok({ segmentCount }, { headers: noStore }) : fail('该范围暂无可导出的完整录像', 404);
     }
     if (download === '1') release = await acquireArchive(request.signal);
-    const sources = await fullRecordingSources(examId, candidate, segmentId);
     if (segmentId) {
-      const url = sources[0] ? await publicObjectUrl(sources[0].objectPath) : null;
+      const file = await fullRecordingFile(examId, candidate, segmentId);
+      const url = file ? await publicObjectUrl(file.objectPath) : null;
       return url ? new Response(null, { status: 302, headers: { ...noStore, location: url } }) : fail('该录像片段已过期或无法访问', 404);
     }
+    const sources = await fullRecordingSources(examId, candidate);
     if (!download) return ok(fullRecordingPlayback(sources), { headers: noStore });
     if (!sources.length) return fail('该范围暂无可导出的完整录像', 404);
     const entries = await fullRecordingZipEntries(sources);

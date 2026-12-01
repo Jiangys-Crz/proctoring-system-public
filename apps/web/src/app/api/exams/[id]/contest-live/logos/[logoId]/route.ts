@@ -1,6 +1,6 @@
 import { AuthError } from '@/lib/auth';
 import { contestLiveHeaders, contestLiveViewer } from '@/lib/contest-live-access';
-import { contestLiveOrganizationLogos } from '@/lib/contest-live-branding';
+import { contestRosterLogoAsset } from '@/lib/contest-live-branding';
 import { readSharedContestLiveRoster } from '@/lib/contest-live-data';
 import { readContestLogoBytes } from '@/lib/contest-image-data';
 import { fail, toErrorMessage } from '@/lib/http';
@@ -14,11 +14,10 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     const { id, logoId } = await params;
     await contestLiveViewer(request, id);
     const school = normalizeReactionOrganizationName(new URL(request.url).searchParams.get('school') || '');
-    if (!school || school.length > 200) return fail('学校校徽不存在', 404);
+    if (!school || school.length > 200) return fail('组织 LOGO 不存在', 404);
     const contest = await readSharedContestLiveRoster(id);
-    if (!contest?.roster.teams.some(team => normalizeReactionOrganizationName(team.organization) === school)) return fail('学校校徽不存在', 404);
-    const logo = (await contestLiveOrganizationLogos([school])).get(school);
-    if (!logo || logo.id !== logoId) return fail('学校校徽不存在', 404);
+    const logo = await contestRosterLogoAsset(contest?.roster.teams ?? [], school, logoId);
+    if (!logo) return fail('组织 LOGO 不存在', 404);
     const image = await readContestLogoBytes(logo.objectPath);
     return new Response(image, {
       headers: { ...contestLiveHeaders, 'content-type': 'image/png', 'content-length': String(image.byteLength) },

@@ -8,7 +8,7 @@ export async function POST(_request: Request, context: { params: Promise<{ id: s
   try {
     const user = await requireUser(_request);
     const { id } = await context.params;
-    const alert = await prisma.alert.findUnique({ where: { id } });
+    const alert = await prisma.alert.findUnique({ where: { id }, select: { id: true, examId: true, candidateId: true } });
     if (!alert) return fail('告警不存在', 404);
     if (alert.candidateId && !(await canAccessCandidate(user, alert.candidateId))) return fail('无权处理该告警', 403);
     if (!alert.candidateId && !(await canManageExam(user, alert.examId))) return fail('无权处理该考试告警', 403);

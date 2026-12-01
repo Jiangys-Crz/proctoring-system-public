@@ -33,3 +33,12 @@ test('response safety net removes hashes while preserving explicitly authorized 
   assert.equal(response.data.hydroBrowserApiKey, undefined);
   assert.equal(response.data.hydroBrowserEventFeedApiKey, undefined);
 });
+
+test('redaction preserves JSON own keys and removes nested credentials in those branches', () => {
+  const input = JSON.parse('{"__proto__":{"id":1,"passwordHash":"test"},"constructor":"literal"}');
+  for (const clean of [stripCredentialHashes(input), publicDto(input)]) {
+    assert.equal(Object.getPrototypeOf(clean), Object.prototype);
+    assert.equal(Object.hasOwn(clean, '__proto__'), true);
+    assert.deepEqual(JSON.parse(JSON.stringify(clean)), JSON.parse('{"__proto__":{"id":1},"constructor":"literal"}'));
+  }
+});

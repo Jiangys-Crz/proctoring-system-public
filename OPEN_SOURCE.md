@@ -8,7 +8,8 @@
 2. 本地开发复制 `apps/web/.env.example` 为 `apps/web/.env`；Docker 部署复制根目录 `.env.example` 或 `.env.caddy.example` 为 `.env`。为数据库、会话签名、媒体访问和管理员初始化分别设置独立凭据。
 3. 按 [README.md](README.md) 初始化数据库并启动后台和考生网页。生产环境必须设置至少 12 位的 `BOOTSTRAP_ADMIN_PASSWORD`；公开的开发示例密码不能用于生产。已有管理员不会因修改这个变量而自动改密。
 4. 本平台题库与判题使用 Compose 提供的独立判题和沙箱服务，支持 C++23、C23、Python（PyPy3）和 Java（JDK 21）。传统题和提交答案题使用 testlib 比较器。HydroOJ 浏览器考试需部署 `hydro-plugin/cwnupaa-proctor-auth`，并在各场考试填写站点、比赛 ID 与插件 API-Key。NovaJudge 浏览器考试按其接入说明配置。升级现有判题节点时，先更新判题工作服务和沙箱，再更新 Web 后台。 [独立判题部署说明](deployment/native-judge/README.md)
-5. 使用自己管理的 HTTPS 域名部署后台、考生网页和媒体服务。`example.org`、`example.test` 和文档中的局域网地址都是配置示例，不是可使用的服务。
+5. 组织 LOGO 从 `CWNUPAA_EXTERNAL_API_BASE` 指定的协会网站同步。网站需提供组织和图片接口。
+6. 使用自己管理的 HTTPS 域名部署后台、考生网页和媒体服务。`example.org`、`example.test` 和文档中的局域网地址都是配置示例，不是可使用的服务。
 
 ## 客户端与可选集成
 

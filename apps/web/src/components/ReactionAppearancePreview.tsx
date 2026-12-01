@@ -60,6 +60,6 @@ export function ReactionAppearancePreview({ endpoint, backgroundUrl, fontPreset,
     </svg>
     {assetError ? <p role="alert" className={styles.warning}>背景预览加载失败，请重新上传或刷新页面。</p> : null}
     {dimensions ? <p className="muted">{backgroundUrl ? '已上传背景' : '内置背景'}：{dimensions.width} × {dimensions.height} 像素。{Math.abs(dimensions.width / dimensions.height - 9 / 16) > 0.01 ? '当前比例会居中裁切，预览已显示裁切结果。' : '与输出比例一致。'}</p> : null}
-    <p className="muted">仅作版式示意；徽章按当前组织设置显示，视频区域为占位画面，题目、时间和名次以实际生成结果为准。导出保留官方动画，字体在预览中使用浏览器字体近似显示。</p>
+    <p className="muted">预览使用本队伍匹配到的组织 LOGO。视频、题目、时间和名次为排版示意，导出时使用实际比赛数据和官方动画。</p>
   </div>;
 }

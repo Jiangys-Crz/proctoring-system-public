@@ -91,16 +91,17 @@ function projectSubmission(row: Record<string, unknown>, examId: string, problem
     memory: String(nonnegative(row.memory)), submit_time: submittedAt() };
 }
 
+type SourceExam = Pick<Exam, 'id' | 'platformBaseUrl' | 'platformContestId' | 'novaJudgeApiKey' | 'novaJudgeTimezone' | 'startAt' | 'endAt'>;
 type ExportRows = Awaited<ReturnType<typeof fetchNovaBoardRows>>;
 type ExportRead = { promise: Promise<ExportRows>; controller: AbortController; consumers: number };
 const runtime = globalThis as typeof globalThis & { novaBoardExportReads?: Map<string, ExportRead> };
 const exportReads: Map<string, ExportRead> = runtime.novaBoardExportReads ??= new Map();
 
-function fetchNovaBoardRows(exam: Exam, signal: AbortSignal) {
+function fetchNovaBoardRows(exam: SourceExam, signal: AbortSignal) {
   return Promise.all([readNovaJudgeArray(exam, 'problems', signal), readNovaJudgeArray(exam, 'submissions', signal)]);
 }
 
-function readNovaBoardRows(exam: Exam, signal: AbortSignal): Promise<ExportRows> {
+function readNovaBoardRows(exam: SourceExam, signal: AbortSignal): Promise<ExportRows> {
   const apiKey = exam.novaJudgeApiKey?.trim();
   if (!apiKey) throw new Error('请填写 NovaJudge 外榜接口密钥');
   const key = createHash('sha256').update(JSON.stringify([novaJudgeOrigin(exam.platformBaseUrl), novaJudgeContestId(exam.platformContestId), apiKey])).digest('hex');
@@ -138,7 +139,7 @@ function readNovaBoardRows(exam: Exam, signal: AbortSignal): Promise<ExportRows>
   });
 }
 
-export async function readNovaJudgeBoard(exam: Exam, signal: AbortSignal, usernames: Set<string>, until: Date, broadcast = false) {
+export async function readNovaJudgeBoard(exam: SourceExam, signal: AbortSignal, usernames: Set<string>, until: Date, broadcast = false) {
   const [problemRows, submissionRows] = await readNovaBoardRows(exam, signal);
   const problems = novaBoardProblems(problemRows);
   const problemIds = new Map<string, string | null>();

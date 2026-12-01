@@ -28,6 +28,7 @@ async function heartbeat(session: ReturnType<typeof fixture>, input: Record<stri
   const sessionWrites: Record<string, unknown>[] = [];
   const candidateWrites: Record<string, unknown>[] = [];
   const usbBatchSizes: number[] = [];
+  let examFields: Record<string, boolean> = {};
   let preliminaryLookups = 0, evidenceLookups = 0, candidateLookups = 0;
   let locked = false;
   const createAlert = (data: Record<string, unknown>) => {
@@ -46,7 +47,11 @@ async function heartbeat(session: ReturnType<typeof fixture>, input: Record<stri
     },
     systemSetting: { findUnique: async () => null },
     clientSession: {
-      findUnique: async () => { assert.equal(locked, true); return session; },
+      findUnique: async ({ include }: { include: { exam: { select: Record<string, boolean> } } }) => {
+        assert.equal(locked, true);
+        examFields = include.exam.select;
+        return { ...session, exam: Object.fromEntries(Object.entries(session.exam).filter(([key]) => examFields[key])) };
+      },
       update: async ({ data }: { data: Record<string, unknown> }) => { sessionWrites.push(data); return { ...session, ...data }; },
       updateMany: async ({ data }: { data: Record<string, unknown> }) => { sessionWrites.push(data); return { count: 1 }; }
     },
@@ -77,13 +82,35 @@ async function heartbeat(session: ReturnType<typeof fixture>, input: Record<stri
       method: 'POST', headers: { 'content-type': 'application/json', ...(requestToken ? { authorization: `Bearer ${requestToken}` } : {}) },
       body: JSON.stringify({ sessionId: session.id, deviceId: 'desktop-device', side: 'DESKTOP', ...input })
     }));
-    return { response, body: await response.json(), sessionWrites, candidateWrites, preliminaryLookups, evidenceLookups, candidateLookups, usbBatchSizes };
+    return { response, body: await response.json(), sessionWrites, candidateWrites, preliminaryLookups, evidenceLookups, candidateLookups, usbBatchSizes, examFields };
   } finally {
     prisma.clientSession.findUnique = findUnique;
     prisma.systemSetting.findUnique = marker;
     prisma.$transaction = transaction;
   }
 }
+
+test('browser exam timing includes platform settings on desktop and skips loading them on the second camera', async () => {
+  const exam = { ...fixture().exam, platform: 'HYDRO_BROWSER', platformBaseUrl: 'https://judge.example.org',
+    platformContestId: 'contest-1', browserPolicy: { allowedExternalUrls: ['https://docs.example.org/'], blockedUrls: [] } };
+  const ticket = prisma.oJLoginTicket.findFirst;
+  prisma.oJLoginTicket.findFirst = (async () => null) as typeof ticket;
+  try {
+    const computer = await heartbeat(fixture({ exam }));
+    const phone = await heartbeat(fixture({ exam }), { side: 'MINIPROGRAM', deviceId: 'mobile-device' }, 'mobile-token');
+    assert.equal(computer.response.status, 200);
+    assert.equal(phone.response.status, 200);
+    for (const key of ['platformBaseUrl', 'platformContestId', 'browserPolicy'] as const) {
+      assert.equal(computer.examFields[key], true);
+      assert.deepEqual(computer.body.data.examTiming[key], exam[key]);
+      assert.equal(phone.examFields[key], false);
+      assert.equal(key in phone.body.data.examTiming, false);
+    }
+    assert.equal(phone.body.data.examTiming.examId, exam.id);
+  } finally {
+    prisma.oJLoginTicket.findFirst = ticket;
+  }
+});
 
 test('missing optional front camera leaves the candidate normal even when the exam enables it', async () => {
   const result = await heartbeat(fixture(), { capture: { screenOk: true, desktopCameraOk: false } });

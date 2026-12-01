@@ -214,10 +214,12 @@ test('only exact client, encoder and native detection helper paths are trusted',
     `"25","token-probe","${resourcesPath}/security/token-probe.exe"`,
     '"26","token-probe","/Other/token-probe.exe"',
     `"27","inventory-probe","${resourcesPath}/security/inventory-probe.exe"`,
-    '"28","inventory-probe","/Other/inventory-probe.exe"'
+    '"28","inventory-probe","/Other/inventory-probe.exe"',
+    `"29","screen-capture","${resourcesPath}/security/screen-capture.exe"`,
+    '"30","screen-capture","/Other/screen-capture.exe"'
   ].join('\n');
   const security = mockSecurity({ stdout: csv }, { execPath, resourcesPath, pid: 1 });
-  assert.deepEqual(Array.from(await security.disallowedProcesses()), ['unrelated.exe', 'ffmpeg.exe', 'token-probe.exe', 'inventory-probe.exe']);
+  assert.deepEqual(Array.from(await security.disallowedProcesses()), ['unrelated.exe', 'ffmpeg.exe', 'token-probe.exe', 'inventory-probe.exe', 'screen-capture.exe']);
 });
 
 test('Windows window detection reads native UTF-8 JSON without compiling PowerShell code', async () => {

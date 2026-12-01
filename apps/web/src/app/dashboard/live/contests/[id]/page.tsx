@@ -16,5 +16,5 @@ export default async function ContestLiveAdminPage({ params }: { params: Promise
   const exam = await prisma.exam.findUnique({ where: { id }, select: { id: true, name: true, platform: true, contestRule: true } });
   if (!exam) notFound();
   if (!isContestLiveSupported(exam.platform, exam.contestRule)) redirect('/dashboard/live/contests');
-  return <ContestLiveAdmin examId={exam.id} examName={exam.name} />;
+  return <ContestLiveAdmin key={exam.id} examId={exam.id} examName={exam.name} />;
 }

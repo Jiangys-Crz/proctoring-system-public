@@ -5,13 +5,42 @@ import { canManageExam } from '@/lib/permissions';
 import { fail, ok, options, toErrorMessage } from '@/lib/http';
 import { IGNORED_SUBMISSION_STATUS, scaledSubmissionScore } from '@/lib/contest-rules';
 
-export async function GET(_request: Request, context: { params: Promise<{ id: string }> }) {
+export async function GET(request: Request, context: { params: Promise<{ id: string }> }) {
   try {
     const user = await requireUser();
     const { id } = await context.params;
     if (!(await canManageExam(user, id))) return fail('无权查看该考试的递交记录', 403);
     const exam = await prisma.exam.findUnique({ where: { id }, select: { id: true, contestRule: true } });
     if (!exam) return fail('考试不存在', 404);
+
+    const params = new URL(request.url).searchParams;
+    if (params.get('view') === 'page') {
+      const timestamp = params.get('before');
+      const beforeId = params.get('beforeId');
+      const before = timestamp ? new Date(timestamp) : null;
+      if ((timestamp !== null || beforeId !== null) && (!before || !Number.isFinite(+before) || !beforeId || beforeId.length > 191)) {
+        return fail('提交记录分页位置无效', 400);
+      }
+      const pageSize = 50;
+      const rows = await prisma.contestSubmission.findMany({
+        where: { examId: id, ...(before && beforeId ? { OR: [
+          { createdAt: { lt: before } }, { createdAt: before, id: { lt: beforeId } },
+        ] } : {}) },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: pageSize + 1,
+        select: {
+          id: true, lang: true, status: true, statusText: true, score: true, createdAt: true,
+          passedTestCases: true, totalTestCases: true, candidate: { select: { examNumber: true, name: true, teamName: true } },
+          problem: { select: { order: true, label: true, title: true, sourceDeleted: true, score: true, hydroScore: true } },
+        },
+      });
+      const more = rows.length > pageSize;
+      if (more) rows.pop();
+      const last = rows.at(-1);
+      return ok({
+        rows: rows.map(row => ({ ...row, score: scaledSubmissionScore(exam.contestRule, row.score, row.problem.score, row.problem.hydroScore) })),
+        next: more && last ? { before: last.createdAt, beforeId: last.id } : null,
+      });
+    }
 
     // Independent judge nodes write results asynchronously while the list reads local records.
     const submissions = await prisma.contestSubmission.findMany({

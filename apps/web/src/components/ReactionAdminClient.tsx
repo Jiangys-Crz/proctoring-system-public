@@ -201,7 +201,7 @@ export function ReactionAdminClient({ examId }: { examId: string }) {
               <p className="muted">推荐 <strong>1080 × 1920 像素（9:16）</strong>。支持静态 PNG、JPEG、WebP，单张不超过 <strong>4 MiB</strong>，最多 1600 万像素、单边不超过 8192 像素。</p>
               <p className="muted">其他比例会等比放大并居中裁切。摄像头、信息卡和桌面会覆盖背景的中部，请把背景标题或装饰放在顶部、底部及边缘，先用右侧预览检查。</p>
               <label>字体风格<select aria-label="字体风格" value={draft.presentation.fontPreset} onChange={event => editPresentation({ fontPreset: event.target.value as ReactionPresentationView['fontPreset'] })}><option value="broadcast">比赛播报</option><option value="classic">经典风格</option></select></label>
-              <p className="muted">在编辑考试的「考试设置」中选择按学校或学院名称匹配。徽章由超级管理员在系统设置维护，未匹配时使用默认徽章。</p>
+              <p className="muted">组织 LOGO 从协会官网同步。可在「编辑考试 → 考试设置」选择按学校或学院名称匹配。没有匹配的组织时使用默认标识。</p>
               <div><button className="button" type="button" onClick={() => void save()}>{busy ? <LoaderCircle size={17} className="spin" /> : <Save size={17} />}保存视频外观</button></div>
             </div>
             <ReactionAppearancePreview endpoint={endpoint} backgroundUrl={draft.presentation.backgroundPath ? assetUrl(draft.presentation.backgroundPath) : undefined} fontPreset={draft.presentation.fontPreset} candidates={data?.candidates || []} refresh={refresh} />

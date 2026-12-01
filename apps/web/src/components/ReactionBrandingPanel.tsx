@@ -1,162 +1,126 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
-import { ImagePlus, Pencil, RefreshCw, RotateCcw, Save, Trash2, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { AlertCircle, Building2, CheckCircle2, ChevronLeft, ChevronRight, Clock3, ExternalLink, Pencil, RefreshCw, Search } from 'lucide-react';
 import type { ReactionBrandingView } from '@/lib/reaction-branding-contract';
 import { api } from './api';
 import styles from './ReactionBrandingPanel.module.css';
 
 const endpoint = '/api/settings/reaction-branding';
-const imageTypes = ['image/png', 'image/jpeg', 'image/webp'];
-type OrganizationBadge = ReactionBrandingView['organizations'][number];
+const pageSize = 24;
+const syncTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+type Organization = ReactionBrandingView['organizations'][number];
 
-function selectedImage(file?: File) {
-  if (!file) return;
-  if (!imageTypes.includes(file.type) || !file.size || file.size > 4 * 1024 ** 2) throw new Error('请选择不超过 4 MiB 的 PNG、JPEG 或 WebP 图片');
-  return file;
+function organizationLabel(item: Organization) {
+  return item.kind === 'school' ? `${item.universityName} · ${item.name}` : item.name;
 }
-function useImagePreview(file?: File) {
-  const [url, setUrl] = useState('');
-  useEffect(() => {
-    if (!file) { setUrl(''); return; }
-    const value = URL.createObjectURL(file); setUrl(value);
-    return () => URL.revokeObjectURL(value);
-  }, [file]);
-  return url;
-}
-function BadgePreview({ src, label, compact = false }: { src?: string; label: string; compact?: boolean }) {
-  return <div className={`${styles.badge} ${compact ? styles.compactBadge : ''}`}>
-    {src ? <img src={src} alt={label} /> : <ImagePlus size={compact ? 24 : 32} aria-hidden="true" />}
-  </div>;
+
+function DefaultLogo({ data, busy, save }: {
+  data: ReactionBrandingView;
+  busy: boolean;
+  save: (id: string | null) => Promise<boolean>;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [selected, setSelected] = useState('');
+  const options = new Map<string, Organization>();
+  for (const org of data.organizations) {
+    if (!options.has(org.logoId)) options.set(org.logoId, org);
+  }
+  const current = options.get(data.defaultBadge.logoId || '');
+  return <section className={styles.defaultLogo} aria-label="默认标识">
+    <img src={data.defaultBadge.previewUrl + '?size=thumbnail'} alt="当前默认标识" width="40" height="40" />
+    <div className={styles.defaultBody}>
+      <h3>默认标识</h3>
+      {editing ? <form className={styles.defaultForm} onSubmit={async event => {
+        event.preventDefault();
+        if (await save(selected || null)) setEditing(false);
+      }}>
+        <select aria-label="选择默认标识" value={selected} disabled={busy} onChange={event => setSelected(event.target.value)}>
+          <option value="">通用占位图</option>
+          {Array.from(options, ([id, org]) => <option key={id} value={id}>{organizationLabel(org)}</option>)}
+        </select>
+        <button className="button compact-button" type="submit" disabled={busy}>保存</button>
+        <button className="button secondary compact-button" type="button" disabled={busy} onClick={() => setEditing(false)}>取消</button>
+      </form> : <p>组织未匹配时显示{current ? `「${organizationLabel(current)}」的 LOGO` : '通用占位图'}。</p>}
+    </div>
+    {!editing && <button type="button" className="button secondary compact-button" disabled={busy || !data.syncedAt} onClick={() => {
+      setSelected(current?.logoId || ''); setEditing(true);
+    }}><Pencil size={14} aria-hidden="true" />更改</button>}
+  </section>;
 }
 
 export function ReactionBrandingPanel() {
-  const [data, setData] = useState<ReactionBrandingView | null>(null);
-  const [busy, setBusy] = useState('');
+  const [data, setData] = useState<ReactionBrandingView>();
+  const [busy, setBusy] = useState<'load' | 'sync' | 'save' | null>('load');
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
-  const [name, setName] = useState('');
-  const [organizationFile, setOrganizationFile] = useState<File>();
-  const [defaultFile, setDefaultFile] = useState<File>();
   const [search, setSearch] = useState('');
-  const organizationInput = useRef<HTMLInputElement>(null), defaultInput = useRef<HTMLInputElement>(null);
-  const organizationPreview = useImagePreview(organizationFile), defaultPreview = useImagePreview(defaultFile);
+  const [page, setPage] = useState(1);
 
   useEffect(() => {
-    const abort = new AbortController();
-    void api<ReactionBrandingView>(endpoint, { signal: abort.signal, cache: 'no-store' }).then(setData)
-      .catch(cause => { if (!abort.signal.aborted) setError(cause instanceof Error ? cause.message : '组织徽章设置加载失败'); });
-    return () => abort.abort();
+    const request = new AbortController();
+    api<ReactionBrandingView>(endpoint, { signal: request.signal, cache: 'no-store' })
+      .then(value => { if (!request.signal.aborted) setData(value); })
+      .catch(cause => { if (!request.signal.aborted) setError(cause instanceof Error ? cause.message : '组织目录加载失败'); })
+      .finally(() => { if (!request.signal.aborted) setBusy(null); });
+    return () => request.abort();
   }, []);
 
-  async function mutate(key: string, success: string, action: () => Promise<unknown>) {
-    setBusy(key); setError(''); setMessage('');
+  async function update(action: 'sync' | 'save', id?: string | null) {
+    if (busy) return false;
+    setBusy(action); setError(''); setMessage('');
     try {
-      await action();
-      setData(await api<ReactionBrandingView>(endpoint, { cache: 'no-store' }));
-      setMessage(success); return true;
-    } catch (cause) { setError(cause instanceof Error ? cause.message : '组织徽章操作失败'); return false; }
-    finally { setBusy(''); }
-  }
-  function pick(file: File | undefined, setter: (value: File | undefined) => void, input: HTMLInputElement) {
-    try { setter(selectedImage(file)); setError(''); }
-    catch (cause) { setter(undefined); input.value = ''; setError(cause instanceof Error ? cause.message : '图片不正确'); }
-  }
-  async function addOrganization() {
-    if (!organizationFile || !name.trim()) return;
-    const body = new FormData(); body.set('kind', 'organization'); body.set('name', name); body.set('file', organizationFile);
-    if (await mutate('add', '组织徽章已添加。后续生成的视频会按组织名称自动选用。', () => api(endpoint, { method: 'POST', body }))) {
-      setName(''); setOrganizationFile(undefined); if (organizationInput.current) organizationInput.current.value = '';
-    }
-  }
-  async function replaceOrganization(existingName: string, file: File) {
-    const body = new FormData(); body.set('kind', 'organization'); body.set('name', existingName); body.set('existingName', existingName); body.set('replace', 'true'); body.set('file', file);
-    return mutate('replace', '组织徽章已替换；已有成片需要重新生成才能应用。', () => api(endpoint, { method: 'POST', body }));
-  }
-  async function renameOrganization(existingName: string, nextName: string) {
-    return mutate('rename', '组织名称已修改。请确保考生资料中用于匹配的学校或学院名称与它一致。', () => api(endpoint, { method: 'PATCH', body: JSON.stringify({ name: existingName, newName: nextName }) }));
-  }
-  async function deleteOrganization(existingName: string) {
-    return mutate('delete', '组织徽章映射已删除；未匹配组织将使用全局默认徽章。', () => api(endpoint, { method: 'DELETE', body: JSON.stringify({ name: existingName }) }));
-  }
-  async function saveDefault() {
-    if (!defaultFile) return;
-    const body = new FormData(); body.set('kind', 'default'); body.set('file', defaultFile);
-    if (data?.defaultBadge.logoId) { body.set('replace', 'true'); body.set('existingName', 'default'); }
-    if (await mutate('default', '全局默认徽章已保存，未匹配组织时会使用该徽章。', () => api(endpoint, { method: 'POST', body }))) {
-      setDefaultFile(undefined); if (defaultInput.current) defaultInput.current.value = '';
-    }
-  }
-  async function resetDefault() {
-    if (await mutate('reset-default', '已恢复内置中性默认徽章。', () => api(endpoint, { method: 'DELETE', body: '{}' }))) {
-      setDefaultFile(undefined); if (defaultInput.current) defaultInput.current.value = '';
-    }
+      const result = await api<ReactionBrandingView>(endpoint, action === 'sync'
+        ? { method: 'POST', body: '{}', timeoutMs: 600_000 }
+        : { method: 'PATCH', body: JSON.stringify({ defaultLogoId: id }) });
+      setData(result);
+      setMessage(action === 'sync' ? `组织目录已同步，共 ${result.organizations.length} 个组织。` : '默认标识已保存。');
+      return true;
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : action === 'sync' ? '同步失败，请重试。' : '默认标识保存失败。');
+      return false;
+    } finally { setBusy(null); }
   }
 
-  const organizations = data?.organizations.filter(item => item.name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())) || [];
+  const keyword = search.trim().toLocaleLowerCase();
+  const matches = (data?.organizations || []).filter(org => organizationLabel(org).toLocaleLowerCase().includes(keyword));
+  const pages = Math.ceil(matches.length / pageSize);
+  const currentPage = Math.max(1, Math.min(page, pages));
+  const visible = matches.slice((currentPage - 1) * pageSize, currentPage * pageSize);
   return <div className={styles.panel}>
-    {error ? <div className={styles.error} role="alert">{error}</div> : null}
-    {message ? <div className={styles.message} role="status">{message}</div> : null}
-    <div className={styles.heading}><span className="muted">{data ? `${data.organizations.length} 个组织 · 上限 ${data.limit}` : '正在加载组织徽章…'}</span><button type="button" className="button secondary compact-button" disabled={Boolean(busy)} onClick={() => void mutate('refresh', '组织徽章设置已刷新。', async () => {})}><RefreshCw size={16} className={busy === 'refresh' ? 'spin' : undefined} />刷新</button></div>
-    <fieldset className={`form ${styles.fields}`} disabled={Boolean(busy) || !data}>
-      <div className={styles.settingsGrid}>
-        <section className={styles.settingCard} aria-label="添加组织徽章">
-          <h3>添加组织徽章</h3>
-          <div className={styles.uploadLayout}>
-            <BadgePreview src={organizationPreview} label="待添加的组织徽章预览" />
-            <div className={styles.uploadFields}>
-              <label>组织名称<input aria-label="组织名称" value={name} maxLength={200} placeholder="与考生的学校或学院名称一致" onChange={event => setName(event.target.value)} /></label>
-              <label>徽章图片<input ref={organizationInput} aria-label="新增组织徽章图片" type="file" accept="image/png,image/jpeg,image/webp" onChange={event => pick(event.target.files?.[0], setOrganizationFile, event.target)} /></label>
-            </div>
-          </div>
-          <div className={styles.actions}><button type="button" className="button" disabled={!name.trim() || !organizationFile || Boolean(data && data.organizations.length >= data.limit)} onClick={() => void addOrganization()}><ImagePlus size={16} />{busy === 'add' ? '添加中…' : '添加组织徽章'}</button></div>
-        </section>
-        <section className={styles.settingCard} aria-label="全局默认徽章">
-          <h3>全局默认徽章</h3>
-          <div className={styles.uploadLayout}>
-            <BadgePreview src={defaultPreview || data?.defaultBadge.previewUrl} label={defaultPreview ? '待保存的默认徽章预览' : '当前全局默认徽章'} />
-            <div className={styles.uploadFields}>
-              <p className="muted">{defaultPreview ? '已选择新图片，保存后生效。' : data?.defaultBadge.logoId ? '当前使用自定义默认徽章。' : '当前使用内置中性徽章。'}</p>
-              <label>替换默认徽章<input ref={defaultInput} aria-label="默认徽章图片" type="file" accept="image/png,image/jpeg,image/webp" onChange={event => pick(event.target.files?.[0], setDefaultFile, event.target)} /></label>
-            </div>
-          </div>
-          <div className={styles.actions}><button type="button" className="button" disabled={!defaultFile} onClick={() => void saveDefault()}><Save size={16} />保存默认徽章</button><button type="button" className="button secondary" disabled={!data?.defaultBadge.logoId} onClick={() => void resetDefault()}><RotateCcw size={16} />恢复内置默认</button></div>
-        </section>
+    <header className={styles.header}>
+      <div>
+        <h2>组织管理</h2>
+        <p>从<a href="https://example.org" target="_blank" rel="noreferrer">协会官网<ExternalLink size={12} aria-hidden="true" /></a>同步学校、学院和组织 LOGO。</p>
       </div>
-      <section className={styles.organizations} aria-label="已配置的组织徽章">
-        <div className={styles.heading}><h3>已配置的组织</h3><input className={styles.search} aria-label="搜索组织徽章" value={search} onChange={event => setSearch(event.target.value)} placeholder="搜索组织名称" /></div>
-        {organizations.length ? organizations.map(item => <OrganizationBadgeRow key={item.name} item={item} rename={renameOrganization} replace={replaceOrganization} remove={deleteOrganization} setError={setError} />) : <p className="muted">{search ? '没有匹配的组织。' : '尚未添加组织徽章；目前使用全局默认徽章。'}</p>}
-      </section>
-    </fieldset>
+      <button className="button" type="button" disabled={busy !== null} onClick={() => void update('sync')}>
+        <RefreshCw size={16} className={busy === 'sync' ? styles.spin : ''} aria-hidden="true" />{busy === 'sync' ? '同步中…' : '同步组织'}
+      </button>
+    </header>
+    {error && <div className={styles.error} role="alert"><AlertCircle size={16} aria-hidden="true" />{error}</div>}
+    {message && <div className={styles.success} role="status"><CheckCircle2 size={16} aria-hidden="true" />{message}</div>}
+    {data && <DefaultLogo key={data.syncedAt || 'initial'} data={data} busy={busy !== null} save={id => update('save', id)} />}
+    <section aria-label="组织目录" aria-busy={busy === 'load'} className={styles.directory}>
+      <div className={styles.toolbar}>
+        <div className={styles.directoryMeta}>
+          <div className={styles.directoryTitle}><h3>组织目录</h3>{data && <span>{keyword ? `${matches.length} / ${data.organizations.length}` : data.organizations.length}</span>}</div>
+          {data && <p className={styles.time}><Clock3 size={13} aria-hidden="true" />{data.syncedAt ? <>上次同步 <time dateTime={data.syncedAt}>{syncTime.format(new Date(data.syncedAt))}</time></> : '尚未同步'}</p>}
+        </div>
+        <label className={styles.search}><Search size={16} aria-hidden="true" /><input type="search" aria-label="搜索组织" placeholder="搜索学校或学院" value={search} onChange={event => { setSearch(event.target.value); setPage(1); }} /></label>
+      </div>
+      {visible.length ? <ul className={styles.grid}>
+        {visible.map(org => <li key={JSON.stringify([org.kind, org.universityName, org.name])}>
+          <span className={styles.logo}><img src={org.previewUrl + '?size=thumbnail'} alt={`${org.name} LOGO`} loading="lazy" decoding="async" width="48" height="48" /></span>
+          <div className={styles.cardText}><strong>{org.name}</strong><small>{org.kind === 'school' ? `学院 · ${org.universityName}` : '学校'}</small></div>
+        </li>)}
+      </ul> : <div className={styles.empty}><Building2 size={26} aria-hidden="true" />
+        <p>{busy === 'load' ? '正在加载组织目录…' : error && !data ? '组织目录暂不可用' : keyword ? '没有匹配的学校或学院' : data?.syncedAt ? '官网目录中暂无可同步的组织 LOGO' : '点击「同步组织」获取官网组织目录'}</p>
+      </div>}
+      {pages > 1 && <nav aria-label="组织目录分页" className={styles.pagination}>
+        <button type="button" aria-label="上一页" disabled={currentPage === 1} onClick={() => setPage(currentPage - 1)}><ChevronLeft size={16} /></button>
+        <span aria-live="polite">{currentPage} / {pages}</span>
+        <button type="button" aria-label="下一页" disabled={currentPage === pages} onClick={() => setPage(currentPage + 1)}><ChevronRight size={16} /></button>
+      </nav>}
+    </section>
   </div>;
-}
-
-function OrganizationBadgeRow({ item, rename, replace, remove, setError }: {
-  item: OrganizationBadge;
-  rename: (name: string, newName: string) => Promise<boolean>;
-  replace: (name: string, file: File) => Promise<boolean>;
-  remove: (name: string) => Promise<boolean>;
-  setError: (message: string) => void;
-}) {
-  const [editing, setEditing] = useState<'name' | 'image' | 'delete' | null>(null);
-  const [name, setName] = useState(item.name);
-  const [file, setFile] = useState<File>();
-  const preview = useImagePreview(file);
-  function close() { setEditing(null); setFile(undefined); setName(item.name); }
-  return <article className={styles.organizationCard}>
-    <div className={styles.organizationSummary}>
-      <BadgePreview src={item.previewUrl} label={`${item.name} 徽章`} compact />
-      <strong className={styles.organizationName}>{item.name}</strong>
-      <div className={styles.actions}>
-        <button type="button" className="button secondary compact-button" aria-label={`替换 ${item.name} 徽章`} onClick={() => { close(); setEditing('image'); }}><ImagePlus size={15} />替换徽章</button>
-        <button type="button" className="button secondary compact-button" aria-label={`修改 ${item.name} 名称`} onClick={() => { close(); setEditing('name'); }}><Pencil size={15} />修改名称</button>
-        <button type="button" className="button secondary compact-button" aria-label={`删除 ${item.name} 徽章`} onClick={() => { close(); setEditing('delete'); }}><Trash2 size={15} />删除</button>
-      </div>
-    </div>
-    {editing ? <div className={styles.editor}>
-      {editing === 'name' ? <><label>新组织名称<input aria-label={`重命名 ${item.name}`} value={name} maxLength={200} onChange={event => setName(event.target.value)} /></label><div className={styles.actions}><button type="button" className="button" disabled={!name.trim() || name === item.name} onClick={() => void rename(item.name, name).then(saved => { if (saved) close(); })}><Save size={15} />保存名称</button><button type="button" className="button secondary" onClick={close}><X size={15} />取消</button></div></> : null}
-      {editing === 'image' ? <><div className={styles.uploadLayout}><BadgePreview src={preview || item.previewUrl} label={`${item.name} 替换预览`} compact /><label>新徽章图片<input aria-label={`选择 ${item.name} 新徽章`} type="file" accept="image/png,image/jpeg,image/webp" onChange={event => { try { setFile(selectedImage(event.target.files?.[0])); setError(''); } catch (cause) { setFile(undefined); event.target.value = ''; setError(cause instanceof Error ? cause.message : '图片不正确'); } }} /></label></div><div className={styles.actions}><button type="button" className="button" disabled={!file} onClick={() => file && void replace(item.name, file).then(saved => { if (saved) close(); })}><Save size={15} />保存替换</button><button type="button" className="button secondary" onClick={close}><X size={15} />取消</button></div></> : null}
-      {editing === 'delete' ? <><p>删除“{item.name}”的徽章映射后，该组织后续生成的视频将使用默认徽章。已有成片保持不变。</p><div className={styles.actions}><button type="button" className="button danger" aria-label={`确认删除 ${item.name} 徽章`} onClick={() => void remove(item.name)}><Trash2 size={15} />确认删除</button><button type="button" className="button secondary" onClick={close}><X size={15} />取消</button></div></> : null}
-    </div> : null}
-  </article>;
 }

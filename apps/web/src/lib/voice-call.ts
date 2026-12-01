@@ -22,7 +22,7 @@ const Input = z.discriminatedUnion('action', [
   z.object({ action: z.literal('MEDIA_CLOSE'), callId: Id, resource: z.string().uuid() })
 ]);
 type CallWithSession = Prisma.VoiceCallGetPayload<{ include: { session: { include: { exam: true; candidate: true } }; caller: true } }>;
-type Actor = { side: VoiceSide; user?: User; request: Request };
+type Actor = { side: VoiceSide; user?: Pick<User, 'id' | 'role'>; request: Request };
 const include = { session: { include: { exam: true, candidate: true } }, caller: true } as const;
 const liveStatuses = ['APPROVED', 'IN_EXAM', 'LOCKED', 'OFFLINE'];
 export const VOICE_RING_MS = 45_000;

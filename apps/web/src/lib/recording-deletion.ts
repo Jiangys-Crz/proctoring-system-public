@@ -13,7 +13,7 @@ export const DeleteRecordingsSchema = z.union([
   z.object({ alertIds: z.array(z.string().min(1)).min(1).max(100) }).strict()
 ]);
 export const RECORDING_CHANNELS = ['DESKTOP_SCREEN', 'DESKTOP_CAMERA', 'MOBILE_CAMERA', 'EVIDENCE_CLIP'] as const;
-export async function deleteRecordings(user: User, input: z.infer<typeof DeleteRecordingsSchema>) {
+export async function deleteRecordings(user: Pick<User, 'id' | 'role'>, input: z.infer<typeof DeleteRecordingsSchema>) {
   const wholeExam = 'examIds' in input;
   const alerts = wholeExam ? [] : await prisma.alert.findMany({ where: { id: { in: input.alertIds } } });
   if (!wholeExam && new Set(alerts.map(a => a.id)).size !== new Set(input.alertIds).size) throw new AuthError('录像记录不存在', 404);

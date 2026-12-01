@@ -19,11 +19,11 @@ export const ReactionPresentationSchema = z.object({
   version: z.literal(1).default(1),
   fontPreset: z.enum(['broadcast', 'classic']).default('broadcast'),
   backgroundPath: assetPath.optional(), defaultLogoPath: assetPath.optional(), defaultLogoId: z.string().cuid().optional(),
-  teamLogos: z.array(z.object({ teamId: z.string().min(1).max(100), ...logoReference }).strict().refine(oneLogoReference, '校徽必须选择素材库或旧版素材中的一种')).max(200).default([]),
-  schoolLogos: z.array(z.object({ schoolName: z.string().trim().min(1).max(200), ...logoReference }).strict().refine(oneLogoReference, '校徽必须选择素材库或旧版素材中的一种')).max(100).default([])
-}).strict().refine(value => new Set(value.schoolLogos.map(item => item.schoolName)).size === value.schoolLogos.length, '每个学校名称只能绑定一个校徽')
-  .refine(value => new Set(value.teamLogos.map(item => item.teamId)).size === value.teamLogos.length, '每个队伍只能绑定一个校徽')
-  .refine(value => !value.defaultLogoPath || !value.defaultLogoId, '默认校徽只能选择一种来源');
+  teamLogos: z.array(z.object({ teamId: z.string().min(1).max(100), ...logoReference }).strict().refine(oneLogoReference, '组织 LOGO 必须选择素材库或旧版素材中的一种')).max(200).default([]),
+  schoolLogos: z.array(z.object({ schoolName: z.string().trim().min(1).max(200), ...logoReference }).strict().refine(oneLogoReference, '组织 LOGO 必须选择素材库或旧版素材中的一种')).max(100).default([])
+}).strict().refine(value => new Set(value.schoolLogos.map(item => item.schoolName)).size === value.schoolLogos.length, '每个学校名称只能绑定一个组织 LOGO')
+  .refine(value => new Set(value.teamLogos.map(item => item.teamId)).size === value.teamLogos.length, '每个队伍只能绑定一个组织 LOGO')
+  .refine(value => !value.defaultLogoPath || !value.defaultLogoId, '默认组织 LOGO 只能选择一种来源');
 export type ReactionPresentation = z.infer<typeof ReactionPresentationSchema>;
 export const defaultReactionPresentation = (): ReactionPresentation => ({ version: 1, fontPreset: 'broadcast', teamLogos: [], schoolLogos: [] });
 
@@ -56,7 +56,7 @@ function presentationLibraryBindings(value: ReactionPresentation) {
 /** Archived library entries remain available to render their existing bindings. */
 export async function resolveReactionLogoAsset(examId: string, reference?: ReactionLogoReference | null) {
   if (!reference?.path && !reference?.logoId) return null;
-  if (!oneLogoReference(reference)) throw new UploadSecurityError('校徽来源不正确');
+  if (!oneLogoReference(reference)) throw new UploadSecurityError('组织 LOGO 来源不正确');
   if (reference.path) {
     reactionAssetFilename(examId, reference.path);
     return { path: reference.path, archived: false };
@@ -91,27 +91,33 @@ export async function validateReactionPresentationAssets(examId: string, value: 
     const byId = new Map(entries.map(item => [item.id, item]));
     for (const [binding, id] of bindings) {
       const entry = byId.get(id);
-      if (!entry) throw new UploadSecurityError('选择的校徽不存在，请刷新素材库');
-      if (entry.archivedAt && previousBindings.get(binding) !== id) throw new UploadSecurityError('该校徽已归档，请选择其他素材；已有绑定可以继续使用', 409);
+      if (!entry) throw new UploadSecurityError('选择的组织 LOGO 不存在，请刷新素材库');
+      if (entry.archivedAt && previousBindings.get(binding) !== id) throw new UploadSecurityError('该组织 LOGO 已归档，请选择其他素材；已有绑定可以继续使用', 409);
     }
     for (const entry of entries) await readReactionAsset('logo-library', entry.objectPath);
   }
 }
 
-export async function storeReactionAsset(examId: string, file: File, kind: 'background' | 'logo', options: { storage?: StorageSettings; signal?: AbortSignal } = {}) {
+export async function storeReactionAsset(examId: string, file: File, kind: 'background' | 'logo', options: { storage?: StorageSettings; signal?: AbortSignal; officialLogo?: boolean } = {}) {
   const mimeFormats: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpeg', 'image/webp': 'webp' };
+  if (options.officialLogo) mimeFormats['image/gif'] = 'gif';
   if (!mimeFormats[file.type] || file.size === 0) throw new UploadSecurityError('仅支持 PNG、JPEG、WebP 图片');
-  if (file.size > REACTION_ASSET_MAX_BYTES) throw new UploadSecurityError('图片不能超过 4 MiB', 413);
+  if (options.officialLogo && file.size > 32 * 1024 ** 2) throw new UploadSecurityError('官网 LOGO 超过 32 MiB', 413);
+  if (!options.officialLogo && file.size > REACTION_ASSET_MAX_BYTES) throw new UploadSecurityError('图片不能超过 4 MiB', 413);
   const image = await processMedia(async () => {
     try {
       const input = Buffer.from(await file.arrayBuffer());
       const decoder = sharp(input, { limitInputPixels: MAX_PIXELS, failOn: 'warning', animated: false });
       const metadata = await decoder.metadata();
-      if (metadata.format !== mimeFormats[file.type] || !metadata.width || !metadata.height || metadata.width * metadata.height > MAX_PIXELS || metadata.width > 8192 || metadata.height > 8192 || (metadata.pages || 1) !== 1) throw new Error('Invalid image');
+      if (metadata.format !== mimeFormats[file.type] || !metadata.width || !metadata.height || metadata.width * metadata.height > MAX_PIXELS || metadata.width > 8192 || metadata.height > 8192 || (!options.officialLogo && (metadata.pages || 1) !== 1)) throw new Error('Invalid image');
       const limit = kind === 'background' ? 1920 : 1024;
       // Re-encoding strips EXIF, external metadata and appended non-image bytes.
       return await decoder.rotate().resize({ width: limit, height: limit, fit: 'inside', withoutEnlargement: true }).png({ compressionLevel: 9 }).toBuffer();
-    } catch { throw new UploadSecurityError('图片无法解码，或超过 1600 万像素；请上传静态 PNG、JPEG、WebP'); }
+    } catch {
+      throw new UploadSecurityError(options.officialLogo
+        ? '官网 LOGO 无法解码或超过图片尺寸限制'
+        : '图片无法解码，或超过 1600 万像素，请上传静态 PNG、JPEG、WebP');
+    }
   }, options.signal);
   if (image.length > REACTION_ASSET_MAX_BYTES) throw new UploadSecurityError('处理后的图片超过 4 MiB，请降低图片尺寸', 413);
   const filename = `${randomUUID()}.png`;

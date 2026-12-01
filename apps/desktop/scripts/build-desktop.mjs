@@ -9,6 +9,7 @@ for (const script of [
   'scripts/prepare-windows-launcher.mjs',
   'scripts/prepare-windows-screen-control.mjs',
   'scripts/prepare-windows-inventory.mjs',
+  'scripts/prepare-windows-capture.mjs',
   require.resolve('typescript/bin/tsc'),
   'scripts/copy-assets.mjs',
 ]) {

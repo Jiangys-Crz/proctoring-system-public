@@ -51,6 +51,7 @@
     !insertmacro ProctorCheckElectronFile "resources\security\elevate-client.exe"
     !insertmacro ProctorCheckElectronFile "resources\security\screen-control-guard.exe"
     !insertmacro ProctorCheckElectronFile "resources\security\inventory-probe.exe"
+    !insertmacro ProctorCheckElectronFile "resources\security\screen-capture.exe"
     !insertmacro ProctorCheckElectronFile "resources\ffmpeg\ffmpeg.exe"
   !macroend
 !endif

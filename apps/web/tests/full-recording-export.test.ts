@@ -38,7 +38,7 @@ function routeFixture() {
 test('full recording archive stays authenticated and scoped, stores original bytes and lists offline gaps', async () => {
   const get = routeFixture();
   const root = await mkdtemp(path.join(os.tmpdir(), 'proctor-full-recording-test.'));
-  const before = { settings: prisma.systemSetting.findUnique, records: prisma.mediaSegment.findMany, count: prisma.mediaSegment.count };
+  const before = { settings: prisma.systemSetting.findUnique, records: prisma.mediaSegment.findMany, file: prisma.mediaSegment.findFirst, count: prisma.mediaSegment.count };
   const savedSessionSecret = process.env.SESSION_SECRET;
   process.env.SESSION_SECRET = 'full-recording-synthetic-test-secret';
   const beganAt = new Date('2026-11-30T01:00:00Z');
@@ -65,6 +65,10 @@ test('full recording archive stays authenticated and scoped, stores original byt
     return rows.filter(row => row.id.startsWith(id.startsWith) && (!id.equals || row.id === id.equals));
   };
   prisma.mediaSegment.findMany = (async (query: Parameters<typeof allowedRows>[0]) => allowedRows(query)) as never;
+  prisma.mediaSegment.findFirst = (async (query: Parameters<typeof allowedRows>[0] & { select: unknown }) => {
+    assert.deepEqual(query.select, { objectPath: true });
+    return allowedRows(query)[0] ?? null;
+  }) as never;
   prisma.mediaSegment.count = (async (query: Parameters<typeof allowedRows>[0]) => allowedRows(query).length) as never;
   try {
     assert.equal((await get('examId=exam&download=1', false)).status, 401);
@@ -101,7 +105,7 @@ test('full recording archive stays authenticated and scoped, stores original byt
     } finally { await reader.close(); }
   } finally {
     prisma.systemSetting.findUnique = before.settings;
-    prisma.mediaSegment.findMany = before.records;
+    prisma.mediaSegment.findMany = before.records; prisma.mediaSegment.findFirst = before.file;
     prisma.mediaSegment.count = before.count;
     if (savedSessionSecret === undefined) delete process.env.SESSION_SECRET;
     else process.env.SESSION_SECRET = savedSessionSecret;

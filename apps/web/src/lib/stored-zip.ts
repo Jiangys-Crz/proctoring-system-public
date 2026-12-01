@@ -1,5 +1,6 @@
 import { Readable } from 'node:stream';
 import { ZipFile } from 'yazl';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
 
 export type StoredZipEntry = {
   path: string;
@@ -27,7 +28,7 @@ export function streamStoredZip(entries: StoredZipEntry[], signal?: AbortSignal)
   zip.on('error', () => output.destroy(new Error('Archive export source could not be read')));
   output.once('close', stop);
   signal?.addEventListener('abort', abort, { once: true });
-  for (const entry of entries) {
+  function register(entry: StoredZipEntry) {
     zip.addReadStreamLazy(entry.path, { size: entry.size, compress: false, mtime: entry.modifiedAt }, callback => {
       // yazl ignores the stream argument when an error is supplied.
       const finish = callback as (error: Error | null, stream?: Readable) => void;
@@ -66,7 +67,15 @@ export function streamStoredZip(entries: StoredZipEntry[], signal?: AbortSignal)
       try { await iterator.return?.(); } catch { /* cancellation completed */ }
     }
   }, { highWaterMark: 256 * 1024, size: chunk => chunk.byteLength });
-  zip.end({ forceZip64Format: true, comment: '' });
+  async function registerEntries() {
+    for (let index = 0; index < entries.length; index++) {
+      if (index && index % 128 === 0) await yieldTurn();
+      if (stopped || output.destroyed || signal?.aborted) return;
+      register(entries[index]);
+    }
+    zip.end({ forceZip64Format: true, comment: '' });
+  }
   if (signal?.aborted) abort();
+  else void registerEntries().catch(() => output.destroy(new Error('Archive export source could not be read')));
   return body;
 }

@@ -217,8 +217,23 @@ export function ContestDisplay({ examId, displayKey }: { examId: string; display
   const [fullscreenError, setFullscreenError] = useState('');
   const [controlsVisible, setControlsVisible] = useState(true);
 
+  const running = Boolean(snapshot && !snapshot.settings.hidden);
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 100);
+    if (!running) return;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    function sync() {
+      clearInterval(timer);
+      if (!document.hidden) {
+        setNow(Date.now());
+        timer = setInterval(() => setNow(Date.now()), 100);
+      }
+    }
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', sync); };
+  }, [running]);
+
+  useEffect(() => {
     setCanFullscreen(document.fullscreenEnabled);
     const update = () => setFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener('fullscreenchange', update);
@@ -238,7 +253,6 @@ export function ContestDisplay({ examId, displayKey }: { examId: string; display
     }
     document.addEventListener('keydown', toggleByKey);
     return () => {
-      clearInterval(timer);
       clearTimeout(hideControls);
       document.removeEventListener('fullscreenchange', update);
       document.removeEventListener('keydown', toggleByKey);

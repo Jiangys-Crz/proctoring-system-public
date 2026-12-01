@@ -9,5 +9,5 @@ export default async function ProblemDetailPage({ params, searchParams }: { para
   const bankAccess = user.role === 'SUPER_ADMIN';
   const examId = typeof query.examId === 'string' ? query.examId : undefined;
   if (!await canAccessHydroProblem(user, id, examId)) redirect('/dashboard/exams');
-  return <ProblemDetailPageClient problemId={id} canManage={bankAccess} examId={examId} />;
+  return <ProblemDetailPageClient key={id} problemId={id} canManage={bankAccess} examId={examId} />;
 }

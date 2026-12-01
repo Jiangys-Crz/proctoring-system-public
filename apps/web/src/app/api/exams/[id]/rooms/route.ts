@@ -5,7 +5,7 @@ import { isPublicTestExam } from '@/lib/public-test';
 import { AuthError, requireUser } from '@/lib/auth';
 import { canManageExam, getExamAccess, monitorRoomScope } from '@/lib/permissions';
 import { publicDto, PUBLIC_USER_SELECT } from '@/lib/public-dto';
-import { options, fail, ok, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
+import { options, fail, ok, RequestParseError, toErrorMessage } from '@/lib/http';
 
 const RoomUpsertSchema = z.object({
   id: z.string().trim().min(1).optional(),
@@ -23,6 +23,9 @@ const RoomsUpsertSchema = z.object({
 });
 
 type RoomUpsertInput = z.infer<typeof RoomUpsertSchema>;
+
+const publicCandidateFields = { omit: { password: true, loginIp: true, loginIpBoundAt: true, loginIpReleasedAt: true } } as const;
+const candidateAssignmentSelect = { id: true, examNumber: true, teamName: true } as const;
 
 function uniqueTrimmed(values: string[]) {
   return Array.from(new Set(values.map((item) => item.trim()).filter(Boolean)));
@@ -62,7 +65,8 @@ async function upsertRoom(tx: Prisma.TransactionClient, examId: string, input: R
         where: {
           examId,
           examNumber: { in: candidateExamNumbers }
-        }
+        },
+        select: candidateAssignmentSelect
       })
     : [];
   const foundExamNumbers = new Set(candidates.map((candidate) => candidate.examNumber));
@@ -72,7 +76,7 @@ async function upsertRoom(tx: Prisma.TransactionClient, examId: string, input: R
   }
   const teamNames = Array.from(new Set(candidates.map(candidate => candidate.teamName).filter((name): name is string => Boolean(name))));
   if (teamNames.length) {
-    const teamMembers = await tx.candidate.findMany({ where: { examId, teamName: { in: teamNames } } });
+    const teamMembers = await tx.candidate.findMany({ where: { examId, teamName: { in: teamNames } }, select: candidateAssignmentSelect });
     candidates = Array.from(new Map([...candidates, ...teamMembers].map(candidate => [candidate.id, candidate])).values());
   }
 
@@ -84,23 +88,24 @@ async function upsertRoom(tx: Prisma.TransactionClient, examId: string, input: R
     });
   }
 
-  const proctors = [];
+  const proctorIds = new Set<string>();
   for (const numberId of proctorNumberIds) {
-    const matches = await tx.user.findMany({ where: { numberId } });
+    const matches = await tx.user.findMany({ where: { numberId }, select: { id: true }, take: 2 });
     if (matches.length > 1) throw new RequestParseError(`监考学号 ${numberId} 对应多个用户，请使用“姓名＋学号”指定监考员`);
     const qualified = numberId.match(/^(.+)[+＋]([^+＋]+)$/);
-    const found = qualified ? await tx.user.findUnique({ where: { realName_numberId: { realName: qualified[1].trim(), numberId: qualified[2].trim() } } }) : matches[0];
+    const found = qualified ? await tx.user.findUnique({ where: { realName_numberId: { realName: qualified[1].trim(), numberId: qualified[2].trim() } }, select: { id: true } }) : matches[0];
     if (!found && (qualified || !allowUserCreation)) throw new RequestParseError(`监考员 ${numberId} 尚未导入`);
-    proctors.push(found || await tx.user.create({ data: { numberId, role: 'ADMIN' } }));
+    const proctor = found ?? await tx.user.create({ data: { numberId, role: 'ADMIN' }, select: { id: true } });
+    proctorIds.add(proctor.id);
   }
-  for (const proctor of new Map(proctors.map(user => [user.id, user])).values()) {
-    await tx.examRoomProctor.create({
-      data: { roomId: upserted.id, userId: proctor.id }
+  if (proctorIds.size) {
+    await tx.examRoomProctor.createMany({
+      data: Array.from(proctorIds, userId => ({ roomId: upserted.id, userId }))
     });
   }
-  for (const candidate of candidates) {
-    await tx.examRoomCandidate.create({
-      data: { roomId: upserted.id, candidateId: candidate.id }
+  if (candidates.length) {
+    await tx.examRoomCandidate.createMany({
+      data: candidates.map(candidate => ({ roomId: upserted.id, candidateId: candidate.id }))
     });
   }
 
@@ -108,7 +113,7 @@ async function upsertRoom(tx: Prisma.TransactionClient, examId: string, input: R
     where: { id: upserted.id },
     include: {
       proctors: { include: { user: { select: PUBLIC_USER_SELECT } } },
-      candidates: { include: { candidate: true } }
+      candidates: { include: { candidate: publicCandidateFields } }
     }
   });
 }
@@ -122,7 +127,7 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
       where: monitorRoomScope(user, id),
       include: {
         proctors: { include: { user: { select: PUBLIC_USER_SELECT } }, orderBy: { user: { numberId: 'asc' } } },
-        candidates: { where: { candidate: { examId: id } }, include: { candidate: true }, orderBy: { candidate: { seatNo: 'asc' } } }
+        candidates: { where: { candidate: { examId: id } }, include: { candidate: publicCandidateFields }, orderBy: { candidate: { seatNo: 'asc' } } }
       },
       orderBy: { createdAt: 'asc' }
     });
@@ -141,7 +146,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     if (await isPublicTestExam(id)) return fail('公开测试考室由系统维护，必须使用第二机位', 403);
     const body = await request.json();
     const roomsInput = 'rooms' in body ? RoomsUpsertSchema.parse(body).rooms : [RoomUpsertSchema.parse(body)];
-    const exam = await prisma.exam.findUnique({ where: { id } });
+    const exam = await prisma.exam.findUnique({ where: { id }, select: { id: true } });
     if (!exam) return fail('考试不存在', 404);
 
     const rooms = await prisma.$transaction(async (tx) => {
@@ -172,7 +177,7 @@ export async function DELETE(request: Request, context: { params: Promise<{ id: 
     const { searchParams } = new URL(request.url);
     const roomId = searchParams.get('roomId');
     if (!roomId) return fail('缺少 roomId', 400);
-    const room = await prisma.examRoom.findFirst({ where: { id: roomId, examId: id } });
+    const room = await prisma.examRoom.findFirst({ where: { id: roomId, examId: id }, select: { id: true } });
     if (!room) return fail('考室不存在', 404);
     await prisma.$transaction(async tx => {
       await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${id} FOR UPDATE`;

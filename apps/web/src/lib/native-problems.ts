@@ -49,6 +49,25 @@ export async function currentNativeProblem(id: string, archived = false, tx = pr
   return { problem, revision };
 }
 
+// Attachment and trial-submission requests need the current owned revision,
+// but neither needs the statement or the directory of public files.
+export async function nativeProblemReference(id: string, purpose: 'attachment' | 'submission') {
+  const problemId = nativeProblemId(id);
+  if (problemId < 0) return null;
+  const submissionConfig = purpose === 'submission' ? Prisma.sql`, JSON_OBJECT(
+    'type', JSON_EXTRACT(r.config, '$.type'), 'langs', JSON_EXTRACT(r.config, '$.langs'),
+    'subType', JSON_EXTRACT(r.config, '$.subType'), 'filename', JSON_EXTRACT(r.config, '$.filename')
+  ) AS config` : Prisma.empty;
+  const [row] = await prisma.$queryRaw<Array<{ id: string | null; ownerId: number | null; config?: Prisma.JsonValue }>>`
+    SELECT r.id, r.problemId AS ownerId ${submissionConfig}
+    FROM NativeProblem p LEFT JOIN NativeProblemRevision r ON r.id = p.revisionId
+    WHERE p.id = ${problemId} AND p.archivedAt IS NULL AND OCTET_LENGTH(p.revisionId) > 0
+  `;
+  if (!row) return null;
+  if (!row.id || row.ownerId !== problemId) throw new Error('题库版本不存在');
+  return { id: row.id, config: row.config };
+}
+
 /** Hold the bank version owner until related records or exam snapshots commit. */
 export async function lockNativeProblems(tx: Prisma.TransactionClient, ids: readonly string[]) {
   if (!ids.length) return new Map<string, string>();
@@ -232,7 +251,7 @@ export async function updateNativeProblem(id: string, changes: { draft?: Problem
     const files = [...(changes.images ?? []), ...(changes.files ?? [])];
     const judge = changes.judge;
     if (changes.draft || changes.content !== undefined || changes.title !== undefined || files.length || judge?.configYaml !== undefined
-      || judge?.removeFiles?.length || judge?.renameFiles?.length) {
+      || judge?.removeFiles?.length || judge?.renameFiles?.length || judge?.manualCases?.length) {
       const old = await tx.nativeProblemRevision.findUniqueOrThrow({
         where: { id: problem.revisionId },
         include: { files: { select: { scope: true, name: true, size: true } } },

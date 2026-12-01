@@ -149,6 +149,7 @@ test('unobservable recorder failures and network diagnostics remain independent 
   assert.equal(monitoredCondition('MOBILE_CAMERA_LOST', '第二机位录像本地暂存失败，正在尝试直接补传'), undefined);
   assert.equal(monitoredCondition('NETWORK_POLICY', '整机域名检测状态：扫描失败'), undefined);
   assert.equal(monitoredCondition('NETWORK_POLICY', '内置浏览器尝试访问非考试范围页面：example.test'), undefined);
+  assert.equal(monitoredCondition('NETWORK_POLICY', '内置浏览器尝试访问未授权页面'), undefined);
   assert.equal(monitoredCondition('NETWORK_POLICY', '发现外部域名活动：example.test'), 'NETWORK_POLICY');
   assert.equal(monitoredCondition('SCREEN_CAPTURE_LOST', '电脑屏幕采集被停止'), 'SCREEN_CAPTURE_LOST');
 });

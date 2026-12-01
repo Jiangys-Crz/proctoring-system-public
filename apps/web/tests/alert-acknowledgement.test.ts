@@ -13,11 +13,23 @@ function fixture() {
   const counts = { remaining: 0, cheating: 0 };
   const events: string[] = [];
   const tx = {
-    $queryRaw: async (sql: TemplateStringsArray) => { events.push(sql.join('?').includes('ClientSession') ? 'lock-sessions' : 'lock-candidate'); return []; },
-    alert: { update: async () => { events.push('ack'); return { id: 'alert', acknowledgedAt: now }; }, count: async () => counts.remaining },
-    cheatingRecord: { count: async () => counts.cheating },
-    candidate: { findUniqueOrThrow: async () => candidate, update: async ({ data }: { data: object }) => { events.push('candidate'); Object.assign(candidate, data); return candidate; } },
-    clientSession: { findMany: async () => [session] }
+    $queryRaw: async (sql: TemplateStringsArray, id: string) => {
+      assert.equal(id, 'candidate');
+      if (sql.join('?').includes('AS hasOpenIncident')) {
+        const room = candidate.rooms.find(({ room }) => room.examId === candidate.examId)?.room;
+        return [{ status: candidate.status, abnormal: Number(candidate.abnormal), startedAt: candidate.startedAt,
+          requireSecondCamera: Number(room?.requireSecondCamera ?? candidate.exam.requireMiniProgram),
+          hasOpenIncident: BigInt(counts.remaining > 0 || counts.cheating > 0) }];
+      }
+      events.push(sql.join('?').includes('ClientSession') ? 'lock-sessions' : 'lock-candidate');
+      return [];
+    },
+    alert: { update: async () => { events.push('ack'); return { id: 'alert', acknowledgedAt: now }; } },
+    candidate: { update: async ({ data }: { data: object }) => { events.push('candidate'); Object.assign(candidate, data); return candidate; } },
+    clientSession: {
+      findMany: async () => session.revokedAt || session.status === 'FINISHED' ? [] : [session],
+      findFirst: async () => ({ status: session.status }),
+    }
   } as unknown as Prisma.TransactionClient;
   return { now, candidate, session, counts, events, refresh: () => refreshCandidateAlertStatus(tx, 'candidate', now), ack: () => acknowledgeAlertInTransaction(tx, { id: 'alert', candidateId: 'candidate' }, now) };
 }

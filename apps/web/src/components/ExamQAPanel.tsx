@@ -1,8 +1,9 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Bell, Eye, EyeOff, LoaderCircle, MessageCircleQuestion, RefreshCw, Send } from 'lucide-react';
 import { api } from './api';
+import { startVisiblePolling } from './monitor-polling';
 import { MarkdownComposer, MarkdownContent } from './MarkdownComposer';
 
 type Person = { id: string; realName: string | null; nickname: string | null; username: string | null };
@@ -22,7 +23,8 @@ function personName(person: Person | null) {
 }
 
 export function ExamQAPanel({ examId, canManage = false }: { examId: string; canManage?: boolean }) {
-  const reading = useRef(false), version = useRef(0), mounted = useRef(true);
+  const poller = useRef<ReturnType<typeof startVisiblePolling> | null>(null);
+  const version = useRef(0);
   const [data, setData] = useState<QAData>({ questions: [], announcements: [], candidates: [] });
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [announcement, setAnnouncement] = useState('');
@@ -30,25 +32,21 @@ export function ExamQAPanel({ examId, canManage = false }: { examId: string; can
   const [busy, setBusy] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const load = useCallback(async (quiet = false) => {
-    if (reading.current) return;
-    reading.current = true; const requestedVersion = version.current;
-    if (!quiet) setLoading(true);
-    try {
-      const next = await api<QAData>(`/api/exams/${examId}/qa`);
-      if (mounted.current && requestedVersion === version.current) { setData(next); setError(''); }
-    } catch (cause) {
-      if (mounted.current && requestedVersion === version.current) setError(cause instanceof Error ? cause.message : '赛时答疑加载失败');
-    } finally {
-      reading.current = false;
-      if (!quiet && mounted.current) setLoading(false);
-    }
-  }, [examId]);
   useEffect(() => {
-    mounted.current = true; void load();
-    const timer = window.setInterval(() => void load(true), 4000);
-    return () => { mounted.current = false; version.current++; window.clearInterval(timer); };
-  }, [load]);
+    const active = startVisiblePolling(async signal => {
+      const readVersion = version.current;
+      try {
+        const next = await api<QAData>(`/api/exams/${examId}/qa`, { signal });
+        if (!signal.aborted && readVersion === version.current) { setData(next); setError(''); }
+      } catch (cause) {
+        if (!signal.aborted && readVersion === version.current) setError(cause instanceof Error ? cause.message : '赛时答疑加载失败');
+      } finally {
+        if (!signal.aborted) setLoading(false);
+      }
+    }, 4000);
+    poller.current = active;
+    return () => { active.stop(); poller.current = null; };
+  }, [examId]);
   const pending = useMemo(() => data.questions.filter(question => !question.messages.length ? !question.answeredAt : question.messages.at(-1)?.sender === 'CANDIDATE').length, [data.questions]);
 
   async function publishAnnouncement() {
@@ -59,7 +57,7 @@ export function ExamQAPanel({ examId, canManage = false }: { examId: string; can
     try {
       await api(`/api/exams/${examId}/qa`, { method: 'POST', body: JSON.stringify({ action: 'announce', content, candidateId: announcementTarget || null }) });
       setAnnouncement('');
-      await load(true);
+      await poller.current?.refresh();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '公告发布失败');
     } finally { setBusy(''); }
@@ -79,7 +77,7 @@ export function ExamQAPanel({ examId, canManage = false }: { examId: string; can
     try {
       await api(`/api/exams/${examId}/qa`, { method: 'POST', body: JSON.stringify({ action: 'reply', questionId, content }) });
       setAnswers(current => ({ ...current, [questionId]: '' }));
-      await load(true);
+      await poller.current?.refresh();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '回复失败');
     } finally { setBusy(''); }
@@ -90,7 +88,7 @@ export function ExamQAPanel({ examId, canManage = false }: { examId: string; can
     version.current++; setBusy(`publish-${questionId}`);
     try {
       await api(`/api/exams/${examId}/qa`, { method: 'POST', body: JSON.stringify({ action: 'publish', questionId, published }) });
-      await load(true);
+      await poller.current?.refresh();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '公布状态修改失败');
     } finally { setBusy(''); }
@@ -105,7 +103,7 @@ export function ExamQAPanel({ examId, canManage = false }: { examId: string; can
     </section>
     {error ? <div className="exam-editor-error" role="alert">{error}</div> : null}
     <section className="card exam-qa-section">
-      <div className="exam-panel-heading"><div><h2>考生提问</h2><p>待回复 {pending} 条，共 {data.questions.length} 条。</p></div><button className="button secondary compact-button" onClick={() => void load()} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''} />刷新</button></div>
+      <div className="exam-panel-heading"><div><h2>考生提问</h2><p>待回复 {pending} 条，共 {data.questions.length} 条。</p></div><button className="button secondary compact-button" onClick={() => { setLoading(true); void poller.current?.refresh(); }} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''} />刷新</button></div>
       {data.questions.map(question => { const messages = question.messages.length ? question.messages : [{ id: `${question.id}-question`, sender: 'CANDIDATE' as const, content: question.content, createdAt: question.createdAt, createdBy: null }, ...(question.answer ? [{ id: `${question.id}-answer`, sender: 'ADMIN' as const, content: question.answer, createdAt: question.answeredAt || question.createdAt, createdBy: question.answeredBy }] : [])]; const waiting = messages.at(-1)?.sender === 'CANDIDATE'; return <article className={`exam-question-card ${waiting ? 'pending' : 'answered'} ${question.isPublished ? 'published' : ''}`} key={question.id}>
         <header><div><strong>{question.candidate.teamName || question.candidate.name || question.candidate.examNumber}</strong><span>考号 {question.candidate.examNumber} · 座位 {question.candidate.seatNo || '-'}</span></div><div className="exam-question-header-actions"><time>{new Date(question.createdAt).toLocaleString('zh-CN')}</time>{canManage ? <button className="button secondary compact-button" onClick={() => void setPublished(question.id, !question.isPublished)} disabled={busy === `publish-${question.id}`}>{question.isPublished ? <EyeOff size={14} /> : <Eye size={14} />}{question.isPublished ? '取消公布' : '公布完整会话'}</button> : null}</div></header>
         {question.problemIndex ? <div className="exam-question-problem">题目 {question.problemIndex} · {question.problemTitle || question.problemPid}</div> : <div className="exam-question-problem">综合提问</div>}

@@ -3,10 +3,13 @@
 import { browserExamPlatformName, isBrowserExam, NATIVE_CONTEST_RULES, NATIVE_SUBMISSION_LANGUAGES, nativeExamLanguageFamily, type ExamPlatform } from '@cwnupaa/proctor-shared';
 import type { ReactionLogoMatchBy } from '@prisma/client';
 import { HydroBrowserFields } from './HydroBrowserFields';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { applyMarkdownShortcut, markdownShortcutHelp } from '@cwnupaa/proctor-shared/markdown-shortcuts';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { LoaderCircle, Save, Trash2 } from 'lucide-react';
+import { ArrowLeft, BookOpenText, CalendarDays, FileText, LoaderCircle, Save, Settings2, ShieldCheck, Trash2 } from 'lucide-react';
+import styles from './ExamEditor.module.css';
+import { ExamSectionMenu, type ExamMenuGroup } from './ExamSectionMenu';
 import { MarkdownContent, MarkdownFormatButtons } from './MarkdownComposer';
 import { toDatetimeLocalValue } from '@/lib/datetime-local';
 import { ExamSearchSelect, type SearchOption } from './ExamSearchSelect';
@@ -72,12 +75,40 @@ export function ExamEditor({ examId }: { examId?: string }) {
   useEffect(() => {
     if (deleteStep) cancelDeleteButton.current?.focus();
   }, [deleteStep]);
+  const scrollArea = useRef<HTMLDivElement>(null);
+  const restoredSection = useRef(false);
+  const [activeSection, setActiveSection] = useState('exam-information');
   useEffect(() => {
-    if (!examId) return;
-    const overflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => { document.body.style.overflow = overflow; };
-  }, [examId]);
+    const root = scrollArea.current;
+    if (!root || loading) return;
+    const sections = Array.from(root.querySelectorAll<HTMLElement>('section.exam-editor-section[id]'));
+    if (!restoredSection.current) {
+      sections.find(section => '#' + section.id === window.location.hash)?.scrollIntoView({ block: 'start' });
+      restoredSection.current = true;
+    }
+    let frame = 0;
+    function sync() {
+      frame = 0;
+      const container = scrollArea.current;
+      if (!container) return;
+      const top = container.getBoundingClientRect().top + Math.min(64, container.clientHeight / 4);
+      const atEnd = container.scrollTop > 0 && container.scrollTop + container.clientHeight >= container.scrollHeight - 1;
+      const current = atEnd ? sections.at(-1) : sections.filter(section => section.getBoundingClientRect().top <= top).at(-1);
+      setActiveSection(current?.id ?? 'exam-information');
+    }
+    function schedule() { if (!frame) frame = requestAnimationFrame(sync); }
+    const resize = new ResizeObserver(schedule);
+    resize.observe(root);
+    sections.forEach(section => resize.observe(section));
+    root.addEventListener('scroll', schedule, { passive: true });
+    sync();
+    return () => {
+      cancelAnimationFrame(frame);
+      resize.disconnect();
+      root.removeEventListener('scroll', schedule);
+    };
+  }, [loading, browser]);
+
   useEffect(() => {
     if (!examId) return;
     const controller = new AbortController();
@@ -127,10 +158,10 @@ export function ExamEditor({ examId }: { examId?: string }) {
     setSavingReactionLogo(true);
     try {
       await request(`/api/exams/${examId}`, { method: 'PATCH', body: JSON.stringify({ reactionLogoMatchBy: value }) });
-      setReactionLogoNotice({ text: 'Reaction LOGO 匹配方式已保存' });
+      setReactionLogoNotice({ text: '组织 LOGO 匹配方式已保存' });
     } catch (err) {
       setForm(current => ({ ...current, reactionLogoMatchBy: previous }));
-      setReactionLogoNotice({ text: err instanceof Error ? err.message : 'Reaction LOGO 匹配方式保存失败', error: true });
+      setReactionLogoNotice({ text: err instanceof Error ? err.message : '组织 LOGO 匹配方式保存失败', error: true });
     } finally { setSavingReactionLogo(false); }
   }
   async function save(event: React.FormEvent) {
@@ -189,9 +220,45 @@ export function ExamEditor({ examId }: { examId?: string }) {
     }
   }
 
-  return <div className={examId ? 'exam-editor-page' : 'exam-editor-create'}>
-    <form id="exam-editor-form" className="exam-editor-form" aria-label={examId ? '编辑考试' : '发布考试'} onSubmit={save}>
-      {examId ? <nav className="exam-editor-subnav" aria-label="考试编辑章节"><a href="#exam-information">考试信息</a>{browser ? <a href="#exam-browser">{browserExamPlatformName(form.platform)} 接入</a> : <a href="#exam-problems">题目选择</a>}<a href="#exam-description">考试说明</a><a href="#exam-permissions">权限控制</a><a href="#exam-settings">考试设置</a></nav> : null}
+  const contentSection = browser
+    ? { id: 'exam-browser', label: browserExamPlatformName(form.platform) + ' 接入', icon: BookOpenText }
+    : { id: 'exam-problems', label: '题目选择', icon: BookOpenText };
+  const groups: ExamMenuGroup[] = [
+    { id: 'content', label: '考试内容', icon: CalendarDays, items: [
+      { id: 'exam-information', label: '考试信息', icon: CalendarDays }, contentSection,
+      { id: 'exam-description', label: '考试说明', icon: FileText },
+    ] },
+    { id: 'policy', label: '权限与规则', icon: ShieldCheck, items: [
+      { id: 'exam-permissions', label: '权限控制', icon: ShieldCheck },
+      { id: 'exam-settings', label: '考试设置', icon: Settings2 },
+    ] },
+  ].map(group => ({ ...group, items: group.items.map(item => ({ ...item, href: '#' + item.id, current: item.id === activeSection })) }));
+  const title = examId ? '编辑考试' : '发布考试';
+  return <div className={styles.workspace}>
+    <header className={styles.header}>
+      <div className={styles.heading}>
+        <Link href={examId ? '/dashboard/exams/' + encodeURIComponent(examId) : '/dashboard/exams'} className={styles.back}>
+          <ArrowLeft size={16} aria-hidden="true" />{examId ? '考试概览' : '考试列表'}
+        </Link>
+        <h1>{title}</h1>
+      </div>
+      <button className="button" type="submit" form="exam-editor-form" disabled={saving || savingReactionLogo || loading || loadFailed || deleting}>
+        {saving ? <LoaderCircle size={16} className="spin" /> : <Save size={16} aria-hidden="true" />}{saving ? '保存中…' : '保存考试'}
+      </button>
+    </header>
+    <div className={styles.layout}>
+      <div className={styles.nav}><ExamSectionMenu label="考试编辑章节" groups={groups} /></div>
+      <select className={styles.jump} aria-label="跳转到考试编辑章节" value={activeSection} onChange={event => {
+        const id = event.target.value;
+        if (window.location.hash !== '#' + id) window.location.hash = id;
+        else document.getElementById(id)?.scrollIntoView({ block: 'start' });
+      }}>
+        {groups.map(group => <optgroup key={group.id} label={group.label}>
+          {group.items.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+        </optgroup>)}
+      </select>
+      <div ref={scrollArea} className={styles.scrollArea}>
+      <form id="exam-editor-form" className={styles.form} aria-label={title} onSubmit={save}>
       {error ? <div ref={errorRef} tabIndex={-1} className="exam-editor-error" role="alert">{error}</div> : null}
       {loading ? <div className="problem-loading"><LoaderCircle className="spin" size={20} /> 正在加载考试…</div> : <fieldset disabled={saving || loadFailed} className="exam-editor-fields">
         <section id="exam-information" className="exam-editor-section">
@@ -241,14 +308,13 @@ export function ExamEditor({ examId }: { examId?: string }) {
         <section id="exam-permissions" className="exam-editor-section"><div className="exam-section-title"><h2>权限控制</h2></div><div className="exam-section-body"><ExamSearchSelect label="比赛管理员" placeholder="输入用户名、姓名或学号" value={admins} onChange={setAdmins} search={searchUsers} /></div></section>
         <section id="exam-settings" className="exam-editor-section"><div className="exam-section-title"><h2>考试设置</h2></div><div className="exam-section-body">
           {examId ? <div>
-            <label>Reaction LOGO 匹配方式<select value={form.reactionLogoMatchBy} disabled={savingReactionLogo} onChange={event => void saveReactionLogoMatchBy(event.target.value as ReactionLogoMatchBy)}>
+            <label>组织 LOGO 匹配方式<select value={form.reactionLogoMatchBy} disabled={savingReactionLogo} onChange={event => void saveReactionLogoMatchBy(event.target.value as ReactionLogoMatchBy)}>
               <option value="SCHOOL">按学校名称匹配</option>
               <option value="COLLEGE">按学院名称匹配</option>
             </select></label>
             {reactionLogoNotice?.error ? <p role="alert" className="exam-editor-error">{reactionLogoNotice.text}</p>
               : <p role="status" className="muted">{savingReactionLogo ? '正在保存匹配方式…' : reactionLogoNotice?.text || '选择后自动保存'}</p>}
           </div> : null}
-          <p className="muted">录像及其保存设置仅对当前服务器生效，公网和内网分别配置。</p>
           <label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.saveFullRecording} onChange={event => setForm({ ...form, saveFullRecording: event.target.checked })} /> 保存完整考试录像</label><label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.saveIncidentRecording} onChange={event => setForm({ ...form, saveIncidentRecording: event.target.checked })} /> 保存异常前后各 30 秒录像</label>
           <div hidden={browser}><div>
             <span className="exam-field-label">提交语言限制</span>
@@ -264,13 +330,14 @@ export function ExamEditor({ examId }: { examId?: string }) {
           </div>
           <label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.contestRule === 'KS' || form.showTestCaseCount} disabled={form.contestRule === 'KS'} onChange={event => setForm({ ...form, showTestCaseCount: event.target.checked })} /> 展示通过测试点数目{form.contestRule === 'KS' ? '（KS 赛制固定开启）' : ''}</label><label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.contestRule !== 'KS' && form.showObjectiveScore} disabled={form.contestRule === 'KS'} onChange={event => setForm({ ...form, showObjectiveScore: event.target.checked })} /> 展示客观题成绩{form.contestRule === 'KS' ? '（KS 客观题实时判题，考生端仅显示已提交）' : ''}</label><label>打印方式<select value={form.printMode} onChange={event => { const printMode = event.target.value as PrintMode; setForm({ ...form, printMode, allowPrint: printMode !== 'DISABLED' }); }}><option value="DISABLED">不允许打印</option><option value="VIRTUAL">虚拟打印（仅保存电子记录）</option><option value="PHYSICAL">真实打印（进入后台打印队列）</option></select></label>{form.contestType === 'TEAM' ? <label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.leaderOnlySubmission} disabled={form.contestRule === 'GPLT'} onChange={event => setForm({ ...form, leaderOnlySubmission: event.target.checked })} /> 只有队长可以提交</label> : null}<TeamSubmissionViewSetting contestType={form.contestType} teamAccountMode={form.teamAccountMode} enabled={form.allowTeamSubmissionView} onChange={enabled => setForm({ ...form, allowTeamSubmissionView: enabled })} showHelp={false} /></div></div></section>
       </fieldset>}
-      <footer className="exam-editor-footer">
-        <button className="button" type="submit" disabled={saving || savingReactionLogo || loading || loadFailed || deleting}>{saving ? <LoaderCircle size={17} className="spin" /> : <Save size={17} />}{saving ? '保存中…' : '保存考试'}</button>
-        {examId ? <button type="button" className="button danger" aria-haspopup="dialog" disabled={loading || loadFailed || saving || savingReactionLogo || deleting} onClick={() => setDeleteStep('confirm')}>
+      {examId && <footer className={styles.dangerZone}>
+        <button type="button" className="button danger" aria-haspopup="dialog" disabled={loading || loadFailed || saving || savingReactionLogo || deleting} onClick={() => setDeleteStep('confirm')}>
           <Trash2 size={17} aria-hidden="true" />删除考试
-        </button> : null}
-      </footer>
-    </form>
+        </button>
+      </footer>}
+      </form>
+      </div>
+    </div>
     {deleteOpen ? <dialog ref={deleteDialog} className="nova-dialog exam-delete-dialog" aria-labelledby="exam-delete-title" aria-describedby="exam-delete-description" onCancel={event => {
       event.preventDefault();
       closeDeleteDialog();

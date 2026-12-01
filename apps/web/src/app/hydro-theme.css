@@ -888,7 +888,6 @@ html { scroll-behavior: smooth; }
 .exam-overview-card,
 .exam-overview-sidebar,
 .floating-panel,
-.alert-notice-item,
 .exam-question-card,
 .exam-announcement-card {
   border-radius: var(--hydro-radius-md);
@@ -1005,8 +1004,6 @@ input[type="radio"] { accent-color: var(--hydro-blue); }
 .exam-overview-problem,
 .exam-question-reply,
 .candidate-info-row,
-.alert-notice-text,
-.alert-notice-video,
 tbody tr {
   transition: color .18s ease, background-color .18s ease, border-color .18s ease, box-shadow .18s ease;
 }

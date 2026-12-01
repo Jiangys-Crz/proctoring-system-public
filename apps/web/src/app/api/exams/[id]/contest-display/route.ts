@@ -28,7 +28,7 @@ async function load(request: Request, id: string, display: boolean) {
   if (display) authorizeContestDisplay(latest, verifiedViewer);
   else if (!verifiedViewer.manage) throw new AuthError('无权管理该考试的 XCPC 大屏', 403);
   if (contestDisplayConfigKey(config) !== contestDisplayConfigKey(latest) || !sourcesUnchanged) throw new AuthError('XCPC 大屏设置或名单已更新，请重新同步', 409);
-  if (display) {
+  if (display || new URL(request.url).searchParams.get('view') === 'control') {
     const frame = contestDisplaySnapshotFrame(config, data, verifiedViewer);
     const serverTime = Date.now();
     const headers = { ...contestLiveHeaders, etag: `W/"${frame.fingerprint}"`, 'x-contest-server-time': String(serverTime) };

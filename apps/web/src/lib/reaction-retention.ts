@@ -4,7 +4,7 @@ import { activeReactionStates, reactionChannels } from './reaction-domain';
 import { pinReactionSegments } from './reaction-events';
 import { getStorageSettings } from './settings';
 import { processFileDeletions } from './file-deletion';
-import { isIncidentRecording } from './recording-policy';
+import { incidentAlertsForSegments } from './recording-policy';
 import { reactionStoredBytes } from './reaction-storage-budget';
 import { expireRecordingSegments, queueExpiredRecordingFiles } from './recording-expiry-storage';
 import { withMediaSegmentWrite } from './media-segment-write';
@@ -87,14 +87,16 @@ export async function maintainReactionCache(examId:string, processDeletions = tr
     }
     // The live recording worker owns the server-side cache. Retire older
     // uploaded segments here using their original preservation rules.
-    const stale=await tx.mediaSegment.findMany({where:{examId,id:{not:{startsWith:'stream_'}},reactionCache:true,deletedAt:null,endedAt:{lt:new Date(+now-c.bufferSeconds*1000)},receivedAt:{lt:new Date(+now-60_000)},reactionSegments:{none:{}}},orderBy:{startedAt:'asc'},take:500});
-    const expired = [];
-    for(const s of stale) {
-      if(exam.saveFullRecording || (exam.saveIncidentRecording && s.sessionId && s.endedAt && await isIncidentRecording(s.sessionId,s.channel,s.startedAt,s.endedAt,tx))) {
-        await tx.mediaSegment.update({where:{id:s.id},data:{reactionCache:false}});continue;
-      }
-      expired.push(s);
-    }
+    const stale = await tx.mediaSegment.findMany({
+      where: { examId, id: { not: { startsWith: 'stream_' } }, reactionCache: true, deletedAt: null,
+        endedAt: { lt: new Date(+now - c.bufferSeconds * 1000) }, receivedAt: { lt: new Date(+now - 60_000) }, reactionSegments: { none: {} } },
+      orderBy: { startedAt: 'asc' }, take: 500,
+      select: { id: true, sessionId: true, channel: true, startedAt: true, endedAt: true, objectPath: true },
+    });
+    const incidents = await incidentAlertsForSegments(tx, exam.saveIncidentRecording && !exam.saveFullRecording ? stale : [], 'first');
+    const kept = exam.saveFullRecording ? stale.map(segment => segment.id) : [...incidents.keys()];
+    const expired = exam.saveFullRecording ? [] : stale.filter(segment => !incidents.has(segment.id));
+    if (kept.length) await tx.mediaSegment.updateMany({ where: { id: { in: kept } }, data: { reactionCache: false } });
     await expireRecordingSegments(tx, examId, expired, now, settings);
     if(await reactionStoredBytes(tx,examId)>c.maxStorageBytes) {
       await tx.reactionConfig.update({where:{examId},data:{lastError:'STORAGE_LIMIT: new cache segments unavailable; protected footage retained'}});

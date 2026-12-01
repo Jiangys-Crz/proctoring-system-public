@@ -1,0 +1,87 @@
+/* Let the dashboard header take its natural (possibly wrapped) height. */
+:global(.exam-management-workspace):has(.settingsLayout),
+:global(.exam-management-workspace):has(.editorPage),
+.overviewWorkspace:global(.exam-workspace-page) {
+  position: static;
+  overflow: visible;
+}
+:global(.hydro-top-shell) > :global(.hydro-main):has(> :global(.exam-management-workspace) .settingsLayout),
+:global(.hydro-top-shell) > :global(.hydro-main):has(> :global(.exam-management-workspace) .editorPage),
+:global(.hydro-top-shell) > :global(.hydro-main):has(> .overviewWorkspace) {
+  width: 100%;
+  padding-block: 0;
+}
+:global(.hydro-top-shell):has(.editorPage) > :global(.hydro-header) { display: none; }
+:global(.exam-management-workspace) > :global(.grid):has(.editorPage) { width: 100%; padding: 0; margin: 0; }
+.settingsLayout { display: grid; grid-template-columns: 205px minmax(0, 1fr); align-items: start; gap: clamp(14px, 2vw, 26px); }
+.settingsLayout > * { min-width: 0; }
+.navigation {
+  display: grid; align-content: start; gap: 3px;
+  margin: 0; padding: 10px; border-radius: 12px;
+  border: 1px solid var(--nova-border); background: var(--nova-surface);
+  box-shadow: var(--hydro-shadow);
+}
+.navigation h2 { margin: 10px 10px 8px; font-size: 16px; color: var(--nova-text); }
+.navigation a, .navigation > button {
+  display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 7px 10px;
+  border: 0; border-radius: 7px; background: transparent; color: var(--nova-body);
+  font: 500 14px/1.3 var(--nova-sans); text-decoration: none; cursor: pointer;
+  transition: background-color .16s ease, color .16s ease;
+}
+.navigation a[aria-current], .navigation a:hover, .navigation > button:hover { background: var(--nova-blue-soft); color: var(--nova-blue-hover); }
+.navigation a[aria-current] { font-weight: 650; }
+.navigation :global(.nav-badge) { margin-inline-start: auto; }
+.navigation .back, .back, .workspaceBack {
+  display: inline-flex; align-items: center; gap: 6px; width: fit-content; min-height: 34px;
+  padding: 5px 8px; border: 0; border-radius: 6px; color: var(--nova-muted);
+  background: transparent; font: inherit; font-size: 13px; text-decoration: none; cursor: pointer;
+}
+.back:hover, .workspaceBack:hover { color: var(--nova-blue-hover); background: var(--nova-blue-soft); }
+.navigation :focus-visible, .back:focus-visible, .workspaceBack:focus-visible { outline: 2px solid var(--nova-blue); outline-offset: 1px; }
+.monitorNav { position: sticky; top: 86px; }
+.editorPage { min-height: 100vh; min-height: 100dvh; padding: 20px clamp(12px, 4vw, 56px) 48px; background: var(--nova-subtle); }
+.editorHeader, .editorBody { width: min(100%, 1050px); margin-inline: auto; }
+.editorHeader { padding: 0 0 18px; }
+.editorHeader p { margin: 16px 0 4px; color: var(--nova-muted); font-size: 14px; overflow-wrap: anywhere; }
+.editorHeader h1 { margin: 0; color: var(--nova-text); font-size: clamp(22px, 3vw, 30px); }
+.editorHeader :focus:not(:focus-visible) { outline: none; }
+.editorBody {
+  min-width: 0; padding: clamp(16px, 3vw, 30px);
+  background: var(--nova-surface); border: 1px solid var(--nova-border); border-radius: 12px;
+  animation: enter .18s ease-out;
+}
+.editorBody > :global(.button), .editorBody > div > :global(.button), .inlineFields > button { justify-self: start; }
+.editorBody > div > :global(.button) { margin-top: 16px; }
+.editorBody [hidden] { display: none; }
+.inlineFields { background: var(--nova-subtle); border: 1px solid var(--nova-border); padding: 16px; border-radius: 8px; }
+.workspaceBack { margin-bottom: 10px; }
+.overviewLayout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(230px, 300px); grid-template-rows: auto 1fr; gap: 20px; align-items: start; }
+.overviewLayout > header { grid-column: 1; grid-row: 1; min-width: 0; border-radius: 12px; }
+.overviewLayout > main { grid-column: 1; grid-row: 2; }
+.actionPanel { grid-column: 2; grid-row: 1 / 3; border-radius: 12px; padding: 16px; border: 1px solid var(--nova-border); background: var(--nova-surface); min-width: 0; box-shadow: var(--hydro-shadow); }
+.menuTitle { margin: 0 8px 8px; color: var(--nova-muted); font: 650 13px/1.5 var(--nova-sans); }
+.workspaceMenu { width: min(100%, 20rem); margin: 0 0 12px; border: 1px solid var(--nova-border); border-radius: 10px; padding: 8px; background: var(--nova-surface); }
+.workspaceMenu summary { padding: 3px 6px; color: var(--nova-body); font-size: 14px; font-weight: 600; cursor: pointer; }
+.workspaceMenu[open] > summary { margin-bottom: 5px; }
+@keyframes enter { from { opacity: .4; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+.facts { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--nova-line); }
+.facts summary { cursor: pointer; color: var(--nova-muted); font-size: 13px; }
+.facts dl { padding: 12px 4px 0; }
+@media (max-width: 980px) {
+  .overviewLayout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto; gap: 14px; }
+  .actionPanel { grid-column: 1; grid-row: 2; }
+  .overviewLayout > main { grid-row: 3; }
+}
+@media (max-width: 900px) { .monitorNav { top: 0; position: static; } }
+@media (max-width: 760px) {
+  .settingsLayout { grid-template-columns: minmax(0, 1fr); }
+  .navigation { display: flex; flex-wrap: wrap; gap: 3px; }
+
+  .navigation h2 { flex: 1 0 55%; margin: 7px; }
+  .navigation a, .navigation > button { font-size: 13px; }
+}
+@media (max-width: 720px) { .monitorNav { grid-row: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .editorBody { animation: none; }
+  .navigation a, .navigation > button { transition: none; }
+}

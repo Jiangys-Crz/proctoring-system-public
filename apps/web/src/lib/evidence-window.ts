@@ -11,11 +11,13 @@ export function evidenceChannel(type: string, alert?: { id?: string; message?: s
   return 'DESKTOP_SCREEN';
 }
 
-/** Build once per response, so every alert only examines its own time window.
+export type EvidenceInterval = Omit<EvidenceSegment, 'objectPath'>;
+
+/** Build once per batch, so every alert only examines its own time window.
  * Prefix maxima also retain long or overlapping clips that start before it.
  */
-export function createEvidenceLookup(records: EvidenceSegment[]) {
-  const sessions = new Map<string, Map<string, { records: EvidenceSegment[]; maxEnds: number[] }>>();
+export function createEvidenceLookup<T extends EvidenceInterval>(records: T[]) {
+  const sessions = new Map<string, Map<string, { records: T[]; maxEnds: number[] }>>();
   for (const record of records) {
     if (!record.sessionId) continue;
     let channels = sessions.get(record.sessionId);
@@ -32,7 +34,7 @@ export function createEvidenceLookup(records: EvidenceSegment[]) {
       bucket.maxEnds.push(maxEnd);
     }
   }
-  return (alert: EvidenceAlert): EvidenceSegment[] => {
+  return (alert: EvidenceAlert): T[] => {
     if (!alert.sessionId) return [];
     const bucket = sessions.get(alert.sessionId)?.get(evidenceChannel(alert.type, alert));
     if (!bucket) return [];
@@ -45,7 +47,7 @@ export function createEvidenceLookup(records: EvidenceSegment[]) {
       if (bucket.maxEnds[middle] <= start) left = middle + 1;
       else right = middle;
     }
-    const matches: EvidenceSegment[] = [];
+    const matches: T[] = [];
     for (let index = left; index < bucket.records.length; index++) {
       const record = bucket.records[index];
       if (record.startedAt.getTime() >= end) break;

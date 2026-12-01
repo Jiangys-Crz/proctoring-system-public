@@ -107,16 +107,17 @@ try {
     await page.locator('.candidate-import-box').waitFor({ state: 'hidden' });
 
     await page.getByRole('button', { name: '新增考生', exact: true }).click();
-    const editor = page.locator('.modal-panel').filter({ has: page.getByRole('heading', { name: '添加考生', exact: true }) });
+    const editor = page.getByRole('region', { name: '添加考生', exact: true });
+    await editor.getByLabel('添加方式').selectOption('single');
     for (const [label, value] of Object.entries({ 姓名: '手动新增', 学号: '004', 学校: '学校', 考号: '1004', 密码: 'pw', 座位号: 'A04' })) {
       await editor.getByLabel(label, { exact: true }).fill(value);
     }
     await editor.getByLabel(/^考室/).selectOption(a.id);
     const [assigned] = await Promise.all([
-      page.waitForResponse(r => r.url().endsWith(`/api/exams/${single.id}/rooms`) && r.request().method() === 'POST'),
+      page.waitForResponse(r => r.url().endsWith(`/api/exams/${single.id}/candidates`) && r.request().method() === 'POST'),
       editor.getByRole('button', { name: '保存考生', exact: true }).click(),
     ]);
-    assert.equal(assigned.status(), 201, JSON.stringify(await assigned.json()));
+    assert.ok(assigned.ok(), JSON.stringify(await assigned.json()));
     await editor.waitFor({ state: 'hidden' });
     const manual = await prisma.candidate.findFirstOrThrow({ where: { examId: single.id, examNumber: '1004' } });
     assert.deepEqual(await roomsFor(manual.id), [a.id], 'manual candidate creation assigns the existing room');
@@ -127,7 +128,7 @@ try {
 
     await page.getByRole('cell', { name: '1004', exact: true }).waitFor();
     await page.getByRole('row').filter({ has: page.getByRole('cell', { name: '1004', exact: true }) }).getByRole('button', { name: '修改', exact: true }).click();
-    const edit = page.locator('.modal-panel').filter({ has: page.getByRole('heading', { name: '修改考生信息', exact: true }) });
+    const edit = page.getByRole('region', { name: '修改考生信息', exact: true });
     await edit.getByLabel('考号', { exact: true }).fill('1004b');
     await edit.getByLabel(/^考室/).selectOption(b.id);
     await edit.getByRole('button', { name: '保存考生', exact: true }).click();
@@ -137,9 +138,9 @@ try {
 
     await page.goto(`${base}/dashboard/exams/${single.id}/settings/rooms`);
     await page.locator('.room-card').filter({ has: page.getByText('第一考室', { exact: true }) }).getByRole('button', { name: '编辑考室', exact: true }).click();
-    const roomEditor = page.locator('.modal-panel').filter({ has: page.getByRole('heading', { name: '修改考室', exact: true }) });
+    const roomEditor = page.getByRole('region', { name: '修改考室', exact: true });
     await roomEditor.getByRole('button', { name: '添加考生', exact: true }).click();
-    const add = page.locator('.room-inline-dialog');
+    const add = page.getByRole('region', { name: '考室考生录入' });
     await add.getByLabel(/^添加方式/).selectOption('STUDENT_ID');
     await add.getByLabel('考生学号', { exact: true }).fill('002\nunknown');
     await add.getByRole('button', { name: '添加到名单', exact: true }).click();

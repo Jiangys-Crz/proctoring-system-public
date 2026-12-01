@@ -288,7 +288,7 @@ export async function generateStoredReaction(id:string) {
     const collegeName=currentCandidate?candidate!.college:r.collegeName;
     const matchBy=r.exam.reactionLogoMatchBy;
     const organizationName=reactionLogoOrganizationName(matchBy,{school:schoolName,college:collegeName});
-    const resolvedLogo=await resolveReactionBrandingLogo(organizationName);
+    const resolvedLogo=await resolveReactionBrandingLogo(organizationName, {matchBy,school:schoolName});
     const normalizedSchoolName=schoolName?normalizeReactionOrganizationName(schoolName)||null:null;
     async function asset(key:string|undefined,name:string,namespace=r.examId) {
       if(!key) return null;

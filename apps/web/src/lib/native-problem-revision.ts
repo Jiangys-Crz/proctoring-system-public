@@ -34,7 +34,9 @@ function renameReferences(config: Record<string, unknown>, renames: Map<string, 
 /** Plan a complete immutable revision without reading unchanged file bodies. */
 export function problemRevision(changes: RevisionChanges, prior?: RevisionSource) {
   const { title, draft, judge, files } = changes;
+  const manualCases = judge?.manualCases ?? [];
   if (draft && judge?.configYaml !== undefined) throw new RequestParseError('请分别使用题目表单或 YAML 编辑评测内容');
+  if (draft && manualCases.length) throw new RequestParseError('请使用同一种题目表单添加测评数据');
   if (!prior && !draft && judge?.configYaml === undefined) throw new RequestParseError('请填写题目和评测配置');
   const editedDraft = draft && authoredProblem(draft);
   const content = editedDraft?.content ?? changes.content ?? prior?.content;
@@ -45,7 +47,7 @@ export function problemRevision(changes: RevisionChanges, prior?: RevisionSource
   const uploads = new Map<string, ProblemFile>();
   const moved = new Map<string, FileMetadata>();
   const judgeRenames = new Map<string, string>();
-  let changedTestData = false;
+  let changedTestData = manualCases.length > 0;
   function changeName(operation: Pick<FileMetadata, 'name' | 'scope'>) {
     if (!safeProblemFileName(operation.name, operation.scope) || configFile(operation)) {
       throw new RequestParseError('文件名无效，评测配置请在评测设置中修改');
@@ -121,7 +123,7 @@ export function problemRevision(changes: RevisionChanges, prior?: RevisionSource
   let result: PackagedProblem;
   if (regenerate) {
     const original = prior?.config ?? {};
-    const config = judge?.configYaml !== undefined ? readProblemYaml(judge.configYaml)
+    let config = judge?.configYaml !== undefined ? readProblemYaml(judge.configYaml)
       : editedDraft ? { ...editedDraft.config } : renameReferences(original, judgeRenames);
     if (draft?.kind === 'programming' && (original.type === 'default' || original.type === undefined)) {
       // Inline test edits replace cases, while retaining the existing testlib
@@ -132,8 +134,46 @@ export function problemRevision(changes: RevisionChanges, prior?: RevisionSource
         config.checker_type = original.checker_type;
       }
     }
+    const suppliedYaml = config;
+    if (manualCases.length) {
+      if ((config.type ?? 'default') !== 'default') throw new RequestParseError('只有传统题可以手动添加输入与输出数据');
+      const testdata = [...names.values()].filter(file => file.scope === 'testdata');
+      const cases = Array.isArray(config.cases) ? config.cases : [];
+      const subtasks = Array.isArray(config.subtasks) ? config.subtasks : [];
+      const hasSubtaskCases = subtasks.some(group => problemConfigRecord(group) && Array.isArray(group.cases) && group.cases.length);
+      const inferred = !cases.length && !hasSubtaskCases && testdata.length > 0;
+      if (inferred && config.noOutputFile) {
+        throw new RequestParseError('该题按文件名识别测评数据并忽略输出文件。请先在评测设置中配置已有测试点');
+      }
+      // Reserve numeric identifiers already used by uploaded or prior files, including inferred Hydro test cases.
+      const used = new Set([...testdata, ...(prior?.files ?? [])].filter(file => file.scope === 'testdata')
+        .flatMap(file => (file.name.match(/\d+/g) ?? []).map(Number)));
+      const groupIds = subtasks.flatMap(group => problemConfigRecord(group) && Number.isSafeInteger(group.id) ? [Number(group.id)] : []);
+      for (const groupId of groupIds) used.add(groupId);
+      // N-M.in starts a separate inferred group and cannot change an existing group's scoring rule.
+      let inferredGroup = 2; // Hydro assigns every ungrouped filename to group 1.
+      while (inferred && used.has(inferredGroup)) inferredGroup++;
+      let index = 1;
+      const pairs = manualCases.map(({ input, output }) => {
+        while (!inferred && used.has(index)) index++;
+        const stem = inferred ? `${inferredGroup}-${index++}` : `${index++}`;
+        const pair = { input: `${stem}.in`, output: `${stem}.out` };
+        add({ name: pair.input, scope: 'testdata', content: Buffer.from(input) });
+        add({ name: pair.output, scope: 'testdata', content: Buffer.from(output) });
+        return pair;
+      });
+      if (cases.length) {
+        config = { ...config, cases: [...cases, ...pairs] };
+      } else if (hasSubtaskCases) {
+        const lastId = Math.max(subtasks.length, ...groupIds);
+        // A separate sum group evaluates the new cases even when an earlier max group is already complete.
+        config = { ...config, subtasks: [...subtasks, { id: lastId + 1, type: 'sum', cases: pairs }] };
+      } else if (!inferred && (config.cases === undefined || Array.isArray(config.cases))) {
+        config = { ...config, cases: pairs };
+      }
+    }
     const testdata = new Set([...names.values()].filter(file => file.scope === 'testdata').map(file => file.name));
-    result = configuredProblem({ title, content, config }, testdata, judge?.configYaml);
+    result = configuredProblem({ title, content, config }, testdata, config === suppliedYaml ? judge?.configYaml : undefined);
     for (const file of result.files) add(file);
   } else {
     if (!prior) throw new RequestParseError('请填写题目和评测配置');

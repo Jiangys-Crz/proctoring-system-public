@@ -1,3 +1,4 @@
+import { gradingSubmissions } from '@/lib/contest-grading-read';
 import { gradeLatestSubmission, requireGradingEnded } from '@/lib/contest-grading-write';
 import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
@@ -5,7 +6,7 @@ import { AuthError, requireUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { calculateLeaderboards } from '@/lib/leaderboards';
 import { canManageExam } from '@/lib/permissions';
-import { compareSubmissionOrder, IGNORED_SUBMISSION_STATUS, problemLabel, scaledSubmissionScore } from '@/lib/contest-rules';
+import { IGNORED_SUBMISSION_STATUS, problemLabel, scaledSubmissionScore } from '@/lib/contest-rules';
 import { fail, ok, options, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 import { admittedGradingRead, admittedGradingWrite } from '@/lib/heavy-read-admission';
 
@@ -17,7 +18,9 @@ const GradeSchema = z.object({
 async function gradingExam(tx: Prisma.TransactionClient, id: string) {
   return tx.exam.findUnique({
     where: { id },
-    include: {
+    select: {
+      id: true, name: true, examCode: true, contestRule: true, contestType: true, startAt: true, endAt: true,
+      durationMinutes: true, latestStartAt: true, flexible: true, scoreboardFrozenAt: true,
       problems: {
         orderBy: { order: 'asc' },
         select: {
@@ -36,26 +39,6 @@ async function gradingExam(tx: Prisma.TransactionClient, id: string) {
   });
 }
 
-async function gradingSubmissions(tx: Prisma.TransactionClient, id: string, exam: { startAt: Date; endAt: Date }, now: Date) {
-  const where = { examId: id, status: { not: IGNORED_SUBMISSION_STATUS }, createdAt: { gte: exam.startAt, lt: exam.endAt, lte: now } };
-  // KS uses the latest run only. Historical code bodies do not belong in every poll.
-  const records = await tx.contestSubmission.findMany({ where, select: { id: true, candidateId: true, problemId: true, createdAt: true } });
-  const latest = new Map<string, (typeof records)[number]>();
-  for (const record of records) {
-    const key = `${record.candidateId}:${record.problemId}`, previous = latest.get(key);
-    if (!previous || compareSubmissionOrder(record, previous) > 0) latest.set(key, record);
-  }
-  return tx.contestSubmission.findMany({
-    where: { ...where, id: { in: [...latest.values()].map(row => row.id) } },
-    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-    select: {
-      id: true, candidateId: true, problemId: true, status: true, statusText: true,
-      score: true, manualScore: true, manualScoreUpdatedAt: true, lang: true, code: true,
-      hydroRecordId: true, judgeAt: true, createdAt: true,
-    },
-  });
-}
-
 async function getGrading(_request: Request, context: { params: Promise<{ id: string }> }) {
   try {
     const user = await requireUser();
@@ -69,7 +52,7 @@ async function getGrading(_request: Request, context: { params: Promise<{ id: st
       requireGradingEnded(policy, now);
       const exam = await gradingExam(tx, id);
       if (!exam) return null;
-      return { exam, submissions: exam.contestRule === 'KS' ? await gradingSubmissions(tx, id, exam, now) : [] };
+      return { exam, submissions: await gradingSubmissions(tx, id, exam, now) };
     }, { isolationLevel: 'RepeatableRead', maxWait: 3000, timeout: 15_000 });
     const exam = data?.exam;
     if (!exam) return fail('考试不存在', 404);
@@ -79,12 +62,7 @@ async function getGrading(_request: Request, context: { params: Promise<{ id: st
     // refreshes them without making review pages wait on Hydro availability.
     const submissions = data!.submissions;
 
-    const latest = new Map<string, (typeof submissions)[number]>();
-    for (const submission of submissions) {
-      const key = `${submission.candidateId}:${submission.problemId}`;
-      const previous = latest.get(key);
-      if (!previous || compareSubmissionOrder(submission, previous) > 0) latest.set(key, submission);
-    }
+    const latest = new Map(submissions.map(row => [`${row.candidateId}:${row.problemId}`, row]));
     const ranking = calculateLeaderboards(exam, exam.problems, exam.candidates, submissions, now, true);
     const rankByExamNumber = new Map(ranking.rows.map(row => [row.username, row]));
     const rows = exam.candidates.map(candidate => {

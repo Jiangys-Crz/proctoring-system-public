@@ -66,13 +66,16 @@ test('expired queue entries reject promptly and never enter a transaction later'
   context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   const original = prisma.$transaction;
   const started = deferred(), release = deferred();
-  let transactions = 0, obsoleteWrites = 0;
+  let transactions = 0, commits = 0, obsoleteWrites = 0;
   prisma.$transaction = (async (operation: (tx: unknown) => Promise<unknown>) => {
     transactions++;
-    return operation({ $queryRaw: async () => [{ id: 'locked' }] });
+    const result = await operation({ $queryRaw: async () => [{ id: 'locked' }] });
+    commits++;
+    return result;
   }) as typeof original;
   try {
     const held = withSessionWrite('deadline-session', async () => { started.resolve(); await release.promise; });
+    const heldRejection = assert.rejects(held, error => error instanceof SessionWriteQueueError && error.status === 503);
     await started.promise;
     const obsolete = withSessionWrite('deadline-session', async () => { obsoleteWrites++; });
     const rejection = assert.rejects(obsolete, error => error instanceof SessionWriteQueueError && error.status === 503);
@@ -80,10 +83,12 @@ test('expired queue entries reject promptly and never enter a transaction later'
     await rejection;
     assert.equal(transactions, 1, 'timed out work must not borrow a connection');
     release.resolve();
-    await held;
+    await heldRejection;
+    assert.equal(commits, 0, 'the running operation also crossed its commit deadline');
     assert.equal(await withSessionWrite('deadline-session', async () => 'fresh'), 'fresh');
     assert.equal(obsoleteWrites, 0, 'expired heartbeat must not refresh the last-seen clock after the lock is freed');
     assert.equal(transactions, 2);
+    assert.equal(commits, 1, 'the fresh write can commit normally');
     assert.equal((globalThis as { sessionWriteQueues?: Map<string, unknown> }).sessionWriteQueues?.size, 0);
   } finally { release.resolve(); prisma.$transaction = original; }
 });
@@ -128,15 +133,17 @@ test('a different route bundle draining expired work preserves the waiting bundl
   })) as typeof original;
   try {
     const held = a.withSessionWrite('cross-bundle-session', async () => { started.resolve(); await release.promise; });
+    const heldRejection = assert.rejects(held, error => error instanceof a.SessionWriteQueueError && error.status === 503
+      && !(error instanceof b.SessionWriteQueueError));
     await started.promise;
     const waiting = b.withSessionWrite('cross-bundle-session', async () => { writes++; });
-    const rejected = assert.rejects(waiting, error => error instanceof b.SessionWriteQueueError && !(error instanceof a.SessionWriteQueueError));
+    const rejected = assert.rejects(waiting, error => error instanceof b.SessionWriteQueueError && error.status === 503
+      && !(error instanceof a.SessionWriteQueueError));
     // Advance wall time without firing the real timeout: bundle A must notice
     // expiration when its running operation finishes and drains bundle B.
     context.mock.timers.setTime(now + SESSION_WRITE_QUEUE_WAIT_MS);
     release.resolve();
-    await held;
-    await rejected;
+    await Promise.all([heldRejection, rejected]);
     assert.equal(writes, 0);
     assert.equal((globalThis as { sessionWriteQueues?: Map<string, unknown> }).sessionWriteQueues?.size, 0);
   } finally { release.resolve(); prisma.$transaction = original; }

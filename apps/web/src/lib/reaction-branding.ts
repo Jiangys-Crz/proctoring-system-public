@@ -1,56 +1,52 @@
 import sharp from 'sharp';
 import { z } from 'zod';
-import type { Prisma, User } from '@prisma/client';
+import type { Prisma } from '@prisma/client';
 import { prisma } from './db';
-import { AuthError } from './auth';
 import { storeReactionAsset, reactionAssetFilename } from './reaction-presentation';
+import { reactionObjectBytes } from './reaction-storage-budget';
 import { getStorageSettings } from './settings';
 import { queueFailedMedia } from './unpublished-media';
 import { UploadSecurityError } from './upload-security';
-import { reactionLogoSelection } from './reaction-render-settings';
-import { defaultReactionBranding, normalizeReactionOrganizationName, REACTION_BRANDING_ORGANIZATION_LIMIT, REACTION_BUILTIN_BADGE_URL, type ReactionBrandingSettings, type ReactionBrandingView } from './reaction-branding-contract';
+import { reactionLogoSelection, type OrganizationContext } from './reaction-render-settings';
+import { defaultReactionBranding, REACTION_BRANDING_ORGANIZATION_LIMIT, REACTION_BUILTIN_BADGE_URL, type ReactionBrandingView } from './reaction-branding-contract';
+import { inBatches, readAssociationLogo, readAssociationOrganizations } from './association-organization-source';
 
-export const REACTION_BRANDING_SETTING_KEY = 'reactionBranding';
-const Name = z.string().max(1000).transform(normalizeReactionOrganizationName).pipe(z.string().min(1, '请输入组织名称').max(200, '组织名称不能超过200个字符').regex(/^[^\u0000-\u001f\u007f]+$/, '组织名称包含无效字符'));
-export const ReactionBrandingSettingsSchema = z.object({
-  version: z.literal(1), organizations: z.array(z.object({ name: Name, logoId: z.string().cuid() }).strict()).max(REACTION_BRANDING_ORGANIZATION_LIMIT),
-  defaultLogoId: z.string().cuid().nullable(),
-}).strict().refine(value => new Set(value.organizations.map(item => item.name)).size === value.organizations.length, '归一后的组织名称不能重复');
-export const ReactionBrandingRenameSchema = z.object({ name: Name, newName: Name }).strict();
-export const ReactionBrandingDeleteSchema = z.object({ name: Name.optional() }).strict();
-export const ReactionBrandingUploadSchema = z.object({
-  kind: z.enum(['organization', 'default']), name: Name.optional(), replace: z.boolean().default(false), existingName: z.string().max(1000).optional(),
-}).strict();
-type Actor = Pick<User, 'id' | 'role'>;
-const requireActor = (user: Actor) => { if (user.role !== 'SUPER_ADMIN') throw new AuthError('只有超级管理员可以维护组织徽章', 403); };
-
-export async function getReactionBranding(client: Pick<Prisma.TransactionClient, 'systemSetting'> = prisma): Promise<ReactionBrandingSettings> {
+// Separate from the legacy upload mappings so historical assets and rollback remain intact.
+export const REACTION_BRANDING_SETTING_KEY = 'associationOrganizationCatalog';
+const entry = z.object({
+  name: z.string(), kind: z.enum(['university', 'school']), sourceId: z.number(), fileId: z.number(),
+  universityName: z.string(), requiresContext: z.boolean(), logoId: z.string().cuid(),
+});
+const schema = z.object({
+  version: z.literal(1), organizations: z.array(entry),
+  defaultLogoId: z.string().cuid().nullable(), syncedAt: z.string().datetime().nullable(),
+});
+type Catalog = z.infer<typeof schema>;
+const empty = (): Catalog => ({ version: 1, organizations: [], defaultLogoId: null, syncedAt: null });
+export async function getReactionBranding(client: Pick<Prisma.TransactionClient, 'systemSetting'> = prisma) {
   const row = await client.systemSetting.findUnique({ where: { key: REACTION_BRANDING_SETTING_KEY } });
-  return ReactionBrandingSettingsSchema.parse(row?.value || defaultReactionBranding());
+  return row ? schema.parse(row.value) : empty();
 }
 
 export async function getReactionBrandingView(): Promise<ReactionBrandingView> {
-  const value = await getReactionBranding();
-  const defaultRow = value.defaultLogoId ? await prisma.reactionLogo.findUnique({ where: { id: value.defaultLogoId }, select: { id: true, archivedAt: true } }) : null;
-  // Preserve an assigned ID even if its record was externally removed/archived,
-  // so the UI can explicitly replace/reset that stale binding. Its preview still
-  // falls back to the neutral badge instead of becoming an unusable URL.
-  const defaultLogoId = value.defaultLogoId;
-  return { version: 1, organizations: value.organizations.map(item => ({ ...item, previewUrl: `/api/settings/reaction-branding/logos/${item.logoId}` })),
-    defaultBadge: { logoId: defaultLogoId, previewUrl: defaultRow && !defaultRow.archivedAt ? `/api/settings/reaction-branding/logos/${defaultRow.id}` : REACTION_BUILTIN_BADGE_URL }, limit: REACTION_BRANDING_ORGANIZATION_LIMIT };
+  const data = await getReactionBranding();
+  const preview = (id: string) => '/api/settings/reaction-branding/logos/' + id;
+  return { version: 1, syncedAt: data.syncedAt, organizations: data.organizations.map(({ name, kind, universityName, logoId }) => ({
+    name, kind, universityName, logoId, previewUrl: preview(logoId),
+  })), defaultBadge: { logoId: data.defaultLogoId, previewUrl: data.defaultLogoId ? preview(data.defaultLogoId) : REACTION_BUILTIN_BADGE_URL },
+    limit: REACTION_BRANDING_ORGANIZATION_LIMIT };
 }
 
-async function mutateBranding(change: (value: ReactionBrandingSettings, tx: Prisma.TransactionClient) => Promise<void>) {
+async function mutateCatalog(change: (value: Catalog, tx: Prisma.TransactionClient) => Promise<void>) {
   for (let attempt = 0; ; attempt++) {
     try {
       return await prisma.$transaction(async tx => {
-        await tx.systemSetting.upsert({ where: { key: REACTION_BRANDING_SETTING_KEY }, create: { key: REACTION_BRANDING_SETTING_KEY, value: defaultReactionBranding() }, update: {} });
+        await tx.systemSetting.upsert({ where: { key: REACTION_BRANDING_SETTING_KEY }, create: { key: REACTION_BRANDING_SETTING_KEY, value: empty() }, update: {} });
         await tx.$queryRaw`SELECT \`key\` FROM SystemSetting WHERE \`key\` = ${REACTION_BRANDING_SETTING_KEY} FOR UPDATE`;
         const value = await getReactionBranding(tx);
         await change(value, tx);
-        const saved = ReactionBrandingSettingsSchema.parse(value);
-        await tx.systemSetting.update({ where: { key: REACTION_BRANDING_SETTING_KEY }, data: { value: saved } });
-      }, { isolationLevel: 'Serializable', timeout: 15000 });
+        await tx.systemSetting.update({ where: { key: REACTION_BRANDING_SETTING_KEY }, data: { value } });
+      }, { isolationLevel: 'Serializable', timeout: 30000 });
     } catch (error) {
       if (attempt < 2 && error && typeof error === 'object' && 'code' in error && ['P2034', 'P2002'].includes(String(error.code))) continue;
       throw error;
@@ -58,79 +54,84 @@ async function mutateBranding(change: (value: ReactionBrandingSettings, tx: Pris
   }
 }
 
-function checkReplacement(value: ReactionBrandingSettings, input: z.infer<typeof ReactionBrandingUploadSchema>) {
-  if (input.kind === 'default') {
-    if (input.name) throw new UploadSecurityError('默认徽章无需组织名称');
-    if (input.replace && input.existingName !== 'default') throw new UploadSecurityError('替换默认徽章时须明确指定默认项');
-    if (value.defaultLogoId && (!input.replace || input.existingName !== 'default')) throw new UploadSecurityError('已设置默认徽章，请明确选择替换', 409);
-    return;
-  }
-  if (!input.name) throw new UploadSecurityError('请输入组织名称');
-  const existing = value.organizations.find(item => item.name === input.name);
-  if (input.replace) {
-    if (!input.existingName || normalizeReactionOrganizationName(input.existingName) !== input.name) throw new UploadSecurityError('替换时组织名称必须与原组织一致；更名请单独操作');
-    if (!existing) throw new UploadSecurityError('待替换的组织不存在，请刷新列表', 404);
-  } else if (existing) throw new UploadSecurityError('该组织名称已经存在，请选择替换', 409);
-  if (!existing && value.organizations.length >= REACTION_BRANDING_ORGANIZATION_LIMIT) throw new UploadSecurityError('组织徽章数量已达到上限', 409);
+export async function selectDefaultOrganizationLogo(logoId: string | null) {
+  await mutateCatalog(async value => {
+    if (logoId && !value.organizations.some(item => item.logoId === logoId)) throw new UploadSecurityError('请选择官网目录中已有的组织 LOGO', 409);
+    value.defaultLogoId = logoId;
+  });
 }
 
-export async function uploadReactionBranding(user: Actor, file: File, rawInput: unknown, signal?: AbortSignal) {
-  requireActor(user);
-  const input = ReactionBrandingUploadSchema.parse(rawInput);
-  checkReplacement(await getReactionBranding(), input);
+async function syncCatalog(actor: string) {
+  const before = await getReactionBranding();
+  const rows = await readAssociationOrganizations();
+  const requestedFiles = new Set(rows.map(item => item.fileId));
+  const previousIds = [...new Set(before.organizations.filter(item => requestedFiles.has(item.fileId)).map(item => item.logoId))];
+  const existing = await prisma.reactionLogo.findMany({
+    where: { id: { in: previousIds }, archivedAt: null }, select: { id: true, objectPath: true },
+  });
+  const available = new Set(await inBatches(existing, async logo => {
+    try { return await reactionObjectBytes(logo.objectPath) > 0n ? logo.id : null; }
+    catch (cause) {
+      const error = cause as NodeJS.ErrnoException & { $metadata?: { httpStatusCode?: number } };
+      if (error.code === 'ENOENT' || error.$metadata?.httpStatusCode === 404) return null;
+      throw cause;
+    }
+  }));
+  const reusable = new Map(before.organizations.filter(item => available.has(item.logoId)).map(item => [item.fileId, item.logoId]));
+  const missing = [...requestedFiles].filter(id => !reusable.has(id));
   const storage = await getStorageSettings();
-  const stored = await storeReactionAsset('logo-library', file, 'logo', { storage, signal });
+  const staged = new Map<number, string>();
   try {
-    await mutateBranding(async (value, tx) => {
-      checkReplacement(value, input);
-      const configured = Number(process.env.REACTION_BRANDING_MAX_ASSETS || 2000);
-      const assetLimit = Number.isSafeInteger(configured) && configured >= 500 ? Math.min(configured, 10000) : 2000;
-      if (await tx.reactionLogo.count() >= assetLimit) throw new UploadSecurityError('徽章历史素材已达到容量上限，请联系部署管理员', 409);
-      const logo = await tx.reactionLogo.create({ data: { label: input.kind === 'default' ? '系统默认徽章' : input.name!, schoolName: input.kind === 'organization' ? input.name : null, objectPath: stored.path, createdById: user.id } });
-      if (input.kind === 'default') value.defaultLogoId = logo.id;
-      else {
-        const existing = value.organizations.find(item => item.name === input.name);
-        if (existing) existing.logoId = logo.id;
-        else value.organizations.push({ name: input.name!, logoId: logo.id });
+    await inBatches(missing, async fileId => {
+      const file = await readAssociationLogo(fileId);
+      const { path } = await storeReactionAsset('logo-library', file, 'logo', { storage, officialLogo: true });
+      staged.set(fileId, path);
+    });
+    await mutateCatalog(async (value, tx) => {
+      if (value.syncedAt !== before.syncedAt) throw new UploadSecurityError('组织目录刚刚由其他任务更新，请刷新', 409);
+      const defaultOrg = value.organizations.find(item => item.logoId === value.defaultLogoId);
+      const ids = new Map(reusable);
+      const firstByFile = new Map(rows.map(row => [row.fileId, row]));
+      const entries = [...staged];
+      for (let index = 0; index < entries.length; index += 200) {
+        const batch = entries.slice(index, index + 200);
+        await tx.reactionLogo.createMany({ data: batch.map(([fileId, objectPath]) => {
+          const name = firstByFile.get(fileId)!.name;
+          return { label: name, schoolName: name, objectPath, createdById: actor };
+        }) });
+        const created = await tx.reactionLogo.findMany({ where: { objectPath: { in: batch.map(([, path]) => path) } },
+          select: { id: true, objectPath: true } });
+        const byPath = new Map(created.map(logo => [logo.objectPath, logo.id]));
+        for (const [fileId, path] of batch) {
+          const logoId = byPath.get(path);
+          if (!logoId) throw new Error('组织 LOGO 入库失败');
+          ids.set(fileId, logoId);
+        }
       }
-      // Old images remain immutable for historical references. Only their system
-      // binding changes; never delete another exam's or prior render's source.
+      value.organizations = rows.map(row => ({ ...row, logoId: ids.get(row.fileId)! }));
+      value.defaultLogoId = defaultOrg ? value.organizations.find(item => item.kind === defaultOrg.kind && item.sourceId === defaultOrg.sourceId)?.logoId ?? null : null;
+      value.syncedAt = new Date().toISOString();
     });
   } catch (error) {
-    await queueFailedMedia([stored.path], storage, undefined, user.id);
+    await queueFailedMedia([...staged.values()], storage, undefined, actor);
     throw error;
   }
-  return getReactionBrandingView();
 }
 
-export async function renameReactionBrandingOrganization(user: Actor, rawInput: unknown) {
-  requireActor(user);
-  const input = ReactionBrandingRenameSchema.parse(rawInput);
-  await mutateBranding(async value => {
-    const entry = value.organizations.find(item => item.name === input.name);
-    if (!entry) throw new UploadSecurityError('组织不存在，请刷新列表', 404);
-    if (input.newName !== input.name && value.organizations.some(item => item.name === input.newName)) throw new UploadSecurityError('归一后的组织名称已经存在', 409);
-    entry.name = input.newName;
-  });
-  return getReactionBrandingView();
+let activeSync: Promise<void> | undefined;
+export function syncOrganizationCatalog(actor: string) {
+  activeSync ??= syncCatalog(actor).finally(() => { activeSync = undefined; });
+  return activeSync;
 }
 
-export async function deleteReactionBrandingBinding(user: Actor, rawInput: unknown) {
-  requireActor(user);
-  const input = ReactionBrandingDeleteSchema.parse(rawInput);
-  await mutateBranding(async value => {
-    if (input.name) {
-      const index = value.organizations.findIndex(item => item.name === input.name);
-      if (index < 0) throw new UploadSecurityError('组织不存在，请刷新列表', 404);
-      value.organizations.splice(index, 1);
-    } else value.defaultLogoId = null;
-  });
-  return getReactionBrandingView();
+export async function refreshOrganizationCatalogIfDue() {
+  const { syncedAt } = await getReactionBranding();
+  if (!syncedAt || Date.now() - Date.parse(syncedAt) >= 86400000) await syncOrganizationCatalog('association-organization-sync');
 }
 
-export async function resolveReactionBrandingLogo(organizationName: string | null) {
+export async function resolveReactionBrandingLogo(organizationName: string | null, context?: OrganizationContext) {
   const value = await getReactionBranding();
-  const selected = reactionLogoSelection(value, organizationName);
+  const selected = reactionLogoSelection(value, organizationName, context);
   const candidates = [selected, ...(selected.basis === 'system-organization' ? [reactionLogoSelection({ ...value, organizations: [] }, organizationName)] : [])];
   for (const candidate of candidates) {
     if (!candidate.logoId) continue;

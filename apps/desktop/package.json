@@ -1,6 +1,6 @@
 {
   "name": "@cwnupaa/proctor-desktop",
-  "version": "2.0.8",
+  "version": "2.0.9",
   "private": true,
   "main": "dist/main/bootstrap.js",
   "scripts": {
@@ -73,6 +73,10 @@
         {
           "from": "native/windows-screen-control/${arch}/screen-control-guard.exe",
           "to": "security/screen-control-guard.exe"
+        },
+        {
+          "from": "native/windows-capture/${arch}/screen-capture.exe",
+          "to": "security/screen-capture.exe"
         },
         {
           "from": "native/windows-inventory/${arch}/inventory-probe.exe",

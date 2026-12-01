@@ -4,7 +4,7 @@ import { sharedContestDisplayConfig } from '@/lib/contest-display-events';
 import { availableContestDisplayHistory } from '@/lib/contest-display-history';
 import { readContestLogoBytes, readContestPhotoBytes, readContestPhotoMetadata } from '@/lib/contest-image-data';
 import { contestLiveHeaders } from '@/lib/contest-live-access';
-import { contestLiveOrganizationLogos } from '@/lib/contest-live-branding';
+import { contestRosterLogoAsset } from '@/lib/contest-live-branding';
 import { contestLivePhotoAccountHash } from '@/lib/contest-live-broadcast';
 import { readSharedContestLiveRoster } from '@/lib/contest-live-data';
 import { matchesContestDisplayHistoryLogo } from '@/lib/contest-live-media-token';
@@ -22,18 +22,16 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     const query = new URL(request.url).searchParams;
     if (kind === 'logo' || kind === 'history-logo') {
       const school = normalizeReactionOrganizationName(query.get('school') || '');
-      if (!school || school.length > 200) return fail('校徽不存在', 404);
+      if (!school || school.length > 200) return fail('组织 LOGO 不存在', 404);
+      const archived = query.get('archive') || '';
       if (kind === 'history-logo') {
-        const archived = query.get('archive') || '';
         if (!config.settings.historyExamIds?.includes(archived) ||
           !matchesContestDisplayHistoryLogo(query.get('grant') || '', id, archived, config.revision, school, assetId) ||
-          !(await availableContestDisplayHistory(id, [archived])).length) return fail('校徽不存在', 404);
-      } else {
-        const source = await readSharedContestLiveRoster(id);
-        if (!source?.roster.teams.some(team => normalizeReactionOrganizationName(team.organization) === school)) return fail('校徽不存在', 404);
+          !(await availableContestDisplayHistory(id, [archived])).length) return fail('组织 LOGO 不存在', 404);
       }
-      const logo = (await contestLiveOrganizationLogos([school])).get(school);
-      if (!logo || logo.id !== assetId) return fail('校徽不存在', 404);
+      const source = await readSharedContestLiveRoster(kind === 'history-logo' ? archived : id);
+      const logo = await contestRosterLogoAsset(source?.roster.teams ?? [], school, assetId);
+      if (!logo) return fail('组织 LOGO 不存在', 404);
       const bytes = await readContestLogoBytes(logo.objectPath);
       return new Response(bytes, { headers: { ...contestLiveHeaders, 'content-type': 'image/png', 'content-length': String(bytes.byteLength) } });
     }

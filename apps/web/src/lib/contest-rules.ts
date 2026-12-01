@@ -68,6 +68,7 @@ export type ScoreRow = {
 };
 
 export const IGNORED_SUBMISSION_STATUS = 30;
+export const XCPC_WRONG_PENALTY_MS = 20 * 60_000;
 export type RankingProblem = { id: string; score: number; hydroScore?: number; scorePercent?: number };
 
 export function scaledSubmissionScore(rule: Rule, raw: number, score: number, hydroScore = 100) {
@@ -175,8 +176,8 @@ export function scoreRows(exam: Timing & { scoreboardFrozenAt?: Date | null },
       return { score, accepted, wrong, pending, seconds, maxScore: problem.score,
         // ICPC/DOMjudge rounds each solved problem down to whole minutes before
         // adding 20 minutes for each penalty-bearing rejection before the AC.
-        penalty: xcpc && accepted ? Math.floor(seconds / 60) * 60 + wrong * 1200 : scoreContest && score && score > 0 ? seconds : 0,
-        penaltyMillis: xcpc && accepted ? millis + wrong * 1_200_000 : scoreContest && score && score > 0 ? millis : 0,
+        penalty: xcpc && accepted ? Math.floor(seconds / 60) * 60 + wrong * (XCPC_WRONG_PENALTY_MS / 1000) : scoreContest && score && score > 0 ? seconds : 0,
+        penaltyMillis: xcpc && accepted ? millis + wrong * XCPC_WRONG_PENALTY_MS : scoreContest && score && score > 0 ? millis : 0,
         firstBlood: !!chosen && accepted && first.get(problem.id) === +chosen.createdAt };
     });
     return {

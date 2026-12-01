@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { broadcastRosterTeam, contestRosterLogoIds, rosterOrganizationKey } from '../src/lib/contest-live-branding';
+import { contestDisplayResponse } from '../src/lib/contest-display-data';
+import { defaultContestDisplaySettings } from '../src/lib/contest-display-contract';
+import { matchesContestDisplayHistoryLogo } from '../src/lib/contest-live-media-token';
 import { isContestLiveSupported } from '../src/lib/contest-live-contract';
 import { contestLiveSceneSchema } from '../src/lib/contest-live-presets';
 import { contestLivePresentation, liveRoster, type LiveExam, type LiveRosterEntry, type LiveSnapshot } from '../src/lib/contest-live-scoring';
@@ -215,4 +219,93 @@ test('overlay title widgets can be hidden independently and legacy visibility st
   );
   assert.equal(readContestLiveSettings(JSON.parse(JSON.stringify(independent))).titles.advertisementVisible, false);
   assert.equal(mergeContestLiveSettings(independent, { titles: { visible: false } }).titles.titleVisible, false);
+});
+
+test('college logos use the roster university, including when only one same-named college has a logo', () => {
+  const sameName = '计算机学院';
+  const collegeExam = { ...exam, reactionLogoMatchBy: 'COLLEGE' } as const;
+  const roster = liveRoster(collegeExam, ['甲校', '乙校', '', '丙校'].map((school, i) => ({
+    ...candidate(String(i), String(i), '队伍' + i, null), school, college: sameName,
+  })), 'local');
+  const { teams } = roster;
+  const catalog = teams.slice(0, 2).map(({ organizationUniversity }, i) => ({
+    name: sameName, kind: 'school' as const, logoId: 'logo-' + i, universityName: organizationUniversity, requiresContext: true,
+  }));
+  const ids = contestRosterLogoIds(teams, catalog);
+  assert.deepEqual(teams.map(team => ids.get(rosterOrganizationKey(team))), ['logo-0', 'logo-1', undefined, undefined]);
+  const single = contestRosterLogoIds(teams, catalog.slice(0, 1));
+  assert.deepEqual(teams.map(team => single.get(rosterOrganizationKey(team))), ['logo-0', undefined, undefined, undefined]);
+  assert.equal(contestRosterLogoIds([{ organization: sameName }], catalog).size, 0);
+  const published = teams.map(broadcastRosterTeam);
+  assert.equal(published.some(team => 'organizationUniversity' in team), false);
+  assert.equal(new Set(published.map(team => 'organizationId' in team ? team.organizationId : null)).size, 4);
+
+  const config = { settings: defaultContestDisplaySettings, keyHash: null, revision: 1, startedAt: null };
+  const display = contestDisplayResponse(config, {
+    data: contestLivePresentation(collegeExam, 'local', roster, null, null, at(30)), charts: undefined,
+    photos: new Map(), archives: [], rosterRevision: 'current',
+    logos: new Map([...ids].map(([key, id]) => [key, { id, objectPath: id + '.png' }])),
+    firstSolutionHistory: { current: null, past: [{
+      archiveId: 'archive', contestLabel: '往届', teamName: '首解', seconds: 60, organization: sameName, organizationUniversity: '乙校',
+    }] },
+  }, { key: null, manage: false });
+  assert.deepEqual(display.contest.teams.map(team => team.organizationLogoUrl?.split('?')[0] ?? null),
+    ['/api/exams/exam/contest-display/assets/logo/logo-0', '/api/exams/exam/contest-display/assets/logo/logo-1', null, null]);
+  const archiveLogo = new URL(display.firstSolutionHistory!.past[0].logoUrl!, 'http://localhost');
+  assert.equal(archiveLogo.pathname, '/api/exams/exam/contest-display/assets/history-logo/logo-1');
+  assert.equal(matchesContestDisplayHistoryLogo(archiveLogo.searchParams.get('grant')!, 'exam', 'archive', 1, sameName, 'logo-1'), true);
+});
+
+test('rank history matches independently scored time slices across delayed verdicts, ties, teams, stars and freeze modes', () => {
+  let seed = 175;
+  function random(n: number) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return Math.floor(seed / 2 ** 32 * n);
+  }
+  const participants = Array.from({ length: 16 }, (_, i) => ({
+    ...candidate('c' + i, String(i).padStart(3, '0'), 't' + (i >> 1), null, i % 2 + 1),
+    ranked: i < 14,
+  }));
+  const problems = Array.from({ length: 4 }, (_, i) => ({ ...snapshot.problems[0], id: 'p' + i }));
+  const statuses = [1, 2, 2, 3, 7, 0, 22, 30];
+  const runs = Array.from({ length: 180 }, (_, i) => {
+    const submitted = random(155);
+    const status = statuses[random(statuses.length)];
+    return { id: 'r' + i, candidateId: participants[random(participants.length)].id, problemId: problems[random(4)].id,
+      status, score: status === 1 ? 100 : 0, verdict: String(status), createdAt: at(submitted),
+      judgedAt: i % 9 === 0 ? null : at(submitted + random(41) - 1) };
+  });
+  for (const contestType of ['INDIVIDUAL', 'TEAM'] as const) for (const mode of ['normal', 'pessimistic', 'optimistic'] as const) {
+    const contest = { ...exam, contestType, scoreboardFrozenAt: at(65) };
+    const roster = liveRoster(contest, participants, 'hydro');
+    const feed = { runs, capturedAt: at(160), problems };
+    const actual = contestLivePresentation(contest, 'hydro', roster, feed, null, at(160), [], mode, undefined, ['scoreboardChart']).displayCharts!;
+    assert.equal(actual.ranks?.length, 4);
+    for (let i = 0; i < actual.problems[0].solved.length; i++) {
+      const cutoff = +startAt + i * actual.intervalSeconds * 1000;
+      const subset = runs.filter(r => Math.max(+r.createdAt, +(r.judgedAt ?? r.createdAt)) < cutoff);
+      const official = contestLivePresentation(contest, 'hydro', roster, { ...feed, runs: subset }, null, at(160), [], mode)
+        .standings.filter(row => row.rank !== null);
+      for (const { teamId, values } of actual.ranks!) {
+        const pos = official.findIndex(row => row.teamId === teamId);
+        assert.equal(values[i], official[pos].solved ? roster.teams.length - pos : 0, `${contestType} ${mode} point ${i} team ${teamId}`);
+      }
+    }
+  }
+});
+
+test('an earlier delayed acceptance replaces the later AC and removes only wrongs submitted after it', () => {
+  const participants = ['a', 'b', 'c', 'd'].map(id => candidate(id, id, id, null));
+  const roster = liveRoster(exam, participants, 'local');
+  const timed = (id: string, candidateId: string, status: number, submit: number, judged: number) => ({
+    id, candidateId, status, score: status === 1 ? 100 : 0, problemId: 'A',
+    verdict: status === 1 ? 'AC' : 'WA', createdAt: at(submit), judgedAt: at(judged),
+  });
+  const feed = { ...snapshot, runs: [
+    timed('late-rejection', 'a', 2, 1, 16), timed('late-acceptance', 'a', 1, 2, 36),
+    timed('wrong', 'a', 2, 3, 3), timed('initial-acceptance', 'a', 1, 4, 4),
+    timed('fast', 'c', 1, 5, 5), timed('middle', 'b', 1, 25, 25), timed('tail', 'd', 7, 50, 50),
+  ] };
+  const chart = contestLivePresentation(exam, 'local', roster, feed, null, at(55), [], 'normal', undefined, ['scoreboardChart']).displayCharts!;
+  assert.deepEqual(chart.ranks!.find(row => row.teamId === 'a')!.values, [0, 4, 3, 3, 3, 3, 2, 2, 3, 3]);
 });

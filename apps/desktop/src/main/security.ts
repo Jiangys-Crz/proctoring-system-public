@@ -23,6 +23,12 @@ function windowsInventoryProbe() {
     : join(__dirname, '../../native/windows-inventory', process.arch, 'inventory-probe.exe');
 }
 
+export function windowsScreenCapturePath() {
+  return app.isPackaged
+    ? join(process.resourcesPath, 'security', 'screen-capture.exe')
+    : join(__dirname, '../../native/windows-capture', process.arch, 'screen-capture.exe');
+}
+
 interface ExecResult {
   stdout: string;
   stderr: string;
@@ -93,7 +99,7 @@ async function isAllowedProcessEntry(entry: ProcessEntry) {
   // The Chinese product name no longer matches the legacy "proctor" needles.
   // Trust our exact binaries, not every process containing the same display name.
   const executable = normalized(normalize(entry.executable || ''));
-  const ownBinaries = [process.execPath, process.resourcesPath && join(process.resourcesPath, 'ffmpeg', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'), process.platform === 'win32' && windowsTokenProbe(), process.platform === 'win32' && windowsInventoryProbe()]
+  const ownBinaries = [process.execPath, process.resourcesPath && join(process.resourcesPath, 'ffmpeg', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'), process.platform === 'win32' && windowsTokenProbe(), process.platform === 'win32' && windowsInventoryProbe(), process.platform === 'win32' && windowsScreenCapturePath()]
     .filter((value): value is string => Boolean(value)).map((value) => normalized(normalize(value)));
   if (entry.executable && ownBinaries.includes(executable)) return true;
   if (process.platform === 'darwin' && process.resourcesPath) {

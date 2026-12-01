@@ -4,7 +4,7 @@ import { canAccessHydroProblem, canManageExam } from '@/lib/permissions';
 import { attachmentResponse } from '@/lib/attachment-response';
 import { admittedAttachment } from '@/lib/attachment-admission';
 import { prisma } from '@/lib/db';
-import { currentNativeProblem, nativeProblemFile, NativeProblemError } from '@/lib/native-problems';
+import { nativeProblemReference, nativeProblemFile, NativeProblemError } from '@/lib/native-problems';
 
 async function getFile(request: Request, context: { params: Promise<{ id: string; name: string[] }> }) {
   try {
@@ -21,7 +21,7 @@ async function getFile(request: Request, context: { params: Promise<{ id: string
       revisionId = problem?.nativeRevisionId;
     } else {
       if (!await canAccessHydroProblem(user, id)) return fail('无权查看该题目文件', 403);
-      revisionId = (await currentNativeProblem(id))?.revision.id;
+      revisionId = (await nativeProblemReference(id, 'attachment'))?.id;
     }
     if (!revisionId) return fail('题目附件不存在', 404);
     return attachmentResponse(await nativeProblemFile(revisionId, fileName, request.signal), fileName, url.searchParams.get('download') === '1');

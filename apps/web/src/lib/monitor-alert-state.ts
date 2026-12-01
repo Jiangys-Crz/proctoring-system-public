@@ -16,7 +16,7 @@ export const USB_SCAN_FAILURE_MESSAGE = 'USB 外设检测不可用或结果已�
 
 export function monitoredCondition(type: AlertType, message = ''): Condition | undefined {
   if (type === 'PERIPHERAL_CHANGED' && [USB_SCAN_FAILURE_MESSAGE, LEGACY_USB_SCAN_FAILURE_MESSAGE].includes(message)) return 'USB_SCAN_FAILED';
-  if (type === 'NETWORK_POLICY' && /^(?:整机域名检测状态：|内置浏览器尝试访问非考试范围页面：)/.test(message)) return undefined;
+  if (type === 'NETWORK_POLICY' && /^(?:整机域名检测状态：|内置浏览器尝试访问(?:非考试范围页面：|未授权页面))/.test(message)) return undefined;
   if (['SCREEN_CAPTURE_LOST', 'CAMERA_CAPTURE_LOST', 'MOBILE_CAMERA_LOST'].includes(type)
     && /录像|录屏保存|录屏编码|手动上报/.test(message)) return undefined;
   return (conditionTypes as readonly string[]).includes(type) ? type as Condition : undefined;

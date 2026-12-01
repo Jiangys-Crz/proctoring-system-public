@@ -56,8 +56,10 @@ export class Windows7ScreenCapture {
   private sequence = 0;
   private bounds = '';
   private failure: Error | null = null;
+  private watchdog?: NodeJS.Timeout;
   constructor(private readonly executable: () => string,
-    private readonly launch: typeof spawn = spawn) {}
+    private readonly launch: typeof spawn = spawn,
+    private readonly preferred?: () => string) {}
 
   start(bounds: ScreenBounds): string {
     const args = windows7ScreenArgs(bounds), key = JSON.stringify(bounds);
@@ -65,27 +67,59 @@ export class Windows7ScreenCapture {
     if (this.leases.size >= 2) throw new Error('屏幕采集正在切换，请稍后重试');
     if (!this.child) {
       this.bounds = key;
-      const reader = new JpegFrameReader();
-      const child = this.launch(this.executable(), args, { windowsHide: true }) as ChildProcessWithoutNullStreams;
-      this.child = child;
-      let stderr = '';
-      child.stderr.on('data', chunk => { stderr = (stderr + chunk.toString()).slice(-2048); });
-      child.stdout.on('data', chunk => {
-        if (this.child !== child) return;
+      const fallback = () => this.startProducer(this.executable(), args);
+      if (!this.preferred) fallback();
+      else {
         try {
-          for (const jpeg of reader.push(chunk)) this.latest = { sequence: ++this.sequence, jpeg };
-          if (!this.latest) return;
-          for (const lease of this.leases.values()) {
-            if (!lease.waiter || this.latest.sequence <= lease.waiter.after) continue;
-            const waiter = lease.waiter; lease.waiter = undefined;
-            clearTimeout(waiter.timer); waiter.resolve(this.latest);
-          }
-        } catch (error) { this.fail(child, error as Error); }
-      });
-      child.on('error', error => this.fail(child, error));
-      child.on('exit', () => this.fail(child, new Error(`完整屏幕采集已停止${stderr.trim() ? '：' + stderr.trim() : ''}`)));
+          this.startProducer(this.preferred(), [bounds.x, bounds.y, bounds.width, bounds.height].map(String), fallback);
+        } catch {
+          fallback();
+        }
+      }
     }
     const id = randomUUID(); this.leases.set(id, {}); return id;
+  }
+
+  private startProducer(program: string, args: string[], fallback?: () => void) {
+    const reader = new JpegFrameReader();
+    const child = this.launch(program, args, { windowsHide: true }) as ChildProcessWithoutNullStreams;
+    this.child = child;
+    let stderr = '';
+    const failed = (error: Error) => {
+      if (this.child !== child) return;
+      clearTimeout(this.watchdog);
+      this.watchdog = undefined;
+      this.child = null;
+      child.kill('SIGKILL');
+      if (fallback) {
+        try { fallback(); return; }
+        catch (cause) { error = cause instanceof Error ? cause : new Error(String(cause)); }
+      }
+      this.latest = null;
+      this.failure = error;
+      for (const lease of this.leases.values()) this.rejectLease(lease, error);
+    };
+    if (fallback) this.watchdog = setTimeout(() => failed(new Error('屏幕采集无响应')), 2000);
+    child.stderr.on('data', chunk => { stderr = (stderr + chunk.toString()).slice(-2048); });
+    child.stdout.on('data', chunk => {
+      if (this.child !== child) return;
+      try {
+        const frames = reader.push(chunk);
+        if (!frames.length) return;
+        this.watchdog?.refresh();
+        this.sequence += frames.length;
+        this.latest = { sequence: this.sequence, jpeg: frames[frames.length - 1]! };
+        for (const lease of this.leases.values()) {
+          const waiter = lease.waiter;
+          if (!waiter || this.latest.sequence <= waiter.after) continue;
+          lease.waiter = undefined;
+          clearTimeout(waiter.timer);
+          waiter.resolve(this.latest);
+        }
+      } catch (error) { failed(error as Error); }
+    });
+    child.on('error', failed);
+    child.on('exit', () => failed(new Error(`完整屏幕采集已停止${stderr.trim() ? '：' + stderr.trim() : ''}`)));
   }
 
   read(id: string, after: number): Promise<NativeScreenFrame> {
@@ -111,6 +145,8 @@ export class Windows7ScreenCapture {
   }
 
   stopAll() {
+    clearTimeout(this.watchdog);
+    this.watchdog = undefined;
     const child = this.child; this.child = null;
     for (const lease of this.leases.values()) this.rejectLease(lease, new Error('屏幕采集已结束'));
     this.leases.clear(); this.latest = null; this.failure = null; this.bounds = '';
@@ -120,11 +156,5 @@ export class Windows7ScreenCapture {
   private rejectLease(lease: Lease, error: Error) {
     if (!lease.waiter) return;
     clearTimeout(lease.waiter.timer); lease.waiter.reject(error); lease.waiter = undefined;
-  }
-  private fail(child: ChildProcessWithoutNullStreams, error: Error) {
-    if (this.child !== child) return;
-    this.child = null; this.latest = null; this.failure = error;
-    for (const lease of this.leases.values()) this.rejectLease(lease, error);
-    child.kill('SIGKILL');
   }
 }

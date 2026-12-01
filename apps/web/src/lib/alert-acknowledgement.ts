@@ -23,34 +23,41 @@ export function claimCandidateStatusRecheck(sessionId: string, now: Date): boole
  * recovery/unlock, or a bounded repair of historical sticky abnormal flags. */
 export async function refreshCandidateAlertStatus(tx: Prisma.TransactionClient, candidateId: string, now = new Date(), candidateLocked = false) {
   if (!candidateLocked) await tx.$queryRaw`SELECT id FROM Candidate WHERE id = ${candidateId} FOR UPDATE`;
-  const candidate = await tx.candidate.findUniqueOrThrow({ where: { id: candidateId }, select: {
-    status: true, abnormal: true, startedAt: true, examId: true,
-    exam: { select: { requireMiniProgram: true } },
-    rooms: { select: { room: { select: { examId: true, requireSecondCamera: true } } } }
-  } });
-  const [remainingAlerts, cheatingRecords, active] = await Promise.all([
-    tx.alert.count({ where: { candidateId, acknowledgedAt: null } }),
-    tx.cheatingRecord.count({ where: { candidateId, canceledAt: null } }),
-    tx.clientSession.findMany({
-      where: { candidateId, status: { not: 'FINISHED' }, revokedAt: null },
-      orderBy: { createdAt: 'desc' },
-      select: {
-        status: true, lockdown: true, approvedAt: true, startedAt: true,
-        lastDesktopSeenAt: true, lastMiniProgramSeenAt: true, desktopOfflineAt: true, miniProgramOfflineAt: true,
-      },
-    }),
-  ]);
-  const requireSecondCamera = candidate.rooms.find(({ room }) => room.examId === candidate.examId)?.room.requireSecondCamera
-    ?? candidate.exam.requireMiniProgram;
+  // Probe the two candidate indexes for the first unresolved item. A candidate
+  // with thousands of old incidents costs the same number of database reads.
+  const [candidate] = await tx.$queryRaw<{
+    status: CandidateStatus; abnormal: number | boolean; startedAt: Date | null;
+    requireSecondCamera: number | bigint | boolean; hasOpenIncident: number | bigint | boolean;
+  }[]>`
+    SELECT c.status, c.abnormal, c.startedAt,
+      COALESCE((
+        SELECT r.requireSecondCamera FROM ExamRoomCandidate rc
+        INNER JOIN ExamRoom r ON r.id = rc.roomId AND r.examId = c.examId
+        WHERE rc.candidateId = c.id ORDER BY rc.roomId LIMIT 1
+      ), e.requireMiniProgram) AS requireSecondCamera,
+      (EXISTS(SELECT 1 FROM Alert a WHERE a.candidateId = c.id AND a.acknowledgedAt IS NULL)
+       OR EXISTS(SELECT 1 FROM CheatingRecord cr WHERE cr.candidateId = c.id AND cr.canceledAt IS NULL)) AS hasOpenIncident
+    FROM Candidate c INNER JOIN Exam e ON e.id = c.examId
+    WHERE c.id = ${candidateId}
+  `;
+  if (!candidate) throw new Error('考生不存在');
+  const active = await tx.clientSession.findMany({
+    where: { candidateId, status: { not: 'FINISHED' }, revokedAt: null },
+    orderBy: { createdAt: 'desc' },
+    select: {
+      status: true, lockdown: true, approvedAt: true, startedAt: true,
+      lastDesktopSeenAt: true, lastMiniProgramSeenAt: true, desktopOfflineAt: true, miniProgramOfflineAt: true,
+    },
+  });
   const cutoff = now.getTime() - 20_000;
   const stale = (seen: Date | null, approved: Date | null) => Boolean((seen || approved) && +(seen || approved)! < cutoff);
   const desktopOffline = active.some(session => session.status === 'OFFLINE' || session.desktopOfflineAt
     || stale(session.lastDesktopSeenAt, session.approvedAt))
     || !active.length && candidate.status === 'OFFLINE';
-  const mobileOffline = requireSecondCamera && active.some(session => session.miniProgramOfflineAt
+  const mobileOffline = candidate.requireSecondCamera && active.some(session => session.miniProgramOfflineAt
     || stale(session.lastMiniProgramSeenAt, session.approvedAt));
   const locked = active.some(session => session.lockdown || session.status === 'LOCKED');
-  const abnormal = Boolean(remainingAlerts || cheatingRecords || desktopOffline || mobileOffline || locked);
+  const abnormal = Boolean(candidate.hasOpenIncident || desktopOffline || mobileOffline || locked);
   let status: CandidateStatus = candidate.status;
   if (candidate.status !== 'FINISHED') {
     if (desktopOffline) status = 'OFFLINE';
@@ -66,7 +73,7 @@ export async function refreshCandidateAlertStatus(tx: Prisma.TransactionClient, 
       if (latest?.status === 'FINISHED') status = 'FINISHED';
     }
   }
-  if (abnormal !== candidate.abnormal || status !== candidate.status) {
+  if (abnormal !== Boolean(candidate.abnormal) || status !== candidate.status) {
     await tx.candidate.update({ where: { id: candidateId }, data: { abnormal, status } });
   }
   return { abnormal, status };

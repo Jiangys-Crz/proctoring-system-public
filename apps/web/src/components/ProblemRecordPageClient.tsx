@@ -7,6 +7,7 @@ import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { CheckCircle2, LoaderCircle, XCircle } from 'lucide-react';
 import { api } from './api';
+import { startVisiblePolling } from './monitor-polling';
 import { CodePreview } from './CodeHighlight';
 import { hydroStatusIsAwaiting, hydroStatusText, hydroStatusTone } from '@/lib/hydro-status';
 import { problemFullScore } from '@/lib/problem-score';
@@ -42,9 +43,31 @@ export function ProblemRecordPageClient({ problemId, recordId, examId }: { probl
   const [error, setError] = useState('');
   const [showTests, setShowTests] = useState(false);
   useEffect(() => { if (!showTests) return; const previous = document.body.style.overflow; document.body.style.overflow = 'hidden'; return () => { document.body.style.overflow = previous; }; }, [showTests]);
-  useEffect(() => { Promise.all([api<Problem>(`/api/problems/${problemId}`), api<RecordData>(`/api/problems/records/${recordId}`)]).then(([nextProblem, nextRecord]) => { setProblem(nextProblem); setRecord(nextRecord); }).catch(err => setError(err instanceof Error ? err.message : '提交记录加载失败')); }, [problemId, recordId]);
-  useEffect(() => { if (!record || !isAwaiting(record)) return; let disposed = false; let refreshing = false; const refresh = async () => { if (refreshing) return; refreshing = true; try { const next = await api<RecordData>(`/api/problems/records/${recordId}`); if (!disposed) setRecord(next); } catch { /* keep waiting and retry */ } finally { refreshing = false; } }; const timer = window.setInterval(() => void refresh(), 1000); return () => { disposed = true; window.clearInterval(timer); }; }, [record?.id, record?.status, record?.statusText, record?.judgeAt, recordId]);
-  if (!problem || !record) return <div className="problem-loading">{error || <><LoaderCircle className="spin" size={19} /> 正在加载提交记录…</>}</div>;
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const context = examId ? `?examId=${encodeURIComponent(examId)}` : '';
+    api<Problem>(`/api/problems/${encodeURIComponent(problemId)}${context}`, { signal })
+      .then(next => { if (!signal.aborted) setProblem(next); })
+      .catch(cause => { if (!signal.aborted) setError(cause instanceof Error ? cause.message : '题目加载失败'); });
+    return () => controller.abort();
+  }, [problemId, examId]);
+  const [recordError, setRecordError] = useState('');
+  useEffect(() => {
+    const poller = startVisiblePolling(async signal => {
+      try {
+        const next = await api<RecordData>(`/api/problems/records/${encodeURIComponent(recordId)}`, { signal });
+        if (signal.aborted) return;
+        setRecord(next);
+        setRecordError('');
+        if (!isAwaiting(next)) poller.stop();
+      } catch (cause) {
+        if (!signal.aborted) setRecordError(cause instanceof Error ? cause.message : '提交记录加载失败');
+      }
+    }, 1000);
+    return poller.stop;
+  }, [recordId]);
+  if (!problem || !record) return <div className="problem-loading">{error || recordError || <><LoaderCircle className="spin" size={19} /> 正在加载提交记录…</>}</div>;
   const waiting = isAwaiting(record); const tone = statusTone(record); const currentStatus = hydroStatusText(record.statusText, record.status); const submitter = record.submitter || record.ownerKey || '当前管理员'; const total = record.totalTestCases ?? record.testCases?.length ?? 0; const passed = record.passedTestCases ?? 0; const fullScore = problemFullScore(problem); const scoreDisplay = `${formatScore(record.score)} / ${formatScore(fullScore)}`;
   return <div className="problem-record-page"><div className="problem-record-title"><h1>{problem.title}</h1></div><main className="hydro-record-page card">
     <header className={`hydro-record-result ${tone}`}><div>{waiting ? <LoaderCircle className="spin" size={18} /> : tone === 'accepted' ? <CheckCircle2 size={18} /> : <XCircle size={18} />}<strong>{currentStatus}</strong><span>{scoreDisplay}</span></div></header>

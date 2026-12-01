@@ -1,4 +1,5 @@
 import { calculateLeaderboards } from './leaderboards';
+import { xcpcRankHistory } from './contest-rank-history';
 import { makeContestDisplayCharts } from './contest-display-charts';
 import type { ContestDisplayChartScene, ContestDisplayCharts } from './contest-display-contract';
 import { compareSubmissionOrder, isXcpcScoring, scaledSubmissionScore, type RankingCandidate, type Rule, type ScoreRecord, type Timing } from './contest-rules';
@@ -69,6 +70,7 @@ export function liveRoster(exam: LiveExam, roster: LiveRosterEntry[], source: Li
       id: first.id, account: first.examNumber, accounts: members.map(member => member.examNumber),
       candidateIds: members.map(member => member.id),
       name: formatContestTeamName(teamNameTemplate, fields),
+      ...(exam.reactionLogoMatchBy === 'COLLEGE' && { organizationUniversity: fields.school }),
       organization: fields.org, group: first.groupName || '',
       members: first.teamMembers?.split(/[,，、;；\n]+/).map(name => name.trim()).filter(Boolean)
         || members.map(member => member.name).filter((name): name is string => !!name),
@@ -124,7 +126,7 @@ export function contestLivePresentation(exam: LiveExam, source: LiveSource, rost
   const hidden = (run: LiveRun) => pendingStatus(run.status) || withheld(run);
   const rankingExam = { ...exam, contestRule: rule, scoreboardFrozenAt: null };
   const rankingProblems = problems.map(problem => ({ id: problem.id, score: problem.maxScore, hydroScore: problem.hydroScore }));
-  const rankingRuns = runs.map(run => {
+  const rankingRuns = runs.sort(compareSubmissionOrder).map(run => {
       if (!hidden(run)) return run;
       // Project frozen runs without reading their underlying verdict or score.
       if (xcpc && frozenRun(run) && scoreboardVersion === 'optimistic') return { ...run, status: 1, score: knownProblems.get(run.problemId)!.hydroScore, manualScore: null };
@@ -140,7 +142,7 @@ export function contestLivePresentation(exam: LiveExam, source: LiveSource, rost
   const firstBlood = new Set<string>();
   const submissions: ContestLiveData['submissions'] = [];
   const chartRuns: Parameters<typeof makeContestDisplayCharts>[1] = [];
-  for (const run of runs.sort(compareSubmissionOrder)) {
+  for (const run of runs) {
     const problem = knownProblems.get(run.problemId)!;
     const teamId = roster.byCandidate.get(run.candidateId)!;
     const masked = hidden(run);
@@ -210,29 +212,13 @@ export function contestLivePresentation(exam: LiveExam, source: LiveSource, rost
   };
   if (!chartScenes.length) return data;
   const displayCharts = makeContestDisplayCharts(data, chartRuns, now, chartScenes);
-  const leaders = ranked.rows.filter(row => row.rank > 0).slice(0, 4);
-  if (xcpc && leaders.length === 4 && chartScenes.includes('scoreboardChart')) {
-    const points = displayCharts.problems[0]?.solved.length ?? 0;
-    const ranks = leaders.flatMap(row => {
-      const team = teamsByAccount.get(row.username);
-      return team ? [{ username: row.username, teamId: team.id, values: new Array<number>(points).fill(0) }] : [];
-    });
-    const resultsByTime = rankingRuns.map(run => ({ run, visibleAt: run.judgedAt ? Math.max(+run.createdAt, +run.judgedAt) : +run.createdAt }))
-      .filter(item => Number.isFinite(item.visibleAt)).sort((a, b) => a.visibleAt - b.visibleAt);
-    const visible: typeof rankingRuns = [];
-    let next = 0;
-    let positions = new Map<string, number>();
-    for (let point = 1; point < points; point++) {
-      const cutoff = +exam.startAt + point * displayCharts.intervalSeconds * 1000;
-      const before = next;
-      while (next < resultsByTime.length && resultsByTime[next].visibleAt < cutoff) visible.push(resultsByTime[next++].run);
-      if (next !== before) {
-        const rows = calculateLeaderboards(rankingExam, rankingProblems, roster.candidates, visible, new Date(cutoff)).rows;
-        positions = new Map(rows.filter(row => row.rank > 0).map((row, index) => [row.username, row.solved ? roster.teams.length - index : 0]));
-      }
-      for (const track of ranks) track.values[point] = positions.get(track.username) ?? 0;
+  if (xcpc && chartScenes.includes('scoreboardChart')) {
+    const official = ranked.rows.filter(row => row.rank > 0);
+    if (official.length >= 4) {
+      displayCharts.ranks = xcpcRankHistory(official, roster.candidates, exam.contestType === 'TEAM',
+        rankingRuns, +exam.startAt, displayCharts.intervalSeconds * 1000, displayCharts.problems[0]?.solved.length ?? 0,
+        teamsByAccount, roster.teams.length);
     }
-    displayCharts.ranks = ranks.map(({ teamId, values }) => ({ teamId, values }));
   }
   return { ...data, displayCharts };
 }

@@ -40,21 +40,18 @@ export async function canAccessHydroProblem(user: ExamOperator, hydroProblemId: 
 
 export async function canAccessCandidate(user: ExamOperator, candidateId: string) {
   if (user.role === 'SUPER_ADMIN') return true;
-  const candidate = await prisma.candidate.findUnique({ where: { id: candidateId }, select: { examId: true } });
-  if (!candidate) return false;
-  if (await canManageExam(user, candidate.examId)) return true;
-  const count = await prisma.examRoomCandidate.count({
-    where: {
-      candidateId,
-      room: {
-        examId: candidate.examId,
-        proctors: {
-          some: { userId: user.id }
-        }
-      }
-    }
-  });
-  return count > 0;
+  const allowed = await prisma.$queryRaw<Array<{ id: string }>>`
+    SELECT c.id FROM Candidate c
+    WHERE c.id = ${candidateId} AND (
+      EXISTS (SELECT 1 FROM ExamAdministrator a WHERE a.examId = c.examId AND a.userId = ${user.id})
+      OR EXISTS (
+        SELECT 1 FROM ExamRoomCandidate rc
+        INNER JOIN ExamRoom r ON r.id = rc.roomId AND r.examId = c.examId
+        INNER JOIN ExamRoomProctor p ON p.roomId = r.id AND p.userId = ${user.id}
+        WHERE rc.candidateId = c.id
+      )
+    )`;
+  return allowed.length > 0;
 }
 
 export function candidateRoomScope(examId: string, userId: string): Prisma.CandidateWhereInput {

@@ -3,7 +3,6 @@
 import { Plus, Trash2, Upload } from 'lucide-react';
 import { CORE_SCHEMA, dump, load } from 'js-yaml';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { NATIVE_SUBMISSION_LANGUAGES, nativeSubmissionLanguageId } from '@cwnupaa/proctor-shared';
 import { type AuthoringFile, type AuthoringFileChanges, authoringVisibleFiles } from './ProblemAuthoringFiles';
 import styles from './ProblemCreateDialog.module.css';
 
@@ -17,9 +16,32 @@ export const judgeModes = {
 export type JudgeMode = keyof typeof judgeModes;
 type Config = Record<string, unknown>;
 const presets = [
-  'acmp', 'caseicmp', 'casencmp', 'casewcmp', 'dcmp', 'fcmp', 'hcmp', 'icmp', 'lcmp', 'ncmp', 'nyesno',
-  'pointscmp', 'pointsinfo', 'rcmp', 'rcmp4', 'rcmp6', 'rcmp9', 'rncmp', 'uncmp', 'wcmp', 'yesno',
-];
+  ['acmp', '比较一个实数，绝对误差允许 1.5×10⁻⁶。'],
+  ['caseicmp', '按 Case 1:、Case 2: 等编号分组，每组比较一个 64 位有符号整数。'],
+  ['casencmp', '按 Case 1:、Case 2: 等编号分组，每组按顺序比较 64 位有符号整数。'],
+  ['casewcmp', '按 Case 1:、Case 2: 等编号分组，每组按顺序比较以空白分隔的词。'],
+  ['dcmp', '比较一个实数，绝对或相对误差允许 10⁻⁶。'],
+  ['fcmp', '逐行比较整行文本，行内空格也参与比较。'],
+  ['hcmp', '比较一个任意长度的有符号整数。'],
+  ['icmp', '比较一个 32 位有符号整数。'],
+  ['lcmp', '逐行按空白分词，比较每行的词及其顺序。'],
+  ['ncmp', '按顺序比较 64 位有符号整数，数量也须相同。'],
+  ['nyesno', '按顺序比较多个 YES 或 NO，忽略大小写。'],
+  ['pointscmp', '示例比较器，使用两个实数的绝对差作为评分输出。'],
+  ['pointsinfo', '示例比较器，记录选手值、标准值和绝对误差。'],
+  ['rcmp', '比较一个实数，绝对误差允许 1.5×10⁻⁶。'],
+  ['rcmp4', '按顺序比较实数，每项允许 10⁻⁴ 的绝对或相对误差。'],
+  ['rcmp6', '按顺序比较实数，每项允许 10⁻⁶ 的绝对或相对误差。'],
+  ['rcmp9', '按顺序比较实数，每项允许 10⁻⁹ 的绝对或相对误差。'],
+  ['rncmp', '按顺序比较实数，每项允许 1.5×10⁻⁵ 的绝对误差。'],
+  ['uncmp', '比较 64 位有符号整数，允许重新排序，重复次数仍须相同。'],
+  ['wcmp', '按空白分词，比较所有词的内容和顺序，换行和空白数量不影响结果。'],
+  ['yesno', '比较一个 YES 或 NO，忽略大小写。'],
+] as const;
+const standardCheckerLabel = '标准比较（testlib）';
+const customCheckerLabel = '自定义 testlib 源文件';
+const standardCheckerMethod = '逐行比较，忽略行尾的空格、制表符和回车，允许最后一行省略换行。';
+const customCheckerMethod = '由所选 testlib 源文件决定比较规则，适用于有多个有效答案或需要自定计分的题目。';
 const object = (value: unknown): Config | undefined => value && typeof value === 'object' && !Array.isArray(value) ? value as Config : undefined;
 const string = (value: unknown) => typeof value === 'string' || typeof value === 'number' ? String(value) : '';
 const list = (value: unknown) => Array.isArray(value) ? value : [];
@@ -107,25 +129,6 @@ function StringListField({ label, value, placeholder, onChange }: {
     onChange={event => { setText(event.target.value); onChange(csv(event.target.value)); }} /></label>;
 }
 
-function ProblemLanguageOptions({ value, onChange }: { value: unknown; onChange: (languages: string[]) => void }) {
-  const selected = new Set(list(value).map(id => nativeSubmissionLanguageId(string(id))));
-  return <div className={styles.field}>
-    <span>允许语言</span>
-    <div className={styles.languageOptions} role="group" aria-label="允许语言">
-      {NATIVE_SUBMISSION_LANGUAGES.map(language => <label key={language.id}>
-        <input type="checkbox" checked={selected.has(language.id)} onChange={event => {
-          const checked = event.target.checked;
-          onChange(NATIVE_SUBMISSION_LANGUAGES
-            .filter(option => option.id === language.id ? checked : selected.has(option.id))
-            .map(option => option.id));
-        }} />
-        {language.name}
-      </label>)}
-    </div>
-    <small>{selected.has(null) ? '此题含已停用的语言限制。可在上方重新选择允许的语言。' : '留空时允许全部四种语言。'}</small>
-  </div>;
-}
-
 function TestCases({ values, listId, onChange }: { values: unknown[]; listId: string; onChange: (cases: unknown[]) => void }) {
   const items = values.map(value => object(value));
   if (items.some(value => !value)) return <p className={styles.fieldError}>请在 config.yaml 中修正测试点格式。</p>;
@@ -188,6 +191,7 @@ export function ProblemJudgeSettings({ configYaml, files, fileChanges, onChange,
 }) {
   const listId = useId();
   const modePickerId = useId();
+  const checkerMethodId = useId();
   const yamlPicker = useRef<HTMLInputElement>(null);
   const yamlRead = useRef(0);
   const [yamlError, setYamlError] = useState('');
@@ -207,9 +211,11 @@ export function ProblemJudgeSettings({ configYaml, files, fileChanges, onChange,
     onChange(serialize({ type, ...clean }));
   };
   const checkerName = string(object(config?.checker)?.file ?? config?.checker);
-  const customChecker = !!object(config?.checker) || !!checkerName && !presets.includes(checkerName);
+  const preset = presets.find(([name]) => name === checkerName);
+  const customChecker = !preset && Boolean(checkerName || object(config?.checker));
+  const checkerMethod = preset?.[1] ?? (customChecker ? customCheckerMethod : standardCheckerMethod);
   const canCompare = mode === 'default' || mode === 'submit_answer';
-  return <section className={styles.manageSection} aria-label="评测设置">
+  return <section id="problem-judge" tabIndex={-1} className={styles.manageSection} aria-label="评测设置">
     <div className={styles.itemHeader}><h3>评测设置</h3>{structured
       ? onEnableYaml && <button type="button" className="button secondary" disabled={disabled} onClick={onEnableYaml}>改用 Hydro YAML</button>
       : <div>
@@ -228,6 +234,9 @@ export function ProblemJudgeSettings({ configYaml, files, fileChanges, onChange,
       </div>}</div>
     {yamlError ? <p className={styles.fieldError} role="alert">{yamlError}</p> : null}
     {structured ? <p className={styles.note}>评测配置根据当前编辑的题目内容生成。</p> : null}
+    {structured && canCompare && configYaml.trim() ? <p className={styles.note}>
+      <strong>{preset?.[0] ?? (customChecker ? customCheckerLabel : standardCheckerLabel)}</strong>。{checkerMethod}
+    </p> : null}
     {!structured && config ? <>
       <datalist id={listId}>{testdata.map(name => <option value={name} key={name} />)}</datalist>
       <div className={styles.judgeFields}>
@@ -239,8 +248,6 @@ export function ProblemJudgeSettings({ configYaml, files, fileChanges, onChange,
           <label className={styles.field}>时间限制<input value={string(config.time)} placeholder="1000ms" onChange={event => change({ time: event.target.value })} /></label>
           <label className={styles.field}>内存限制<input value={string(config.memory)} placeholder="256m" onChange={event => change({ memory: event.target.value })} /></label>
         </> : null}
-        {mode === 'default' ? <label className={styles.field}>文件输入输出<input value={string(config.filename)} placeholder="留空使用标准输入输出"
-          onChange={event => change({ filename: event.target.value })} /><small>例如 problem 对应 problem.in 和 problem.out。</small></label> : null}
         {mode === 'communication' ? <label className={styles.field}>选手进程数<input type="number" min={1} max={5} value={string(config.num_processes) || '2'}
           onChange={event => change({ num_processes: event.target.value === '' ? undefined : Number(event.target.value) })} /></label> : null}
         {mode === 'submit_answer' ? <>
@@ -252,24 +259,20 @@ export function ProblemJudgeSettings({ configYaml, files, fileChanges, onChange,
         </> : null}
       </div>
       {canCompare ? <div className={styles.judgeFields}>
-        <label className={styles.field}>testlib 比较器<select value={customChecker ? 'custom' : checkerName || 'standard'} onChange={event =>
+        <label className={styles.field}>testlib 比较器<select aria-label="testlib 比较器" aria-describedby={checkerMethodId}
+          value={customChecker ? 'custom' : preset?.[0] ?? 'standard'} onChange={event =>
           change({ checker_type: event.target.value === 'standard' ? undefined : 'testlib',
             checker: event.target.value === 'custom' ? { file: '', lang: 'auto' } : event.target.value === 'standard' ? undefined : event.target.value })}>
-          <option value="standard">标准比较（testlib）</option>
-          {presets.map(checker => <option value={checker} key={checker}>{checker === 'wcmp' ? 'wcmp · 按词比较' : checker}</option>)}
-          <option value="custom">自定义 testlib 源文件</option>
-        </select></label>
+          <option value="standard">{standardCheckerLabel}</option>
+          {presets.map(([name]) => <option value={name} key={name}>{name === 'wcmp' ? 'wcmp · 按词比较' : name}</option>)}
+          <option value="custom">{customCheckerLabel}</option>
+        </select><small id={checkerMethodId}>{checkerMethod}</small></label>
         {customChecker ? <FileField label="比较器源文件" field={config.checker} files={testdata} listId={listId}
           onChange={checker => change({ checker_type: 'testlib', checker: checker || { file: '', lang: 'auto' } })} /> : null}
       </div> : null}
       {mode === 'interactive' || mode === 'communication' ? <FileField
         label={mode === 'interactive' ? 'testlib 交互器' : '通信管理器'} field={mode === 'interactive' ? config.interactor : config.manager}
         files={testdata} listId={listId} onChange={field => change({ [mode === 'interactive' ? 'interactor' : 'manager']: field })} /> : null}
-      {mode && !['submit_answer', 'objective'].includes(mode) ? <div className={styles.judgeFields}>
-        <ProblemLanguageOptions value={config.langs} onChange={langs => change({ langs })} />
-        <StringListField label="下发给选手程序的文件" value={config.user_extra_files} placeholder="多个文件以逗号分隔" onChange={user_extra_files => change({ user_extra_files })} />
-        <StringListField label="评测辅助文件" value={config.judge_extra_files} placeholder="多个文件以逗号分隔" onChange={judge_extra_files => change({ judge_extra_files })} />
-      </div> : null}
       {mode && mode !== 'objective' ? <TestGroups config={config} listId={listId} onChange={change} /> : null}
       {mode === 'objective' ? <p className={styles.note}>使用 Hydro 的 answers 配置小题标准答案与分值，编号须和题面的作答控件一致。</p> : null}
     </> : null}

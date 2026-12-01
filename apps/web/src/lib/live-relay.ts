@@ -1,10 +1,10 @@
 import { z } from 'zod';
 import { AuthError } from './auth';
 import { prisma } from './db';
-import { authorizeLiveApiKey } from './live-api-key';
+import { liveApiKeyHash, validLiveApiKey } from './live-api-key';
 import { kickRelayPath, readRelayPaths } from './live-relay-media';
 import { lockRelayCapacity } from './live-relay-lock';
-import { reconcileRelayConnections } from './live-relay-connections';
+import { readRelayAccess, reconcileRelayConnections } from './live-relay-connections';
 import { createRelayTicket, relayEnabled, relayIdPattern, relayStreamLimit, requireRelayEnabled, verifyRelayTicket } from './live-relay-token';
 
 export const RelayPatchSchema = z.object({ kind: z.literal('stream'), id: z.string().regex(relayIdPattern), enabled: z.boolean().optional(), archived: z.literal(true).optional(), name: z.string().trim().min(1).max(100).optional() })
@@ -22,22 +22,19 @@ export async function createRelayStream(input: z.infer<typeof RelayStreamCreateS
 export async function relayStreamForKey(id: string, key: string) {
   requireRelayEnabled();
   if (!relayIdPattern.test(id)) throw new AuthError('直播编号无效', 400);
-  const keyId = await authorizeLiveApiKey(key);
-  const stream = await prisma.liveRelayStream.findFirst({ where: { id, enabled: true, archived: false }, select: { id: true } });
-  if (!stream || stream.id !== id) throw new AuthError('请先在后台创建此流 ID，并核对启用状态和大小写', 404);
-  return { id: stream.id, keyId };
+  if (!validLiveApiKey(key)) throw new AuthError('直播 API Key 无效或已停用', 401);
+  const access = await readRelayAccess(id, { hash: liveApiKeyHash(key) });
+  if (!access.keyId) throw new AuthError('直播 API Key 无效或已停用', 401);
+  if (!access.streamAllowed) throw new AuthError('请先在后台创建此流 ID，并核对启用状态和大小写', 404);
+  return { id, keyId: access.keyId };
 }
 export async function authorizeRelayTicket(id: string, ticket: string) {
   requireRelayEnabled();
   const claims = verifyRelayTicket(ticket, id);
   if (!claims) throw new AuthError('直播播放授权无效或已过期', 401);
-  const key = await prisma.liveApiKey.findUnique({ where: { id: claims.keyId }, select: { enabled: true } });
-  const stream = await prisma.liveRelayStream.findFirst({ where: { id, enabled: true, archived: false }, select: { id: true } });
-  if (!key?.enabled || !stream || stream.id !== id) throw new AuthError('直播或密钥已停用，或编号大小写不一致', 403);
-  if (claims.adminId) {
-    const user = await prisma.user.findUnique({ where: { id: claims.adminId }, select: { status: true, role: true } });
-    if (user?.status !== 'ACTIVE' || !['ADMIN', 'SUPER_ADMIN'].includes(user.role)) throw new AuthError('管理授权已失效', 403);
-  }
+  const access = await readRelayAccess(id, { id: claims.keyId }, claims.adminId);
+  if (!access.keyId || !access.streamAllowed) throw new AuthError('直播或密钥已停用，或编号大小写不一致', 403);
+  if (!access.adminAllowed) throw new AuthError('管理授权已失效', 403);
   return claims;
 }
 // Kept for authenticated integrations; the management page does not open video.

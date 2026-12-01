@@ -87,7 +87,7 @@ node node_modules/typescript/bin/tsc --noEmit
 
 `reaction-state-integration.ts` 仅使用构造事件与标记文件，清理本次创建的记录；`reaction-frame-capture-integration.ts`、`reaction-partial-generation-integration.ts` 和 `reaction-desktop-only-integration.ts` 使用生成的视频验证截取/合成。它们需要各自注释中的本地测试数据库或生成器环境，不能作为真实判题通过证据。
 
-`reaction-admin-integration.ts`、`reaction-export-integration.ts` 的管理员凭据通过环境变量或私有 fixture 显式提供。外观与系统徽章集成测试会创建隔离记录；`reaction-branding-integration.ts` 还会短暂保存/恢复全局设置，要求独立测试库、明确的 `REACTION_BRANDING_TEST_MUTATE_GLOBAL=1` 及无并发人工修改。不要把集成脚本混入无环境隔离的自动测试通配符。
+`reaction-admin-integration.ts`、`reaction-export-integration.ts` 的管理员凭据通过环境变量或私有 fixture 显式提供。外观与组织管理集成测试会创建隔离记录；`reaction-branding-integration.ts` 还会短暂保存/恢复全局设置，要求独立测试库、明确的 `REACTION_BRANDING_TEST_MUTATE_GLOBAL=1` 及无并发人工修改。不要把集成脚本混入无环境隔离的自动测试通配符。
 
 ## UUID 导出
 

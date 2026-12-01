@@ -76,3 +76,16 @@ test('live team positions do not shift and only include selected, available medi
     { id: 'B', position: TeamViewPosition.BOTTOM_RIGHT, primary: ['/photo/B'], secondary: ['/screen/B'], taskStatus: true, timeline: false },
   ]);
 });
+
+test('same-named colleges retain their own team logos in the live overlay', () => {
+  const response = fixture();
+  response.contest.teams = ['north', 'south', 'west'].map((id, index) => ({
+    id, account: id, accounts: [], candidateIds: [], name: id, group: '', members: [], isOutOfContest: false,
+    organization: '计算机学院', organizationId: id, organizationLogoUrl: index === 2 ? null : '/logos/' + id,
+    photoUrl: null, media: { screenUrl: null, cameraUrl: null },
+  }));
+  const { teams, organizations } = makeOverlaySnapshot(response).contestInfo;
+  assert.equal(organizations.length, 3);
+  assert.deepEqual(teams.map(team => organizations.find(org => org.id === team.organizationId)?.logo.map(image => image.url)),
+    [['/logos/north'], ['/logos/south'], []]);
+});

@@ -1,5 +1,5 @@
 import type { ContestLiveBroadcastTeam, ContestLiveResponse, ContestLiveSettings, ContestLiveTeamSlot, ContestLiveTickerMessage } from "@/lib/contest-live-settings";
-import type { ContestLiveSubmission } from "@/lib/contest-live-contract";
+import { broadcastOrganizationId, type ContestLiveSubmission } from "@/lib/contest-live-contract";
 import { hydroStatusText } from "@/lib/hydro-status";
 import {
     ClockType, ContestResultType, ContestStatus, FtsMode, MediaType, OptimismLevel,
@@ -56,9 +56,10 @@ function contestInfo({ exam, problems, teams }: LiveContest, now: number): Conte
     const end = Date.parse(exam.endAt);
     const isIcpc = exam.scoring === "icpc";
     const groups = [...new Set(teams.map(team => team.group).filter(Boolean))];
-    const organizations = new Map<string, string | null>();
+    const organizations = new Map<string, { name: string; url: string | null }>();
     for (const team of teams) {
-        if (team.organization && !organizations.get(team.organization)) organizations.set(team.organization, team.organizationLogoUrl);
+        const id = broadcastOrganizationId(team);
+        if (team.organization && !organizations.get(id)?.url) organizations.set(id, { name: team.organization, url: team.organizationLogoUrl });
     }
     return {
         name: exam.name,
@@ -74,12 +75,12 @@ function contestInfo({ exam, problems, teams }: LiveContest, now: number): Conte
         teams: teams.map(team => ({
             id: team.id, name: team.name, shortName: team.name, groups: team.group ? [groupId(team.group)] : [],
             hashTag: null, isHidden: false, isOutOfContest: team.isOutOfContest,
-            organizationId: team.organization ? organizationId(team.organization) : null,
+            organizationId: team.organization ? organizationId(broadcastOrganizationId(team)) : null,
             medias: Object.fromEntries(Object.values(TeamMediaType).map(type => [type, [] as MediaType[]])) as Record<TeamMediaType, MediaType[]>,
             customFields: {}, reactionVideoTemplate: null, sourceTemplate: null,
         })),
         groups: groups.map(name => ({ id: groupId(name), displayName: name, isHidden: false, isOutOfContest: false })),
-        organizations: [...organizations].map(([name, url]) => ({ id: organizationId(name), displayName: name, fullName: name, logo: image(url), customFields: {} })),
+        organizations: [...organizations].map(([id, { name, url }]) => ({ id: organizationId(id), displayName: name, fullName: name, logo: image(url), customFields: {} })),
         languages: [], penaltyRoundingMode: PenaltyRoundingMode.sum_down_to_minute, emulationSpeed: 1,
         awardsSettings: [], penaltyPerWrongAttemptSeconds: 1200, queueSettings: {},
         showTeamsWithoutSubmissions: true, problemColorPolicy: { type: ProblemColorPolicy.Type.always },
