@@ -3,20 +3,15 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
-import { CalendarDays, CalendarPlus, ChevronDown, Monitor, Radio, TvMinimal, type LucideIcon } from 'lucide-react';
+import { ChevronDown, Monitor, Radio, TvMinimal, type LucideIcon } from 'lucide-react';
 import styles from './HydroNav.module.css';
 
 type Destination = { href: string; label: string; icon: LucideIcon };
-type NavItem = { href: string; label: string; menuOnly?: boolean; children?: Destination[] };
+type NavItem = { href: string; label: string; children?: Destination[] };
 
-const exams: NavItem = {
-  href: '/dashboard/exams', label: '考试管理', children: [
-    { href: '/dashboard/exams', label: '考试列表', icon: CalendarDays },
-    { href: '/dashboard/exams/new', label: '发布考试', icon: CalendarPlus },
-  ],
-};
+const exams: NavItem = { href: '/dashboard/exams', label: '考试管理' };
 const xcpc: NavItem = {
-  href: '/dashboard/live', label: 'XCPC 工具', menuOnly: true, children: [
+  href: '/dashboard/live', label: 'XCPC 工具', children: [
     { href: '/dashboard/live', label: '推流管理', icon: Radio },
     { href: '/dashboard/live/contests', label: 'XCPC 直播', icon: TvMinimal },
     { href: '/dashboard/live/displays', label: 'XCPC 大屏', icon: Monitor },
@@ -31,7 +26,7 @@ function DashboardLinks({ pathname, superAdmin }: { pathname: string; superAdmin
       { href: '/dashboard/users', label: '用户管理' },
       { href: '/dashboard/system', label: '系统设置' },
     ]
-    : [{ href: exams.href, label: exams.label }, xcpc];
+    : [exams, xcpc];
   const [menu, setMenu] = useState<OpenMenu | null>(null);
   const expanded = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -56,11 +51,12 @@ function DashboardLinks({ pathname, superAdmin }: { pathname: string; superAdmin
   }, [isOpen]);
 
   return <nav className={'hydro-nav ' + styles.bar} aria-label="主导航">
-    {items.map(({ href, label, children, menuOnly }) => {
+    {items.map(({ href, label, children }) => {
       const active = pathname === href || pathname.startsWith(href + '/');
-      const pageLink = <Link href={href} aria-current={pathname === href ? 'page' : undefined}
-        className={active ? 'hydro-nav-active' : undefined}>{label}</Link>;
-      if (!children) return <div key={href} className={styles.single}>{pageLink}</div>;
+      if (!children) return <div key={href} className={styles.single}>
+        <Link href={href} aria-current={pathname === href ? 'page' : active ? 'location' : undefined}
+          className={active ? 'hydro-nav-active' : undefined}>{label}</Link>
+      </div>;
       const open = menu?.href === href;
       const id = 'nav-' + href.split('/').at(-1);
       return <div key={href} ref={open ? expanded : undefined} className={styles.group} data-open={open || undefined}
@@ -74,12 +70,11 @@ function DashboardLinks({ pathname, superAdmin }: { pathname: string; superAdmin
         onBlur={event => {
           if (!event.currentTarget.contains(event.relatedTarget)) setMenu(previous => previous?.href === href ? null : previous);
         }}>
-        {!menuOnly && pageLink}
-        <button ref={open ? trigger : undefined} type="button" className={menuOnly ? styles.trigger : styles.arrow}
-          aria-label={menuOnly ? undefined : label + '快捷入口'} data-active={active || undefined}
+        <button ref={open ? trigger : undefined} type="button" className={styles.trigger}
+          data-active={active || undefined}
           aria-expanded={open} aria-controls={id}
           onClick={() => setMenu(previous => previous?.href === href && previous.pinned ? null : { href, pinned: true })}>
-          {menuOnly && label}<ChevronDown size={14} aria-hidden="true" />
+          {label}<ChevronDown size={14} aria-hidden="true" />
         </button>
         <div id={id} data-links className={styles.menu} hidden={!open}>
           {children.map(({ href: to, label: title, icon: Icon }) => {

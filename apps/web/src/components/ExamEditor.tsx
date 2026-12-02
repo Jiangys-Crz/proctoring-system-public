@@ -13,11 +13,10 @@ import { ExamSectionMenu, type ExamMenuGroup } from './ExamSectionMenu';
 import { MarkdownContent, MarkdownFormatButtons } from './MarkdownComposer';
 import { toDatetimeLocalValue } from '@/lib/datetime-local';
 import { ExamSearchSelect, type SearchOption } from './ExamSearchSelect';
-import { normalizeContestFormat } from '@/lib/contest-format';
+import { isXcpcRule as isXcpc, normalizeContestFormat } from '@/lib/contest-format';
 import { TeamSubmissionViewSetting } from './TeamSubmissionViewSetting';
 
 type Rule = 'GPLT' | 'XCPC' | 'LANQIAO' | 'ACM' | 'OI' | 'IOI' | 'KS';
-const isXcpc = (rule: Rule) => rule === 'XCPC' || rule === 'ACM';
 type PrintMode = 'DISABLED' | 'VIRTUAL' | 'PHYSICAL';
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, { ...init, headers: { 'content-type': 'application/json', ...init?.headers } });
@@ -45,7 +44,7 @@ export function ExamEditor({ examId }: { examId?: string }) {
   const nova = form.platform === 'NOVAJUDGE';
   const hydroBrowser = form.platform === 'HYDRO_BROWSER';
   const browser = isBrowserExam(form.platform);
-  const browserFormatLocked = browser && candidateRosterExists;
+  const objectiveScoreAvailable = !['OI', 'LANQIAO', 'KS'].includes(form.contestRule);
   const legacyRule = !NATIVE_CONTEST_RULES.some(rule => rule === form.contestRule);
   const selectedLanguages = form.allowedLanguages.map(nativeExamLanguageFamily);
   const [problems, setProblems] = useState<SearchOption[]>([]);
@@ -166,7 +165,7 @@ export function ExamEditor({ examId }: { examId?: string }) {
   }
   async function save(event: React.FormEvent) {
     event.preventDefault();
-    if (savingRef.current || savingReactionLogo || deletingRef.current) return;
+    if (loading || loadFailed || savingRef.current || savingReactionLogo || deletingRef.current) return;
     setError('');
     let message = '';
     if (!form.name.trim()) message = '请输入考试标题';
@@ -191,8 +190,12 @@ export function ExamEditor({ examId }: { examId?: string }) {
           requireMiniProgram: form.requireMiniProgram, requireFrontCamera: form.requireFrontCamera, saveFullRecording: form.saveFullRecording, saveIncidentRecording: form.saveIncidentRecording })
       });
       router.push('/dashboard/exams'); router.refresh();
-    } catch (err) { setError(err instanceof Error ? err.message : '保存失败'); requestAnimationFrame(() => errorRef.current?.focus()); }
-    finally { savingRef.current = false; setSaving(false); }
+    } catch (err) {
+      savingRef.current = false;
+      setSaving(false);
+      setError(err instanceof Error ? err.message : '保存失败');
+      requestAnimationFrame(() => errorRef.current?.focus());
+    }
   }
 
   function closeDeleteDialog() {
@@ -275,16 +278,20 @@ export function ExamEditor({ examId }: { examId?: string }) {
           <div className="exam-form-columns">
             {!browser ? <label>赛制<select aria-label="规则" value={form.contestRule} onChange={event => { const rule = event.target.value as Rule; setForm(normalizeContestFormat({ ...form, contestRule: rule })); }}>
               {legacyRule ? <option value={form.contestRule} disabled>{form.contestRule}（历史赛制）</option> : null}
-              {NATIVE_CONTEST_RULES.map(rule => <option value={rule} key={rule}>{rule}</option>)}
+              {NATIVE_CONTEST_RULES.map(rule => {
+                const next = normalizeContestFormat({ ...form, contestRule: rule });
+                const changesRosterFormat = next.contestType !== form.contestType || next.teamAccountMode !== form.teamAccountMode;
+                return <option value={rule} key={rule} disabled={candidateRosterExists && changesRosterFormat}>{rule}</option>;
+              })}
             </select></label> : null}
-            <label>比赛类型<select aria-label="比赛类型" value={form.contestType} disabled={browserFormatLocked || (!browser && !isXcpc(form.contestRule))} onChange={event => {
+            <label>比赛类型<select aria-label="比赛类型" value={form.contestType} disabled={candidateRosterExists || (!browser && !isXcpc(form.contestRule))} onChange={event => {
               const contestType = event.target.value as 'INDIVIDUAL' | 'TEAM';
               setForm(normalizeContestFormat({ ...form, contestType }));
             }}>
               {browser || form.contestRule !== 'GPLT' ? <option value="INDIVIDUAL">个人赛</option> : null}
               {browser || isXcpc(form.contestRule) || form.contestRule === 'GPLT' ? <option value="TEAM">团队赛</option> : null}
             </select></label>
-            {form.contestType === 'TEAM' ? <label>团队账号方式<select aria-label="团队账号方式" value={form.teamAccountMode} disabled={browserFormatLocked || (!browser && form.contestRule === 'GPLT')} onChange={event => {
+            {form.contestType === 'TEAM' ? <label>团队账号方式<select aria-label="团队账号方式" value={form.teamAccountMode} disabled={candidateRosterExists || (!browser && form.contestRule === 'GPLT')} onChange={event => {
               const teamAccountMode = event.target.value as 'MEMBER_ACCOUNTS' | 'TEAM_ACCOUNT';
               setForm(normalizeContestFormat({ ...form, teamAccountMode }));
             }}>
@@ -292,7 +299,7 @@ export function ExamEditor({ examId }: { examId?: string }) {
               {browser || form.contestRule !== 'GPLT' ? <option value="TEAM_ACCOUNT">全队共用一个账号</option> : null}
             </select></label> : null}
           </div>
-          {browserFormatLocked ? <p className="muted">清空考生名单后可修改比赛类型和团队账号方式。</p> : null}
+          {candidateRosterExists ? <p className="muted">清空考生名单后可修改比赛类型和团队账号方式。</p> : null}
           <label>标题<input required maxLength={200} placeholder="输入考试名称" value={form.name} onChange={event => setForm({ ...form, name: event.target.value })} /></label>
           <div className="exam-form-columns"><label>开始日期<input required type="date" value={form.startDate} onChange={event => setForm({ ...form, startDate: event.target.value })} /></label><label>开始时间<input required type="time" value={form.startTime} onChange={event => setForm({ ...form, startTime: event.target.value })} /></label><label>考试时长（分钟）<input required type="number" min={1} max={525600} step={1} value={form.durationMinutes || ''} onChange={event => setForm({ ...form, durationMinutes: Number(event.target.value) })} /></label></div>
           {!browser && (isXcpc(form.contestRule) ? <label>封榜时间（剩余分钟数）<input type="number" required min={0} max={Math.max(0, form.durationMinutes - 1)} step={1} value={form.freezeMinutes} onChange={event => setForm({ ...form, freezeMinutes: Number(event.target.value) })} /></label> : <label>最晚开始时间<input type="datetime-local" min={form.startDate && form.startTime ? `${form.startDate}T${form.startTime}` : undefined} value={form.latestStartAt} onChange={event => setForm({ ...form, latestStartAt: event.target.value })} /></label>)}
@@ -328,7 +335,7 @@ export function ExamEditor({ examId }: { examId?: string }) {
             {selectedLanguages.includes(null) ? <p className="muted">此考试含已停用的语言限制。可在上方重新选择允许的语言。</p>
               : <p className="muted">留空时允许全部四种语言。</p>}
           </div>
-          <label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.contestRule === 'KS' || form.showTestCaseCount} disabled={form.contestRule === 'KS'} onChange={event => setForm({ ...form, showTestCaseCount: event.target.checked })} /> 展示通过测试点数目{form.contestRule === 'KS' ? '（KS 赛制固定开启）' : ''}</label><label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.contestRule !== 'KS' && form.showObjectiveScore} disabled={form.contestRule === 'KS'} onChange={event => setForm({ ...form, showObjectiveScore: event.target.checked })} /> 展示客观题成绩{form.contestRule === 'KS' ? '（KS 客观题实时判题，考生端仅显示已提交）' : ''}</label><label>打印方式<select value={form.printMode} onChange={event => { const printMode = event.target.value as PrintMode; setForm({ ...form, printMode, allowPrint: printMode !== 'DISABLED' }); }}><option value="DISABLED">不允许打印</option><option value="VIRTUAL">虚拟打印（仅保存电子记录）</option><option value="PHYSICAL">真实打印（进入后台打印队列）</option></select></label>{form.contestType === 'TEAM' ? <label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.leaderOnlySubmission} disabled={form.contestRule === 'GPLT'} onChange={event => setForm({ ...form, leaderOnlySubmission: event.target.checked })} /> 只有队长可以提交</label> : null}<TeamSubmissionViewSetting contestType={form.contestType} teamAccountMode={form.teamAccountMode} enabled={form.allowTeamSubmissionView} onChange={enabled => setForm({ ...form, allowTeamSubmissionView: enabled })} showHelp={false} /></div></div></section>
+          <label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.contestRule === 'KS' || form.showTestCaseCount} disabled={form.contestRule === 'KS'} onChange={event => setForm({ ...form, showTestCaseCount: event.target.checked })} /> 展示通过测试点数目{form.contestRule === 'KS' ? '（KS 赛制固定开启）' : ''}</label><label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={objectiveScoreAvailable && form.showObjectiveScore} disabled={!objectiveScoreAvailable} onChange={event => setForm({ ...form, showObjectiveScore: event.target.checked })} /> 展示客观题成绩{form.contestRule === 'KS' ? '（KS 客观题实时判题，考生端仅显示已提交）' : !objectiveScoreAvailable ? '（考试结束后公布）' : ''}</label><label>打印方式<select value={form.printMode} onChange={event => { const printMode = event.target.value as PrintMode; setForm({ ...form, printMode, allowPrint: printMode !== 'DISABLED' }); }}><option value="DISABLED">不允许打印</option><option value="VIRTUAL">虚拟打印（仅保存电子记录）</option><option value="PHYSICAL">真实打印（进入后台打印队列）</option></select></label>{form.contestType === 'TEAM' ? <label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.leaderOnlySubmission} disabled={form.contestRule === 'GPLT' || isXcpc(form.contestRule)} onChange={event => setForm({ ...form, leaderOnlySubmission: event.target.checked })} /> 只有队长可以提交{isXcpc(form.contestRule) ? '（由团队账号方式决定）' : ''}</label> : null}<TeamSubmissionViewSetting contestType={form.contestType} teamAccountMode={form.teamAccountMode} enabled={form.allowTeamSubmissionView} onChange={enabled => setForm({ ...form, allowTeamSubmissionView: enabled })} showHelp={false} /></div></div></section>
       </fieldset>}
       {examId && <footer className={styles.dangerZone}>
         <button type="button" className="button danger" aria-haspopup="dialog" disabled={loading || loadFailed || saving || savingReactionLogo || deleting} onClick={() => setDeleteStep('confirm')}>

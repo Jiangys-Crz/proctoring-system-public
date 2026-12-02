@@ -1,4 +1,4 @@
-:global(.hydro-top-shell):has(> :global(.hydro-main) > .workspace) { min-height: 0; }
+:global(.hydro-top-shell):has(> :global(.hydro-main) > .workspace) { min-height: 100vh; min-height: 100dvh; background: var(--nova-subtle); }
 :global(.hydro-top-shell):has(> :global(.hydro-main) > .workspace) > :global(.hydro-header) { display: none; }
 :global(.hydro-top-shell) > :global(.hydro-main):has(> .workspace) { width: 100%; min-height: 0; margin: 0; padding: 0; }
 .workspace {
@@ -11,9 +11,29 @@
   color: var(--nova-text);
 }
 :global(.hydro-main) > .workspace { animation: none; }
-.header, .heading, .back, .jump { display: none; }
+.header, .heading, .back { display: flex; align-items: center; }
+.header {
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px clamp(16px, 3vw, 40px);
+  border-bottom: 1px solid var(--nova-line);
+  background: var(--nova-surface);
+}
+.heading { gap: 16px; }
+.heading h1 { margin: 0; color: var(--nova-text); font-size: clamp(17px, 2vw, 22px); }
+.back { gap: 6px; min-height: 36px; color: var(--nova-muted); font-size: 14px; text-decoration: none; }
+.back:hover { color: var(--nova-blue-hover); }
+.layout {
+  display: grid;
+  grid-template-columns: clamp(180px, 17vw, 240px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+  min-width: 0;
+}
+.nav { overflow-y: auto; padding: 16px 10px; border-inline-end: 1px solid var(--nova-line); background: var(--nova-surface); }
+.jump { display: none; }
 .workspace :is(button, a, select, input, textarea):focus-visible { outline: 2px solid var(--nova-blue); outline-offset: 2px; }
-.scrollArea { min-width: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.scrollArea { min-height: 0; min-width: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; background: var(--nova-subtle); }
 .form { width: min(100%, 1120px); margin-inline: auto; padding: 24px clamp(16px, 3vw, 48px) 44px; }
 .form :global(.exam-editor-section) {
   gap: 16px;
@@ -40,5 +60,4 @@
 }
 @media (max-width: 440px) {
   .heading { gap: 8px; }
-  .heading h1 { padding-left: 8px; }
 }

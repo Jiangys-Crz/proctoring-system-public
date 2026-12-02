@@ -62,7 +62,7 @@ test('team sharing controls show the saved value only for separate member accoun
   assert.doesNotMatch(render('INDIVIDUAL', 'MEMBER_ACCOUNTS', true), /type="checkbox"/);
 });
 
-test('the ordinary exam-save transaction persists explicit on/off without resetting sharing on an unrelated edit', async t => {
+test('a rostered team exam can update sharing and its title while keeping its account format', async t => {
   const replace = (target: object, key: string, value: unknown) => {
     const object = target as Record<string, unknown>, previous = object[key];
     object[key] = value; t.after(() => { object[key] = previous; });
@@ -71,13 +71,19 @@ test('the ordinary exam-save transaction persists explicit on/off without resett
   replace(prisma.examProblem, 'findMany', async () => []);
   replace(prisma, '$transaction', async (operation: (client: unknown) => Promise<unknown>) => operation({
     $queryRaw: async () => [],
+    candidate: { count: async () => 1 },
     contestLiveSettings: { findUnique: async () => null },
-    exam: { update: async ({ data }: { data: Record<string, unknown> }) => { saved.push(data); return { id: 'exam', ...data }; } }
+    exam: {
+      findUniqueOrThrow: async () => ({ contestType: 'TEAM', teamAccountMode: 'MEMBER_ACCOUNTS', contestRule: 'XCPC' }),
+      update: async ({ data }: { data: Record<string, unknown> }) => { saved.push(data); return { id: 'exam', ...data }; },
+    },
   }));
   const enabled = CreateExamSchema.parse({ ...base, contestRule: 'XCPC', allowTeamSubmissionView: true });
   await saveExam(enabled, 'admin', 'exam');
   await saveExam({ ...enabled, name: '只修改标题' }, 'admin', 'exam');
   await saveExam({ ...enabled, allowTeamSubmissionView: false }, 'admin', 'exam');
+  await assert.rejects(saveExam({ ...enabled, contestType: 'INDIVIDUAL' }, 'admin', 'exam'), /已有考生后不能切换/);
+  await assert.rejects(saveExam({ ...enabled, teamAccountMode: 'TEAM_ACCOUNT' }, 'admin', 'exam'), /已有考生后不能切换/);
   assert.deepEqual(saved.map(item => item.allowTeamSubmissionView), [true, true, false]);
   assert.ok(saved.every(item => item.leaderOnlySubmission === true));
 });
