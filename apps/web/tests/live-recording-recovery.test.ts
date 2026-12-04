@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { access, copyFile, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { ingestLiveRecordings, LIVE_RECORDING_RETENTION_MS, liveSegmentTime, recoverLiveRecordingMarkers } from '../src/lib/live-recordings';
+import { ingestLiveRecordings, LIVE_RECORDING_RETENTION_MS, liveSegmentTime, recoverLiveRecordingMarkers, scanLiveRecordingSpool } from '../src/lib/live-recordings';
 
 const now = new Date('2026-12-04T10:00:00Z');
 const yesterday = new Date(+now - 25 * 3600_000);
@@ -98,4 +98,96 @@ test('a late native completion wins if it arrives while recovery inspects the so
     return { ready: false };
   });
   assert.equal(await readFile(stale + '.complete', 'utf8'), '3.01234\n');
+});
+
+const nativeRun = '77'.repeat(16);
+const otherRun = '88'.repeat(16);
+const baseTime = +now - 3600_000;
+function mp4Box(name: string, body: Buffer) {
+  const header = Buffer.alloc(8);
+  header.writeUInt32BE(8 + body.length); header.write(name, 4);
+  return Buffer.concat([header, body]);
+}
+
+async function nativeFixture(t: { after(fn: () => Promise<void>): void }) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'native-clock-spool-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  async function add(ms: number, n: number, dtsNs: bigint, duration: number,
+    mode = '100', source = 'candidate_DESKTOP_SCREEN', streamId = nativeRun) {
+    const date = new Date(baseTime + ms);
+    const name = date.toISOString().replace('T', '_').replace(/:/g, '-').replace(/\.(\d{3})Z$/, '-$1000.mp4');
+    const dir = path.join(root, 'live', source, mode);
+    await mkdir(dir, { recursive: true });
+    const key = path.join(dir, name);
+    const body = Buffer.alloc(44);
+    Buffer.from(streamId, 'hex').copy(body, 4);
+    body.writeBigUInt64BE(BigInt(n), 20); body.writeBigInt64BE(dtsNs, 28);
+    body.writeBigInt64BE(BigInt(+date) * 1_000_000n, 36);
+    await writeFile(key, mp4Box('moov', mp4Box('udta', mp4Box('mtxi', body))));
+    await writeFile(key + '.complete', String(duration));
+    return key;
+  }
+  return { root, add };
+}
+
+test('one recorder run uses its DTS clock through initial RTMP buffering, across recording modes and concurrent imports', async t => {
+  const { root, add } = await nativeFixture(t);
+  // Put seq 2 in the first enumerated mode. Directory order must not choose its jittered wall time as the anchor.
+  await add(3995, 2, 6_000_000_000n, 3, '010');
+  await add(0, 0, 0n, 3);
+  await add(995, 1, 3_000_000_000n, 3);
+  await add(6994, 3, 9_000_000_000n, 2.9);
+  // Identical recorder ID on another logical source must have an independent reference.
+  await add(11000, 0, 0n, 1, '100', 'other_DESKTOP_SCREEN');
+  const scans = await Promise.all([scanLiveRecordingSpool(root, now), scanLiveRecordingSpool(root, now)]);
+  for (const rows of scans) {
+    const track = rows.filter(s => s.sessionId === 'candidate');
+    assert.deepEqual(track.map(s => [+s.startedAt - baseTime, +s.endedAt - baseTime]),
+      [[0, 3000], [3000, 6000], [6000, 9000], [9000, 11900]]);
+    assert.equal(+rows.find(s => s.sessionId === 'other')!.startedAt, baseTime + 11000);
+  }
+});
+
+test('durable clock survives source removal, applies negative offsets to late segments, leaves DTS gaps, and isolates a reconnect', async t => {
+  const { root, add } = await nativeFixture(t);
+  const large = 4_000_000_000_000_000_000n;
+  const first = await add(3000, 1, large + 3_000_000_000n, 3);
+  await scanLiveRecordingSpool(root, now);
+  await rm(first); await rm(first + '.complete');
+  await add(1800, 0, large, 3, '010');
+  await add(7900, 3, large + 9_000_000_000n, 2.9);
+  await add(15000, 0, 0n, 1, '100', 'candidate_DESKTOP_SCREEN', otherRun);
+  const rows = await scanLiveRecordingSpool(root, now);
+  assert.deepEqual(rows.map(s => [+s.startedAt - baseTime, +s.endedAt - baseTime]), [[0,3000], [9000,11900], [15000,16000]]);
+});
+
+test('clock errors preserve the native bytes and markers while legacy inputs still use filename timing', async t => {
+  const { root, add } = await nativeFixture(t);
+  const file = await add(0, 0, 0n, 1);
+  const key = path.join(path.dirname(path.dirname(file)), '.clock-' + nativeRun);
+  await writeFile(key, 'corrupt');
+  const legacy = await add(10000, 1, 1n, 3);
+  await copyFile(video, legacy);
+  assert.deepEqual((await scanLiveRecordingSpool(root, now)).map(s => s.filename), [legacy]);
+  await access(file); await access(file + '.complete');
+  await rm(key);
+  assert.equal((await scanLiveRecordingSpool(root, now)).length, 2);
+});
+
+test('clock anchors are removed only after retention on an offline, drained source', async t => {
+  const { root, add } = await nativeFixture(t);
+  const file = await add(0, 0, 0n, 1);
+  await scanLiveRecordingSpool(root, now);
+  const clock = path.join(path.dirname(path.dirname(file)), '.clock-' + nativeRun);
+  const old = new Date(+now - LIVE_RECORDING_RETENTION_MS - 5000);
+  await utimes(clock, old, old);
+  await recoverLiveRecordingMarkers(root, now, '', offline);
+  await access(clock);
+  await rm(file); await rm(file + '.complete');
+  await recoverLiveRecordingMarkers(root, now, '', online);
+  await access(clock);
+  await recoverLiveRecordingMarkers(root, now, '', async () => { throw Error('unavailable'); });
+  await access(clock);
+  await recoverLiveRecordingMarkers(root, now, '', offline);
+  await assert.rejects(access(clock), { code: 'ENOENT' });
 });

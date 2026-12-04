@@ -8,6 +8,7 @@ import type { MediaChannel, Prisma } from '@prisma/client';
 import { prisma } from './db';
 import { deletionStorage, fileDeletionId, queueFileDeletion } from './file-deletion';
 import { renderFullRecording } from './full-recording-render';
+import { nativeRecordingTimeMs, readNativeRecordingClock, type NativeRecordingClock } from './native-recording-clock';
 import { getStorageSettings, type StorageSettings } from './settings';
 import { isLiveRecordingObjectPath, LOCAL_RECORDING_STAGING, storedObjectExists } from './storage';
 import { storeFullRecordingFile } from './full-recording-storage';
@@ -100,6 +101,52 @@ export function fullRecordingTimeline(spans: Span[], start: number, end: number)
   return { parts, coverage };
 }
 
+type SourceRow = { sessionId: string | null; objectPath: string; startedAt: Date; endedAt: Date | null };
+
+// Older indexes used each filename's arrival time. A native publisher's decode
+// clock remains continuous when RTMP drains buffered packets in a burst.
+export async function storedRecordingSpans(rows: SourceRow[], files: Map<string, string>) {
+  const bySession = new Map<string, Span[]>();
+  const spans = rows.map(row => {
+    if (!row.endedAt || row.endedAt <= row.startedAt) throw Error('Invalid recording interval');
+    const span = { key: row.objectPath, start: +row.startedAt, end: +row.endedAt, origin: +row.startedAt };
+    if (row.sessionId) {
+      const list = bySession.get(row.sessionId);
+      if (list) list.push(span);
+      else bySession.set(row.sessionId, [span]);
+    }
+    return span;
+  });
+  for (const source of bySession.values()) {
+    source.sort((a, b) => a.start - b.start);
+    if (source.every((s, i) => i === 0 || Math.abs(s.start - source[i - 1].end) <= 2)) continue;
+    const publishers = new Map<string, { span: Span; clock: NativeRecordingClock }[]>();
+    for (const span of source) {
+      const clock = await readNativeRecordingClock(files.get(span.key)!);
+      if (!clock) continue;
+      const list = publishers.get(clock.streamId);
+      if (list) list.push({ span, clock });
+      else publishers.set(clock.streamId, [{ span, clock }]);
+    }
+    let previousEnd = -Infinity;
+    for (const samples of publishers.values()) {
+      samples.sort((a, b) => a.clock.dtsNs < b.clock.dtsNs ? -1 : a.clock.dtsNs > b.clock.dtsNs ? 1 : 0);
+      const first = samples[0];
+      // Different publishers have independent clocks. If the new connection
+      // starts before buffered footage ends, keep both recordings in sequence.
+      const wall = Math.max(previousEnd, first.span.start);
+      for (const { span, clock } of samples) {
+        const duration = span.end - span.start;
+        span.start = nativeRecordingTimeMs(wall, first.clock.dtsNs, clock.dtsNs);
+        span.origin = span.start;
+        span.end = span.start + duration;
+        previousEnd = Math.max(previousEnd, span.end);
+      }
+    }
+  }
+  return spans;
+}
+
 async function renderInputs(settings: StorageSettings, sizes: Map<string, number>, directory: string) {
   const files = new Map<string, string>();
   const root = settings.provider === 'LOCAL' ? await realpath(path.resolve(/* turbopackIgnore: true */ process.cwd(), settings.localUploadDir)) : null;
@@ -164,15 +211,12 @@ export async function archiveFullRecording(seed: Seed, now = new Date()) {
     if (!row.endedAt || row.endedAt <= row.startedAt || !row.liveRecordingExpiresAt || !isLiveRecordingObjectPath(row.objectPath)
       || !row.objectPath.startsWith(examId + '/' + candidateId + '/')) throw Error('Invalid full recording source');
     const session = row.sessionId ? logins.get(row.sessionId) : null;
-    start = Math.min(start, +row.startedAt, +(session?.startedAt ?? row.startedAt));
-    end = Math.max(end, +row.endedAt, +(session?.endedAt ?? exam.endAt));
+    if (session?.startedAt) start = Math.min(start, +session.startedAt);
+    end = Math.max(end, +(session?.endedAt ?? exam.endAt));
     expires = Math.max(expires, +row.liveRecordingExpiresAt);
     sizes.set(row.objectPath, row.byteSize);
-    spans.push({ key: row.objectPath, start: +row.startedAt, end: +row.endedAt, origin: +row.startedAt });
   }
-  const plan = fullRecordingTimeline(spans, start, end);
-  const sourceVersion = digest([original?.sourceVersion ?? null, rows.map(row => row.id), start, end]);
-  const name = 'full_' + digest([sourceVersion, randomUUID()]) + '.mp4';
+  const name = 'full_' + digest(randomUUID()) + '.mp4';
   const key = [examId, candidateId, name].join('/');
   const settings = await getStorageSettings();
   const directory = await mkdtemp(path.join(await workingDirectory(settings), 'proctor-full-recording-'));
@@ -186,6 +230,13 @@ export async function archiveFullRecording(seed: Seed, now = new Date()) {
   let cleanupPending = false;
   try {
     const files = await renderInputs(settings, sizes, directory);
+    for (const calibrated of await storedRecordingSpans(rows, files)) {
+      spans.push(calibrated);
+      start = Math.min(start, calibrated.start);
+      end = Math.max(end, calibrated.end);
+    }
+    const plan = fullRecordingTimeline(spans, start, end);
+    const sourceVersion = digest([original?.sourceVersion ?? null, rows.map(row => row.id), start, end, plan.coverage]);
     const parts = plan.parts.map(part => ({ filename: part.key ? files.get(part.key)! : null, offsetSeconds: part.offsetSeconds, durationSeconds: part.durationSeconds }));
     const output = await renderFullRecording(parts, directory);
     // A process crash between the object write and database commit must leave a

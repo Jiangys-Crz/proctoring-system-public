@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { link, lstat, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { link, lstat, open, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import ffprobe from 'ffprobe-static';
@@ -18,6 +19,7 @@ import { RECORDING_RETENTION_MS } from './recording-retention-policy';
 import type { LiveChannel } from './media-read-token';
 import { getLiveRecordingPublisher, type LiveRecordingMode } from './media-recording-control';
 import { processMedia } from './media-processing';
+import { nativeRecordingTimeMs, readNativeRecordingClock, type NativeRecordingClock } from './native-recording-clock';
 
 export const LIVE_RECORDING_RETENTION_MS = RECORDING_RETENTION_MS;
 const INCIDENT_PROCESSING_GRACE_MS = 30_000;
@@ -74,51 +76,122 @@ async function removeSegment(filename: string) {
   await unlink(`${filename}.complete`).catch(missingFile);
 }
 
-async function* spoolDirectories(root: string) {
+async function listDirectory(directory: string) {
+  return readdir(directory, { withFileTypes: true }).catch(error => { missingFile(error); return []; });
+}
+
+async function* spoolSources(root: string) {
   const spool = path.join(root, 'live');
-  const list = (dir: string) => readdir(dir, { withFileTypes: true }).catch(error => { missingFile(error); return []; });
-  for (const source of await list(spool)) {
+  for (const source of await listDirectory(spool)) {
     const match = source.isDirectory() && mediaDirectory.exec(source.name);
     if (!match) continue;
-    const [, sessionId, channel] = match;
-    const directory = path.join(spool, source.name);
-    for (const entry of await list(directory)) {
-      if (!entry.isDirectory() || !modeDirectory.test(entry.name) || entry.name === '000') continue;
-      const dir = path.join(directory, entry.name);
-      const files = await list(dir);
-      yield { dir, source: source.name, sessionId, channel: channel as LiveChannel, mode: entry.name as LiveRecordingMode,
-        names: new Set(files.filter(file => file.isFile()).map(file => file.name)) };
-    }
+    const dir = path.join(spool, source.name);
+    yield { dir, source: source.name, sessionId: match[1], channel: match[2] as LiveChannel, entries: await listDirectory(dir) };
   }
 }
 
-async function scanSpool(root: string, now: Date) {
+async function* spoolModes(source: { dir: string; entries: Awaited<ReturnType<typeof listDirectory>> }) {
+  for (const entry of source.entries) {
+    if (!entry.isDirectory() || !modeDirectory.test(entry.name) || entry.name === '000') continue;
+    const dir = path.join(source.dir, entry.name);
+    const files = await listDirectory(dir);
+    yield { dir, mode: entry.name as LiveRecordingMode, names: new Set(files.filter(file => file.isFile()).map(file => file.name)) };
+  }
+}
+
+const clockName = /^\.clock-[a-f0-9]{32}(?:\.tmp-[a-f0-9-]{36})?$/;
+
+async function readClockAnchor(filename: string, now: Date) {
+  const handle = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > 64) throw new Error('Invalid recording clock anchor');
+    const value = await handle.readFile('utf8');
+    const match = /^(-?\d{1,16}) (-?\d{1,20})\n$/.exec(value);
+    if (!match) throw new Error('Invalid recording clock anchor');
+    // One timestamp update per day keeps recently stopped long-running publishers
+    // eligible for a full retention period of delayed completions.
+    if (info.mtimeMs < +now - 86400_000) await handle.utimes(now, now);
+    return { wallMs: Number(match[1]), dtsNs: BigInt(match[2]) };
+  } finally { await handle.close(); }
+}
+
+type NativeSegment = { segment: Segment; clock: NativeRecordingClock };
+
+async function clockAnchor(directory: string, first: NativeSegment, now: Date) {
+  const { segment, clock } = first;
+  if (!/^[a-f0-9]{32}$/.test(clock.streamId)) throw new Error('Invalid recording stream ID');
+  const filename = path.join(directory, '.clock-' + clock.streamId);
+  const existing = await readClockAnchor(filename, now).catch(missingFile);
+  if (existing !== undefined) return existing;
+  // Use the filename wall time of the earliest available encoded sample. Once
+  // published, the same anchor also maps earlier arrivals recovered from disk.
+  const anchor = { wallMs: +segment.startedAt, dtsNs: clock.dtsNs };
+  const temporary = filename + '.tmp-' + randomUUID();
+  const handle = await open(temporary, 'wx', 0o600);
+  try {
+    try { await handle.writeFile(`${anchor.wallMs} ${anchor.dtsNs}\n`); await handle.sync(); }
+    finally { await handle.close(); }
+    try { await link(temporary, filename); return anchor; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      return await readClockAnchor(filename, now);
+    }
+  } finally { await unlink(temporary).catch(missingFile); }
+}
+
+export async function scanLiveRecordingSpool(root: string, now: Date) {
   const segments: Segment[] = [];
-  for await (const { dir, source, sessionId, channel, mode, names } of spoolDirectories(root)) {
-    for (const mark of names) {
-      if (!mark.endsWith('.complete')) continue;
-      const name = mark.slice(0, -9);
-      if (!mediaFilename.test(name)) continue;
-      const filename = path.join(dir, name);
-      const info = await lstat(filename).catch(missingFile);
-      if (!info) { await unlink(filename + '.complete').catch(missingFile); continue; }
-      if (!info.isFile()) continue;
-      const marker = await readFile(filename + '.complete', 'utf8').catch(missingFile);
-      if (marker === undefined) continue;
-      const timing = liveSegmentTime(name, marker);
-      if (!timing || !info.size || info.size > MAX_SEGMENT_BYTES) {
-        // Preserve the bytes for recovery if a hook wrote a bad duration.
-        await unlink(filename + '.complete').catch(missingFile);
-        continue;
+  for await (const source of spoolSources(root)) {
+    const resolved: Segment[] = [];
+    const groups = new Map<string, NativeSegment[]>();
+    for await (const { dir, mode, names } of spoolModes(source)) {
+      for (const mark of names) {
+        if (!mark.endsWith('.complete')) continue;
+        const name = mark.slice(0, -9);
+        if (!mediaFilename.test(name)) continue;
+        const filename = path.join(dir, name);
+        const info = await lstat(filename).catch(missingFile);
+        if (!info) { await unlink(filename + '.complete').catch(missingFile); continue; }
+        if (!info.isFile()) continue;
+        const marker = await readFile(filename + '.complete', 'utf8').catch(missingFile);
+        if (marker === undefined) continue;
+        const timing = liveSegmentTime(name, marker);
+        if (!timing || !info.size || info.size > MAX_SEGMENT_BYTES) {
+          await unlink(filename + '.complete').catch(missingFile);
+          continue;
+        }
+        const segment = {
+          id: `stream_${createHash('sha256').update(`${source.source}/${mode}/${name}`).digest('hex')}`,
+          sessionId: source.sessionId, channel: source.channel, mode, filename, size: info.size, ...timing,
+        };
+        let clock;
+        try { clock = await readNativeRecordingClock(filename); }
+        catch { console.error('[live recording] native clock read failed; source retained for retry'); continue; }
+        if (!clock) { resolved.push(segment); continue; }
+        const group = groups.get(clock.streamId) ?? [];
+        group.push({ segment, clock });
+        groups.set(clock.streamId, group);
       }
-      if (+timing.endedAt <= +now - LIVE_RECORDING_RETENTION_MS) {
-        await removeSegment(filename);
-        continue;
-      }
-      segments.push({
-        id: `stream_${createHash('sha256').update(`${source}/${mode}/${name}`).digest('hex')}`,
-        sessionId, channel, mode, filename, size: info.size, ...timing,
-      });
+    }
+    for (const group of groups.values()) {
+      const first = group.reduce((a, b) => a.clock.segmentNumber < b.clock.segmentNumber ||
+        (a.clock.segmentNumber === b.clock.segmentNumber && a.clock.dtsNs <= b.clock.dtsNs) ? a : b);
+      try {
+        const anchor = await clockAnchor(source.dir, first, now);
+        for (const { segment, clock } of group) {
+          const start = nativeRecordingTimeMs(anchor.wallMs, anchor.dtsNs, clock.dtsNs);
+          const duration = +segment.endedAt - +segment.startedAt;
+          segment.startedAt = new Date(start);
+          segment.endedAt = new Date(start + duration);
+          if (!Number.isFinite(+segment.startedAt) || !Number.isFinite(+segment.endedAt)) throw new Error('Invalid recording segment time');
+        }
+        for (const item of group) resolved.push(item.segment);
+      } catch { console.error('[live recording] native clock anchor unavailable; source retained for retry'); }
+    }
+    for (const segment of resolved) {
+      if (+segment.endedAt <= +now - LIVE_RECORDING_RETENTION_MS) await removeSegment(segment.filename);
+      else segments.push(segment);
     }
   }
   return segments.sort((a, b) => +a.endedAt - +b.endedAt);
@@ -150,16 +223,28 @@ async function probeClosedRecording(filename: string, size: number) {
 export async function recoverLiveRecordingMarkers(root: string, now = new Date(), cursor = '',
   getPublisher = getLiveRecordingPublisher) {
   const pending = [];
-  for await (const { dir, source, sessionId, channel, names } of spoolDirectories(root)) {
-    for (const name of names) {
-      const filename = path.join(dir, name);
-      if (/\.mp4\.complete\.(?:\d+|recovery-[a-f0-9-]+)$/.test(name)) {
-        const info = await lstat(filename).catch(missingFile);
-        if (info && info.mtimeMs < +now - LIVE_RECORDING_RETENTION_MS) await unlink(filename).catch(missingFile);
-      } else if (mediaFilename.test(name) && !names.has(name + '.complete')) {
-        const info = await lstat(filename).catch(missingFile);
-        if (info?.isFile() && info.mtimeMs <= +now - RECOVERY_IDLE_MS) pending.push({ filename, source, sessionId, channel, info });
+  for await (const { dir: sourceDir, source, sessionId, channel, entries } of spoolSources(root)) {
+    let hasMedia = false;
+    for await (const { dir, names } of spoolModes({ dir: sourceDir, entries })) {
+      for (const name of names) {
+        const filename = path.join(dir, name);
+        if (/\.mp4\.complete\.(?:\d+|recovery-[a-f0-9-]+)$/.test(name)) {
+          const info = await lstat(filename).catch(missingFile);
+          if (info && info.mtimeMs < +now - LIVE_RECORDING_RETENTION_MS) await unlink(filename).catch(missingFile);
+        } else if (mediaFilename.test(name)) {
+          hasMedia = true;
+          if (!names.has(name + '.complete')) {
+            const info = await lstat(filename).catch(missingFile);
+            if (info?.isFile() && info.mtimeMs <= +now - RECOVERY_IDLE_MS) pending.push({ filename, source, sessionId, channel, info, anchor: false });
+          }
+        }
       }
+    }
+    if (!hasMedia) for (const entry of entries) {
+      if (!entry.isFile() || !clockName.test(entry.name)) continue;
+      const filename = path.join(sourceDir, entry.name);
+      const info = await lstat(filename).catch(missingFile);
+      if (info?.isFile() && info.mtimeMs < +now - LIVE_RECORDING_RETENTION_MS) pending.push({ filename, source, sessionId, channel, info, anchor: true });
     }
   }
   if (!pending.length) return '';
@@ -169,13 +254,21 @@ export async function recoverLiveRecordingMarkers(root: string, now = new Date()
   let last = '';
   const publishers = new Map<string, Awaited<ReturnType<typeof getPublisher>> | null>();
   for (let i = 0; i < Math.min(pending.length, 4); i++) {
-    const { filename, info, sessionId, channel, source } = pending[(start + i) % pending.length];
+    const { filename, info, sessionId, channel, source, anchor } = pending[(start + i) % pending.length];
     last = filename;
     if (!publishers.has(source)) {
       publishers.set(source, await getPublisher(sessionId, channel).catch(() => null));
     }
     const publisher = publishers.get(source);
     if (!publisher) continue;
+    if (anchor) {
+      if (publisher.ready) continue;
+      const current = await lstat(filename).catch(missingFile);
+      if (current?.isFile() && current.dev === info.dev && current.ino === info.ino && current.mtimeMs === info.mtimeMs) {
+        await unlink(filename).catch(missingFile);
+      }
+      continue;
+    }
     // A stalled current segment can appear unchanged for minutes. Only an
     // exact offline path or a later publisher generation proves closure.
     const since = Date.parse(publisher.since || '');
@@ -230,7 +323,7 @@ async function keepSegment(segment: Segment, owner: Owner, incidentIds: string[]
       objectPath: stored.objectPath, byteSize: segment.size, durationSeconds: segment.duration, validatedAt: new Date(),
       startedAt: segment.startedAt, endedAt: segment.endedAt,
       fullRecording, incidentRecording, reactionCache, liveRecordingExpiresAt: new Date(+segment.endedAt + LIVE_RECORDING_RETENTION_MS),
-      // MediaMTX names segments on the media server's shared wall clock.
+      // Native segments share the recorder's wall-clock anchor and DTS timeline.
       clockOffsetMs: 0, clockUncertaintyMs: 0,
     } });
     if (!reaction) return true;
@@ -245,7 +338,7 @@ async function keepSegment(segment: Segment, owner: Owner, incidentIds: string[]
 }
 
 export async function ingestLiveRecordings(root: string, now = new Date()) {
-  const segments = await scanSpool(root, now);
+  const segments = await scanLiveRecordingSpool(root, now);
   if (!segments.length) return;
   const [settings, testExamId] = await Promise.all([getStorageSettings(), publicTestExamId()]);
   for (let offset = 0; offset < segments.length; offset += 200) {
