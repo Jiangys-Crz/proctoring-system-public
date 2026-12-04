@@ -6,7 +6,17 @@ import { createPairSecret } from '../src/lib/pairing-security';
 import { POST as reconnect } from '../src/app/api/client/reconnect/route';
 import { GET as pollPair } from '../src/app/api/client/pair/route';
 
-test('bidirectional QR recovery retains the exam session and expires only when both sides are offline', async t => {
+test('bidirectional QR recovery retains the exam session during computer and phone outages', async t => {
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request) => {
+    assert.match(String(url), /\/v3\/(?:paths|webrtc\/sessions|hls\/sessions|rtmps?\/conns)\/list\?/);
+    return Response.json({ items: [], pageCount: 0 });
+  });
+  const previousMediaSecret = process.env.MEDIA_PUBLISH_SECRET;
+  process.env.MEDIA_PUBLISH_SECRET = 'bidirectional-reconnect-test';
+  t.after(() => {
+    if (previousMediaSecret === undefined) delete process.env.MEDIA_PUBLISH_SECRET;
+    else process.env.MEDIA_PUBLISH_SECRET = previousMediaSecret;
+  });
   const proof = createPairSecret('RECOVERY'), poll = createPairSecret('POLL');
   let session: any, pairing: any;
   let sessionLocks = 0;
@@ -18,7 +28,7 @@ test('bidirectional QR recovery retains the exam session and expires only when b
     const exam = { id: 'exam', name: '考试', endAt: new Date(now + 3_600_000), contestRule: 'IOI', flexible: false, requireMiniProgram: true, requireFrontCamera: true, ipLoginRestrictionEnabled: true };
     session = { id: 'session', examId: exam.id, candidateId: 'candidate', loginRequestId: 'login', exam, status: 'OFFLINE', revokedAt: null, lockdown: false,
       createdAt: new Date(now - 300_000), startedAt: new Date(now - 200_000), approvedAt: new Date(now - 240_000),
-      lastDesktopSeenAt: new Date(now - 60_000), lastMiniProgramSeenAt: new Date(now - 1000), desktopDeviceId: 'old-desktop', miniProgramDeviceId: 'phone-device',
+      desktopOfflineAt: null, lastDesktopSeenAt: new Date(now - 60_000), lastMiniProgramSeenAt: new Date(now - 1000), desktopDeviceId: 'old-desktop', miniProgramDeviceId: 'phone-device',
       desktopTokenHash: hashClientSessionToken('old-desktop-token'), miniProgramTokenHash: hashClientSessionToken('phone-token'), candidate: { id: 'candidate' } };
     pairing = { id: 'pair', pairCode: '123456', purpose: 'INITIAL', desktopDeviceId: 'new-desktop', desktopLoginIp: '127.0.0.1', screenOk: true, desktopCameraOk: true,
       peripheralsFingerprint: 'new-baseline', claimedAt: null, expiresAt: new Date(now + 300_000), recoveryTokenHash: proof.hash, pollTokenHash: poll.hash, desktopTokenIssuedAt: null };
@@ -52,10 +62,25 @@ test('bidirectional QR recovery retains the exam session and expires only when b
   });
   replace(prisma.clientSession, 'count', async () => 0);
   replace(prisma.candidate, 'update', async () => ({}));
+  replace(prisma.candidate, 'updateMany', async ({ where, data }: any) => {
+    assert.equal(where.id, session.candidateId);
+    assert.equal(data.loginIp, pairing.desktopLoginIp);
+    Object.assign(session.candidate, data);
+    return { count: 1 };
+  });
+  replace(prisma.liveWebRtcConnection, 'deleteMany', async () => ({ count: 0 }));
+  replace(prisma.contestLiveConnection, 'deleteMany', async () => ({ count: 0 }));
+  replace(prisma.pairingSession, 'update', async ({ where, data }: any) => {
+    assert.equal(where.id, pairing.id);
+    return Object.assign(pairing, data);
+  });
+  replace(prisma.loginRequest, 'findUnique', async ({ where }: any) => where.id === session.loginRequestId ? {
+    id: 'login', status: 'APPROVED', examId: session.examId, candidateId: session.candidateId,
+    candidate: session.candidate, exam: session.exam, clientSessions: [session],
+  } : null);
   replace(prisma.loginRequest, 'updateMany', async () => ({ count: 0 }));
-  replace(prisma.pairingSession, 'findUnique', async ({ where }: any) => (where.pairCode === pairing.pairCode || where.id === pairing.id) ? { ...pairing,
-    loginRequest: pairing.loginRequestId ? { id: 'login', status: 'APPROVED', candidateId: session.candidateId, examId: session.examId,
-      candidate: session.candidate, exam: session.exam, clientSessions: [session] } : null } : null);
+  replace(prisma.pairingSession, 'findUnique', async ({ where }: any) =>
+    where.pairCode === pairing.pairCode || where.id === pairing.id ? { ...pairing } : null);
   replace(prisma.pairingSession, 'updateMany', async ({ where, data }: any) => {
     if (where.OR) { pairing = { ...pairing, ...data }; return { count: 1 }; }
     for (const key of ['id', 'purpose', 'recoverySessionId', 'recoveryTokenHash', 'pollTokenHash', 'claimedAt', 'desktopTokenIssuedAt']) {
@@ -106,7 +131,7 @@ test('bidirectional QR recovery retains the exam session and expires only when b
     assert.equal((await post({ deviceId: 'other-phone' })).response.status, 401);
     assert.equal((await post({ recoverySecret: 'x'.repeat(43) })).response.status, 403);
     session.lastDesktopSeenAt = new Date(); assert.equal((await post()).response.status, 409);
-    session.lastDesktopSeenAt = new Date(Date.now() - 60_000); pairing.desktopCameraOk = false;
+    session.lastDesktopSeenAt = new Date(Date.now() - 60_000); pairing.screenOk = false;
     assert.equal((await post()).response.status, 409); assert.equal(pairing.claimedAt, null);
   });
   await t.test('expired desktop login codes cannot rotate a token', async () => {

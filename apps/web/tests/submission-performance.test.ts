@@ -8,7 +8,7 @@ import { POST as leaderboard } from '../src/app/api/client/contest/leaderboard/r
 const token = createClientSessionToken();
 const defaultExam = { id: 'exam', platform: 'HYDRO', published: true, platformContestId: 'local', contestRule: 'IOI',
   startAt: new Date(Date.now() - 60_000), endAt: new Date(Date.now() + 3600_000),
-  showObjectiveScore: true, showTestCaseCount: true,
+  flexible: false, showObjectiveScore: true, showTestCaseCount: true,
   problems: [{ id: 'problem', order: 0, title: 'A', problemType: 'default', scorePercent: 100, score: 100, hydroScore: 100 }] };
 const row = { id: 'submission', candidateId: 'owner', actorKey: 'actor', problemId: 'problem',
   status: 22, statusText: 'Waiting', score: 0, totalTestCases: 0, passedTestCases: 0,
@@ -33,7 +33,7 @@ function fixture(t: TestContext) {
   // inside one leaderboard snapshot window.
   const exam = { ...defaultExam, id: t.name };
   const session = { id: 'session', examId: exam.id, candidateId: 'owner', status: 'IN_EXAM', approvedAt: exam.startAt,
-    desktopTokenHash: token.tokenHash, revokedAt: null, exam, candidate: { id: 'owner', startedAt: null } };
+    desktopTokenHash: token.tokenHash, revokedAt: null as Date | null, exam, candidate: { id: 'owner', startedAt: null } };
   replace(t, prisma.systemSetting, 'findUnique', async ({ where }: any) => where.key === 'hydro'
     ? { value: { baseUrl: 'https://judge.example.org', apiKey: 'test-only', problemDomainId: 'Problems' } }
     : null);
@@ -55,7 +55,17 @@ function fixture(t: TestContext) {
       });
     });
   }
-  return { exam, session, snapshot, tx, history };
+  function authorization(read: (id: string) => typeof session = () => session) {
+    replace(t, prisma, '$queryRaw', async (sql: TemplateStringsArray, keys: { values: string[] }) => {
+      assert.doesNotMatch(sql.join('?'), /c\.password|s\.monitoringAlertState|p\.content|e\.rules|e\.novaJudgeApiKey/i);
+      return keys.values.map(requestedId => {
+        const s = read(requestedId);
+        return { ...s.exam, requestedId, desktopTokenHash: s.desktopTokenHash, revokedAt: s.revokedAt,
+          status: s.status, approvedAt: s.approvedAt, startedAt: s.candidate.startedAt, publicTest: false };
+      });
+    });
+  }
+  return { exam, session, snapshot, authorization, tx, history };
 }
 
 function request(auth = token.token, input: Record<string, unknown> = {}) {
@@ -127,9 +137,9 @@ test('revoked and invalid tokens cannot query history after a successful poll', 
 });
 
 test('leaderboards query scoring fields without reading source code or identity credentials', async t => {
-  const { session, snapshot, tx } = fixture(t);
+  const { session, snapshot, authorization, tx } = fixture(t);
   snapshot();
-  replace(t, prisma.clientSession, 'findUnique', async () => session);
+  authorization();
   replace(t, tx.candidate, 'findMany', async (query: any) => {
     assert.equal(query.select.password, undefined);
     return [{ id: 'owner', examNumber: '001', name: 'Owner', teamName: null }];
@@ -146,9 +156,10 @@ test('leaderboards query scoring fields without reading source code or identity 
 });
 
 test('candidate history and leaderboard APIs preserve percentages for non-100 Hydro problems', async t => {
-  const { exam, session, snapshot, tx, history: historyReads } = fixture(t);
+  const { exam, session, snapshot, authorization, tx, history: historyReads } = fixture(t);
   const weightedExam = { ...exam, problems: [{ ...exam.problems[0], hydroScore: 75, scorePercent: 25, score: 25 }] };
   snapshot(() => weightedExam);
+  authorization(() => ({ ...session, exam: weightedExam }));
   replace(t, prisma.clientSession, 'findUnique', async (query: any) => {
     assert.equal(query.include.exam.include.problems.select.scorePercent, true);
     return { ...session, exam: weightedExam };
@@ -169,11 +180,11 @@ test('candidate history and leaderboard APIs preserve percentages for non-100 Hy
 });
 
 test('30 overlapping leaderboard polls share database reads and still authenticate every caller', async t => {
-  const { session, snapshot, tx } = fixture(t);
+  const { session, snapshot, authorization, tx } = fixture(t);
   snapshot();
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   let authentications = 0, candidateReads = 0, submissionReads = 0, score = 25;
-  replace(t, prisma.clientSession, 'findUnique', async () => { authentications++; return session; });
+  authorization(() => { authentications++; return session; });
   replace(t, tx.candidate, 'findMany', async () => {
     candidateReads++;
     return [{ id: 'owner', examNumber: '001', name: 'Owner', teamName: null }];
@@ -183,12 +194,12 @@ test('30 overlapping leaderboard polls share database reads and still authentica
     return [{ ...row, status: 2, score }];
   });
   t.mock.method(globalThis, 'fetch', async () => { assert.fail('leaderboard must never wait on Hydro'); });
-  async function pollScore() {
-    const response = await leaderboard(request());
+  async function pollScore(sessionId = 'session') {
+    const response = await leaderboard(request(token.token, { sessionId }));
     assert.equal(response.status, 200);
     return (await response.json()).data.rows[0].score;
   }
-  const scores = await Promise.all(Array.from({ length: 30 }, pollScore));
+  const scores = await Promise.all(Array.from({ length: 30 }, (_, i) => pollScore('poll-' + i)));
   assert.deepEqual(scores, Array(30).fill(25));
   assert.equal(authentications, 30);
   assert.equal(candidateReads, 1);
@@ -206,7 +217,7 @@ test('30 overlapping leaderboard polls share database reads and still authentica
 });
 
 test('historical and live boards share a snapshot only within one visibility policy', async t => {
-  const { exam, session, snapshot, tx } = fixture(t);
+  const { exam, session, snapshot, authorization, tx } = fixture(t);
   const startAt = new Date(Date.now() - 120_000);
   const at = (seconds: number) => new Date(+startAt + seconds * 1000);
   const frozenExam = { ...exam, contestRule: 'XCPC', startAt, scoreboardFrozenAt: at(30),
@@ -216,7 +227,7 @@ test('historical and live boards share a snapshot only within one visibility pol
   const firstAuthorizations = gate();
   const changedAuthorization = gate();
   let authentications = 0;
-  replace(t, prisma.clientSession, 'findUnique', async () => {
+  authorization(() => {
     if (++authentications === 2) firstAuthorizations.resolve();
     if (authentications === 3) changedAuthorization.resolve();
     return { ...session, exam: currentExam };
@@ -238,7 +249,7 @@ test('historical and live boards share a snapshot only within one visibility pol
       { ...row, id: 'objective-ac', problemId: 'objective', status: 1, score: 100, createdAt: at(15) },
     ];
   });
-  const firstReads = [leaderboard(request(token.token, { timePoint: +at(10) })), leaderboard(request())];
+  const firstReads = [leaderboard(request(token.token, { sessionId: 'first-session', timePoint: +at(10) })), leaderboard(request())];
   await Promise.all([firstSnapshot.promise, firstAuthorizations.promise]);
   currentExam = { ...frozenExam, showObjectiveScore: true };
   const changedRead = leaderboard(request());
@@ -260,10 +271,10 @@ test('historical and live boards share a snapshot only within one visibility pol
 });
 
 test('unavailable OI and pre-start snapshots skip full leaderboard scans', async t => {
-  const { exam, session, snapshot, tx } = fixture(t);
+  const { exam, session, snapshot, authorization, tx } = fixture(t);
   let currentExam = { ...exam, contestRule: 'OI' };
   snapshot(() => { assert.fail('hidden leaderboard must not open a scoring transaction'); });
-  replace(t, prisma.clientSession, 'findUnique', async () => ({ ...session, exam: currentExam }));
+  authorization(() => ({ ...session, exam: currentExam }));
   replace(t, tx.candidate, 'findMany', async () => { assert.fail('hidden leaderboard must not load all candidates'); });
   replace(t, tx.contestSubmission, 'findMany', async () => { assert.fail('hidden leaderboard must not load all submissions'); });
   assert.equal((await (await leaderboard(request())).json()).data.available, false);
@@ -273,10 +284,10 @@ test('unavailable OI and pre-start snapshots skip full leaderboard scans', async
 });
 
 test('failed leaderboard reads are released and session revocation takes effect before the next read', async t => {
-  const { session, snapshot, tx } = fixture(t);
+  const { session, snapshot, authorization, tx } = fixture(t);
   snapshot();
   let failed = true, revoked = false, reads = 0;
-  replace(t, prisma.clientSession, 'findUnique', async () => ({ ...session, revokedAt: revoked ? new Date() : null }));
+  authorization(() => ({ ...session, revokedAt: revoked ? new Date() : null }));
   replace(t, tx.candidate, 'findMany', async () => []);
   replace(t, tx.contestSubmission, 'findMany', async () => {
     reads++;
@@ -295,10 +306,9 @@ test('failed leaderboard reads are released and session revocation takes effect 
 });
 
 test('concurrent leaderboards from separate exams cannot share scoring inputs', async t => {
-  const { exam, session, snapshot, tx } = fixture(t);
+  const { exam, session, snapshot, authorization, tx } = fixture(t);
   snapshot(id => ({ ...exam, id }));
-  replace(t, prisma.clientSession, 'findUnique', async ({ where }: any) => ({ ...session,
-    examId: where.id, exam: { ...exam, id: where.id } }));
+  authorization(id => ({ ...session, examId: id, exam: { ...exam, id } }));
   replace(t, tx.candidate, 'findMany', async () => {
     await new Promise(resolve => setTimeout(resolve, 10));
     return [{ id: 'owner', examNumber: '001', name: 'Owner', teamName: null }];

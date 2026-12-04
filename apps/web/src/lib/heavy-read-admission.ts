@@ -1,4 +1,4 @@
-import { createRequestAdmission, isRequestAdmissionError, RequestAdmissionError } from './request-admission';
+import { createRequestAdmission, EXAM_BURST_QUEUE_LIMIT, isRequestAdmissionError, RequestAdmissionError } from './request-admission';
 import { fail } from './http';
 import { holdAttachment } from './attachment-admission';
 
@@ -11,7 +11,7 @@ const shared = globalThis as typeof globalThis & {
   contestLiveReadAdmission?: ReturnType<typeof createRequestAdmission>;
   contestDisplayReadAdmission?: ReturnType<typeof createRequestAdmission>;
 };
-const acquireLeaderboardRequest = shared.leaderboardRequestAdmission ??= createRequestAdmission(8, 128, 3000);
+const acquireLeaderboardRequest = shared.leaderboardRequestAdmission ??= createRequestAdmission(8, EXAM_BURST_QUEUE_LIMIT, 3000);
 const acquireMonitor = shared.monitorReadAdmission ??= createRequestAdmission(2, 64, 3000);
 const acquireLeaderboard = shared.leaderboardReadAdmission ??= createRequestAdmission(2, 128, 3000);
 const acquireGrading = shared.gradingReadAdmission ??= createRequestAdmission(1, 16, 3000);

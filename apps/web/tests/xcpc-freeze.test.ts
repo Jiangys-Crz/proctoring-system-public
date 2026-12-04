@@ -121,7 +121,8 @@ test('concurrent candidate identities never share private records', async t => {
 });
 
 test('frozen legacy Hydro leaderboard cannot relay an unverifiable live aggregate', async t => {
-  mockSession(t, { ...session, exam: { ...exam, problems: [] } });
+  replace(t, prisma, '$queryRaw', async () => [{ ...session, ...exam, requestedId: session.id, problems: [], publicTest: false }]);
+  t.mock.method(globalThis, 'fetch', async () => { assert.fail('legacy boards must not load Hydro'); });
   const response = await leaderboard(request({ timePoint: +freeze - 1 }));
   assert.equal(response.status, 200);
   assert.deepEqual((await response.json()).data, { available: false, frozen: true, rows: [] });

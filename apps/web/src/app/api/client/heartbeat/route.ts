@@ -4,9 +4,9 @@ import { createHash } from 'node:crypto';
 import { ClientHeartbeatSchema, examBrowserPolicy, isBrowserExam, type ClientHeartbeatInput } from '@cwnupaa/proctor-shared';
 import type { AlertType, CandidateStatus } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { readSessionRoomPolicy } from '@/lib/session-room-policy';
+import { readHeartbeatContext } from '@/lib/session-room-policy';
 import { clientSessionTokenFromRequest, publicClientSession, verifyClientTokenForSession } from '@/lib/client-auth';
-import { options, fail, ok, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
+import { fail, ok, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 import { effectiveEnd } from '@/lib/contest-rules';
 import { clientExamTiming } from '@/lib/client-exam-timing';
 import { createAlertOnce } from '@/lib/alert-dedup';
@@ -15,7 +15,6 @@ import { withSessionWrite, SessionWriteQueueError } from '@/lib/session-write';
 import { revokedClientSessionResponse } from '@/lib/client-session-response';
 import { claimCandidateStatusRecheck, refreshCandidateAlertStatus } from '@/lib/alert-acknowledgement';
 import { stopTerminalSessionMedia } from '@/lib/session-media-lifecycle';
-import { latestOjLoginRetryId } from '@/lib/oj-login-admission';
 import { liveAlertEvidencePath } from '@/lib/recording-policy';
 
 function abnormalMessages(input: ClientHeartbeatInput, requirements: { requireMiniProgram: boolean }) {
@@ -46,19 +45,8 @@ export async function POST(request: Request) {
           orderBy: { createdAt: 'desc' }, select: { id: true }
         });
     if (!selected) return fail('未找到有效客户端会话', 404);
-    const result = await withSessionWrite(selected.id, async (tx) => {
+    const result = await withSessionWrite(selected.id, async (tx, session) => {
       const desktop = input.side === 'DESKTOP';
-      // Read after taking the lock: two sides must not restore an old heartbeat,
-      // unlock a finished session, or both insert the same automatic alert.
-      const session = await tx.clientSession.findUnique({ where: { id: selected.id }, include: {
-        candidate: { select: { startedAt: true, abnormal: true, status: true } },
-        exam: { select: {
-          id: true, updatedAt: true,
-          platform: true, browserPolicy: desktop, platformBaseUrl: desktop, platformContestId: desktop,
-          startAt: true, latestStartAt: true, endAt: true, durationMinutes: true, contestRule: true, flexible: true,
-          requireFrontCamera: true, requireMiniProgram: true
-        } }
-      } });
       if (!session) throw new HeartbeatError('未找到有效客户端会话', 404);
       if (session.revokedAt) return { revoked: true as const };
       const deviceId = input.side === 'DESKTOP' ? session.desktopDeviceId : session.miniProgramDeviceId;
@@ -66,21 +54,19 @@ export async function POST(request: Request) {
         if (input.side === 'DESKTOP' && await isRetiredDesktopCredential(tx, request, session.id)) return { desktopReplaced: true as const };
         throw new HeartbeatError('客户端会话令牌无效或已过期，请通过配对或重连恢复', 401);
       }
-      const { candidate: _candidate, exam: _exam, ...sessionRow } = session;
+      const context = await readHeartbeatContext(tx, session, desktop);
+      if (!context) throw new HeartbeatError('未找到有效客户端会话', 404);
+      const { exam, candidate, publicTest, requireFrontCamera, requireSecondCamera, ojLoginRetryId } = context;
       const now = new Date();
-      const room = await readSessionRoomPolicy(tx, session.examId, session.candidateId);
-      const publicTest = room.publicTest;
-      const requireFrontCamera = room.requireFrontCamera ?? session.exam.requireFrontCamera;
-      const requireSecondCamera = room.requireSecondCamera ?? session.exam.requireMiniProgram;
       const requirements = { requireFrontCamera, requireSecondCamera, isPublicTest: publicTest,
         // Older clients merge heartbeat fields with saved session requirements.
         reactionEnabled: false, saveFullRecording: false, saveIncidentRecording: false };
-      const effectiveEndAt = effectiveEnd(session.exam, session.candidate.startedAt || session.startedAt);
+      const effectiveEndAt = effectiveEnd(exam, candidate.startedAt || session.startedAt);
       const examTiming = {
-        ...clientExamTiming(session.exam),
-        ...(desktop && isBrowserExam(session.exam.platform) ? {
-          platformBaseUrl: session.exam.platformBaseUrl, platformContestId: session.exam.platformContestId,
-          browserPolicy: examBrowserPolicy(session.exam.browserPolicy),
+        ...clientExamTiming(exam),
+        ...(desktop && isBrowserExam(exam.platform) ? {
+          platformBaseUrl: exam.platformBaseUrl, platformContestId: exam.platformContestId,
+          browserPolicy: examBrowserPolicy(exam.browserPolicy),
         } : {}),
       };
       const heartbeatData = input.side === 'DESKTOP'
@@ -90,10 +76,10 @@ export async function POST(request: Request) {
         const data = { ...heartbeatData, status: 'FINISHED' as const, endedAt: session.endedAt || now,
           lockdown: false, lockdownReason: null, updatedAt: now };
         await tx.clientSession.updateMany({ where: { id: session.id }, data });
-        const item = { ...sessionRow, ...data };
+        const item = { ...session, ...data };
         // An old, expired session must not finish a newer login by the same candidate.
-        if (session.status !== 'FINISHED') await tx.candidate.update({ where: { id: session.candidateId }, data: { status: 'FINISHED' } });
-        return { browserExam: isBrowserExam(session.exam.platform), mediaNeedsStop: session.liveMediaStoppedAt === null,
+        if (session.status !== 'FINISHED') await tx.candidate.updateMany({ where: { id: session.candidateId }, data: { status: 'FINISHED' } });
+        return { ojLoginRetryId, mediaNeedsStop: session.liveMediaStoppedAt === null,
           session: { ...publicClientSession(item), effectiveEndAt: effectiveEndAt.toISOString() }, examTiming, requirements, alertsCreated: 0 };
       }
       const messages = publicTest ? [] : abnormalMessages(input, { requireMiniProgram: requireSecondCamera });
@@ -158,7 +144,7 @@ export async function POST(request: Request) {
 
       const peripheralMessage = peripheralChanged ? `检测到外设接入或移除，原始指纹 ${baselineFingerprint}，当前指纹 ${fingerprint}` : '';
       if (newPeripheralChange && !currentUsbEvent && !(session.lockdown && session.lockdownReason?.startsWith('检测到 USB 外设'))) messages.push({ type: 'PERIPHERAL_CHANGED', message: peripheralMessage });
-      const firstStartedAt = session.candidate.startedAt || session.startedAt;
+      const firstStartedAt = candidate.startedAt || session.startedAt;
       const recoveredStatus = session.status === 'OFFLINE' && input.side === 'DESKTOP'
         ? resumedSessionStatus(session, firstStartedAt)
         : session.status;
@@ -236,12 +222,12 @@ export async function POST(request: Request) {
       // snapshot. MySQL cannot RETURNING, so update() would select it again.
       await tx.clientSession.updateMany({ where: { id: session.id }, data });
       const { monitoringAlertState: _monitoringAlertState, ...responseData } = data;
-      const refreshed = { ...sessionRow, ...responseData };
+      const refreshed = { ...session, ...responseData };
       const otherOffline = input.side === 'DESKTOP' ? requireSecondCamera && Boolean(session.miniProgramOfflineAt) : Boolean(session.desktopOfflineAt);
       // A handled, still-active episode remains deduplicated. Repeating its
       // raw observation must not undo a proctor's acknowledgement on every
       // heartbeat; a genuinely new alert/escalation restores abnormal state.
-      const abnormal = alertsCreated > 0 || otherOffline || shouldLockdown || session.candidate.abnormal;
+      const abnormal = alertsCreated > 0 || otherOffline || shouldLockdown || candidate.abnormal;
       const desktopStillOffline = input.side === 'MINIPROGRAM' && (session.status === 'OFFLINE' || Boolean(session.desktopOfflineAt));
       const candidateStatusFor = (isAbnormal: boolean): CandidateStatus => desktopStillOffline ? 'OFFLINE'
         : shouldLockdown || alertsCreated > 0 ? 'ONLINE_ABNORMAL'
@@ -252,43 +238,44 @@ export async function POST(request: Request) {
         ? session.status === 'OFFLINE' || Boolean(session.desktopOfflineAt)
         : Boolean(session.miniProgramOfflineAt);
       const repairHistoricalFlag = !alertsCreated && !shouldLockdown && !otherOffline && !desktopStillOffline
-        && (session.candidate.abnormal || session.candidate.status === 'ONLINE_ABNORMAL')
+        && (candidate.abnormal || candidate.status === 'ONLINE_ABNORMAL')
         && claimCandidateStatusRecheck(session.id, now);
       if (recoveredConnection || repairHistoricalFlag) {
         // An ack while offline/locked deliberately keeps the safety state. Once
         // it recovers, clear that flag only after checking remaining incidents.
         await refreshCandidateAlertStatus(tx, session.candidateId, now);
       } else if (alertsCreated > 0 || shouldLockdown && !session.lockdown
-        || candidateStatus !== session.candidate.status || abnormal !== session.candidate.abnormal) {
+        || candidateStatus !== candidate.status || abnormal !== candidate.abnormal) {
         // Other sessions can create or handle incidents after our initial
         // snapshot. Lock and merge the latest candidate state only when a real
         // transition needs a write; ordinary unchanged heartbeats do no read.
-        await tx.$queryRaw`SELECT id FROM Candidate WHERE id = ${session.candidateId} FOR UPDATE`;
-        const latest = await tx.candidate.findUniqueOrThrow({ where: { id: session.candidateId }, select: { abnormal: true, status: true } });
-        if (latest.status !== session.candidate.status || latest.abnormal !== session.candidate.abnormal) {
+        const [latest] = await tx.$queryRaw<Array<{ abnormal: number | boolean; status: CandidateStatus }>>`
+          SELECT abnormal, status FROM Candidate WHERE id = ${session.candidateId} FOR UPDATE
+        `;
+        const latestAbnormal = Boolean(latest.abnormal);
+        if (latest.status !== candidate.status || latestAbnormal !== candidate.abnormal) {
           // A cross-session transition can also change physical OFFLINE or
           // FINISHED state. Reconcile that rare race from all current sessions.
           await refreshCandidateAlertStatus(tx, session.candidateId, now, true);
         } else {
-          const nextAbnormal = alertsCreated > 0 || otherOffline || shouldLockdown || latest.abnormal;
+          const nextAbnormal = alertsCreated > 0 || otherOffline || shouldLockdown || latestAbnormal;
           // OFFLINE may describe another active session. Only the full
           // recovery reconciliation can prove every required side is back.
           const nextCandidateStatus = latest.status === 'FINISHED' || latest.status === 'OFFLINE' ? latest.status : candidateStatusFor(nextAbnormal);
-          if (nextCandidateStatus !== latest.status || nextAbnormal !== latest.abnormal) {
-            await tx.candidate.update({ where: { id: session.candidateId }, data: { status: nextCandidateStatus, abnormal: nextAbnormal } });
+          if (nextCandidateStatus !== latest.status || nextAbnormal !== latestAbnormal) {
+            await tx.candidate.updateMany({ where: { id: session.candidateId }, data: { status: nextCandidateStatus, abnormal: nextAbnormal } });
           }
         }
       }
-      return { browserExam: isBrowserExam(session.exam.platform), session: { ...publicClientSession(refreshed), effectiveEndAt: effectiveEndAt.toISOString() }, examTiming, requirements, alertsCreated, acceptedPeripheralEventIds };
-    }, { signal: request.signal });
+      return { ojLoginRetryId, session: { ...publicClientSession(refreshed), effectiveEndAt: effectiveEndAt.toISOString() }, examTiming, requirements, alertsCreated, acceptedPeripheralEventIds };
+    }, { signal: request.signal, includeSession: true });
     if ('revoked' in result) return revokedClientSessionResponse();
     if ('desktopReplaced' in result) return Response.json({ ok: false, code: 'CLIENT_DESKTOP_REPLACED', message: '当前电脑连接已被新电脑替换，请在新电脑继续考试' }, {
       status: 401, headers: { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' }
     });
-    const { browserExam, mediaNeedsStop, ...response } = result;
+    const { mediaNeedsStop, ...response } = result;
     if (mediaNeedsStop) await stopTerminalSessionMedia([selected.id]);
-    const retryId = browserExam && input.side === 'DESKTOP' ? await latestOjLoginRetryId(selected.id) : null;
-    return ok({ ...response, serverNow: new Date().toISOString(), ojLoginRetryId: retryId, desktopSessionToken: null, miniProgramSessionToken: null });
+    return ok({ ...response, serverNow: new Date().toISOString(), desktopSessionToken: null, miniProgramSessionToken: null });
   } catch (error) {
     if (error instanceof SessionWriteQueueError) return fail(error.message, error.status);
     if (error instanceof HeartbeatError) return fail(error.message, error.status);
@@ -297,4 +284,4 @@ export async function POST(request: Request) {
   }
 }
 
-export const OPTIONS = options;
+export { clientApiPreflight as OPTIONS } from '@/lib/client-api-cors';

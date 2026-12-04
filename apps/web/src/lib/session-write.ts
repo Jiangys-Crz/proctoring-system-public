@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import type { ClientSession, Prisma } from '@prisma/client';
 import { prisma } from './db';
 import { createRequestAdmission } from './request-admission';
 
@@ -26,16 +26,41 @@ const state = globalThis as typeof globalThis & { sessionWriteQueues?: Map<strin
 const queues = state.sessionWriteQueues ??= new Map<string, SessionQueue>();
 const acquireWrite = state.sessionWriteAdmission ??= createRequestAdmission(8, 256, SESSION_WRITE_QUEUE_WAIT_MS);
 
-async function writeSession<T>(sessionId: string, operation: (tx: Prisma.TransactionClient) => Promise<T>, expiresAt: number, signal?: AbortSignal): Promise<T> {
+type WriteOperation<T> = (tx: Prisma.TransactionClient, lockedSession: ClientSession | null) => Promise<T>;
+type WriteOptions = { signal?: AbortSignal; includeSession?: boolean };
+
+async function lockSession(tx: Prisma.TransactionClient, sessionId: string, includeSession?: boolean) {
+  if (!includeSession) {
+    await tx.$queryRaw`SELECT id FROM ClientSession WHERE id = ${sessionId} FOR UPDATE`;
+    return null;
+  }
+  // Hydrate the same scalar projection as Prisma while acquiring the row lock.
+  // Explicit columns exclude legacy database fields that never belonged in the API.
+  const [row] = await tx.$queryRaw<ClientSession[]>`
+    SELECT id, examId, candidateId, memberStudentId, memberName, loginRequestId,
+      desktopDeviceId, miniProgramDeviceId, desktopTokenHash, miniProgramTokenHash, status,
+      approvedAt, startedAt, endedAt, revokedAt, liveMediaStoppedAt, liveMediaRechecked,
+      lastDesktopSeenAt, lastMiniProgramSeenAt, desktopOfflineAt, miniProgramOfflineAt,
+      lockdown, lockdownReason, unlockNonce, peripheralsBaselineFingerprint, lastPeripheralsFingerprint,
+      monitoringAlertState, syncImported AS isHistoricalCopy, createdAt, updatedAt
+    FROM ClientSession WHERE id = ${sessionId} FOR UPDATE
+  `;
+  // MySQL raw queries may expose TINYINT(1) columns as numeric values.
+  return row ? { ...row, isHistoricalCopy: Boolean(row.isHistoricalCopy),
+    liveMediaRechecked: Boolean(row.liveMediaRechecked), lockdown: Boolean(row.lockdown) } : null;
+}
+
+async function writeSession<T>(sessionId: string, operation: WriteOperation<T>, expiresAt: number, options: WriteOptions): Promise<T> {
+  const { signal } = options;
   let release: (() => void) | undefined;
   try {
     try { release = await acquireWrite(signal, expiresAt); }
     catch { throw new SessionWriteQueueError(); }
-    return await writeAdmittedSession(sessionId, operation, expiresAt, signal);
+    return await writeAdmittedSession(sessionId, operation, expiresAt, options);
   } finally { release?.(); }
 }
 
-async function writeAdmittedSession<T>(sessionId: string, operation: (tx: Prisma.TransactionClient) => Promise<T>, expiresAt: number, signal?: AbortSignal): Promise<T> {
+async function writeAdmittedSession<T>(sessionId: string, operation: WriteOperation<T>, expiresAt: number, { signal, includeSession }: WriteOptions): Promise<T> {
   for (let attempt = 0; ; attempt += 1) {
     const remaining = expiresAt - Date.now();
     if (remaining <= 0 || signal?.aborted) throw new SessionWriteQueueError();
@@ -43,9 +68,9 @@ async function writeAdmittedSession<T>(sessionId: string, operation: (tx: Prisma
       return await prisma.$transaction(async (tx) => {
         // All automatic alert writers share this database lock, including other
         // server processes. A pre-transaction lookup alone cannot deduplicate.
-        await tx.$queryRaw`SELECT id FROM ClientSession WHERE id = ${sessionId} FOR UPDATE`;
+        const session = await lockSession(tx, sessionId, includeSession);
         if (Date.now() >= expiresAt || signal?.aborted) throw new SessionWriteQueueError();
-        const result = await operation(tx);
+        const result = await operation(tx, session);
         // An operation that outlived its queue budget must not commit stale
         // liveness, device binding or cancellation state after the caller left.
         if (Date.now() >= expiresAt || signal?.aborted) throw new SessionWriteQueueError();
@@ -86,7 +111,7 @@ function drainQueue(sessionId: string, queue: SessionQueue) {
   );
 }
 
-export function withSessionWrite<T>(sessionId: string, operation: (tx: Prisma.TransactionClient) => Promise<T>, options: { signal?: AbortSignal } = {}): Promise<T> {
+export function withSessionWrite<T>(sessionId: string, operation: WriteOperation<T>, options: WriteOptions = {}): Promise<T> {
   const signal = options.signal;
   if (signal?.aborted) return Promise.reject(new SessionWriteQueueError());
   let queue = queues.get(sessionId);
@@ -104,7 +129,7 @@ export function withSessionWrite<T>(sessionId: string, operation: (tx: Prisma.Tr
     };
     const waiter: Waiter = { expiresAt: Date.now() + SESSION_WRITE_QUEUE_WAIT_MS,
       timer: setTimeout(cancel, SESSION_WRITE_QUEUE_WAIT_MS),
-      run: () => writeSession(sessionId, operation, waiter.expiresAt, signal), resolve: result => resolve(result as T), reject,
+      run: () => writeSession(sessionId, operation, waiter.expiresAt, options), resolve: result => resolve(result as T), reject,
       cleanup: () => { clearTimeout(waiter.timer); signal?.removeEventListener('abort', cancel); },
       // Construct typed errors in the waiting request's route bundle, even
       // when a different bundle drains the shared process-level queue.

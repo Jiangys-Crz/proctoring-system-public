@@ -9,7 +9,6 @@ import { isSharedLiveFramePath } from '@/lib/live-frame-path';
 import { options, fail, ok, toErrorMessage } from '@/lib/http';
 import { flexibleExam } from '@/lib/contest-rules';
 import { evidenceForAlerts } from '@/lib/alert-evidence';
-import { publicDto } from '@/lib/public-dto';
 import { monitorLiveStatus } from '@/lib/monitor-live-status';
 import { admittedMonitorRead } from '@/lib/heavy-read-admission';
 
@@ -61,7 +60,7 @@ async function loadState(_request: Request, context: { params: Promise<{ id: str
 
     const { id: examId, name, platform, contestType, teamAccountMode, contestRule, startAt, latestStartAt, endAt,
       durationMinutes, published, requireFrontCamera, requireMiniProgram, allowPrint, printMode } = exam;
-    return ok(publicDto({
+    return ok({
       exam: { ...(manageable ? exam : { id: examId, name, platform, contestType, teamAccountMode, contestRule, startAt, latestStartAt, endAt,
         durationMinutes, published, requireFrontCamera, requireMiniProgram, allowPrint, printMode, problems: [] }), flexible: flexibleExam(exam) },
       candidates,
@@ -75,7 +74,7 @@ async function loadState(_request: Request, context: { params: Promise<{ id: str
       rooms,
       cheatingRecords,
       printJobs
-    }));
+    }, { strictRedaction: true });
   } catch (error) {
     if (error instanceof SessionWriteQueueError) return fail(error.message, error.status);
     if (error instanceof AuthError) return fail(error.message, error.status);

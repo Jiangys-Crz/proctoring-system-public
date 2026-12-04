@@ -6,7 +6,7 @@ import { nativeJudgeLanguages } from '@/lib/native-judge';
 import { allowedProblemLanguages, resolveJudgeLanguage } from '@/lib/exam-languages';
 import { prisma } from '@/lib/db';
 import { isLocalContest, serializeLocalSubmissions, submissionSummarySelect } from '@/lib/local-contest';
-import { options, fail, ok, RequestParseError, toErrorMessage } from '@/lib/http';
+import { fail, ok, RequestParseError, toErrorMessage } from '@/lib/http';
 import { canCandidateSubmit } from '@/lib/contest-format';
 import { triggerDeferredJudge } from '@/lib/deferred-judge';
 import { judgeObjectiveImmediately } from '@/lib/contest-rules';
@@ -16,7 +16,7 @@ import { consumeRateLimit, UploadSecurityError } from '@/lib/upload-security';
 import { AuthError } from '@/lib/auth';
 import { verifyClientTokenForSession } from '@/lib/client-auth';
 import { withSessionWrite, SessionWriteQueueError } from '@/lib/session-write';
-import { createRequestAdmission, isRequestAdmissionError } from '@/lib/request-admission';
+import { createRequestAdmission, EXAM_BURST_QUEUE_LIMIT, isRequestAdmissionError } from '@/lib/request-admission';
 import { coalesceContestRead } from '@/lib/contest-read-coalescing';
 import { parseSubmissionBody, readSubmissionAnswerFile, validateSubmissionAnswerFormat } from '@/lib/submission-answer-file';
 
@@ -46,7 +46,7 @@ const shared = globalThis as typeof globalThis & {
   contestSubmitAdmission?: ReturnType<typeof createRequestAdmission>;
   contestSubmitProblemReads?: Map<string, Promise<Awaited<ReturnType<typeof readSubmissionProblems>>>>;
 };
-const acquireSubmit = shared.contestSubmitAdmission ??= createRequestAdmission(4, 128, 5000);
+const acquireSubmit = shared.contestSubmitAdmission ??= createRequestAdmission(4, EXAM_BURST_QUEUE_LIMIT, 5000);
 const problemReads = shared.contestSubmitProblemReads ??= new Map();
 
 const SubmitSchema = z.object({
@@ -169,4 +169,4 @@ export async function POST(request: Request) {
   } finally { release?.(); }
 }
 
-export const OPTIONS = options;
+export { clientApiPreflight as OPTIONS } from '@/lib/client-api-cors';

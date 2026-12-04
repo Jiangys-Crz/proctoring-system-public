@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
-import type { Prisma } from '@prisma/client';
+import type { FileDeletionJob, Prisma } from '@prisma/client';
 import { prisma } from './db';
-import { deleteStoredObject } from './storage';
+import { deleteStoredObject, isLiveRecordingObjectPath } from './storage';
 import { StorageSettingsSchema, type StorageSettings } from './settings';
 import { canonicalMediaObjectKey, hasLegacyQaImageReference, referencedMediaObjects } from './media-object-references';
 import { createRequestAdmission } from './request-admission';
@@ -11,6 +11,7 @@ import { desktopArtifactHasReferences, releaseDesktopArtifactQuota } from './des
 import { examCleanupIdentifier, examStorageFiles } from './exam-file-sweep';
 import { stopSessionLiveMedia, stopVoiceCallLiveMedia } from './session-live-media';
 import { liveChannels } from './media-read-token';
+import { withMediaSegmentWrite } from './media-segment-write';
 import { removeLiveRecordingPath } from './media-recording-control';
 
 export const objectHash = (key: string) => createHash('sha256').update(key).digest('hex');
@@ -106,6 +107,37 @@ const state = globalThis as typeof globalThis & {
 };
 const acquireDeletion = state.fileDeletionAdmission ??= createRequestAdmission(6, 64, 2_000);
 
+function retryDeletion(error: unknown, attempts: number) {
+  return { claimUntil: null, lastError: (error instanceof Error ? error.message : '文件清理失败').slice(0, 2000),
+    nextAttemptAt: new Date(Date.now() + Math.min(3600_000, 30_000 * 2 ** Math.min(attempts, 7))) };
+}
+
+async function claimDeletionJob(tx: Pick<Prisma.TransactionClient, 'fileDeletionJob'>, id: string, due: Date) {
+  const now = new Date(), claimUntil = new Date(+now + 60_000);
+  const claimed = await tx.fileDeletionJob.updateMany({
+    where: { id, completedAt: null, nextAttemptAt: { lte: due }, OR: [{ claimUntil: null }, { claimUntil: { lt: now } }] },
+    data: { claimUntil, attempts: { increment: 1 } },
+  });
+  return claimed.count ? claimUntil : null;
+}
+
+async function claimOrphanRecording(job: FileDeletionJob, due: Date) {
+  // Audit jobs created without examId still have a canonical exam/candidate
+  // prefix. Acquire the same exam lock as the recording publisher before
+  // deciding that the immutable object has no catalogue references.
+  const examId = job.objectPath.split('/')[0];
+  return withMediaSegmentWrite(async tx => {
+    await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${examId} FOR UPDATE`;
+    const claimUntil = await claimDeletionJob(tx, job.id, due);
+    if (!claimUntil) return null;
+    if (!await mediaHasReferences(tx, job.objectPath, StorageSettingsSchema.parse(job.storage))) return claimUntil;
+    await tx.fileDeletionJob.updateMany({ where: { id: job.id, claimUntil }, data: {
+      completedAt: new Date(), claimUntil: null, lastError: null,
+    } });
+    return null;
+  });
+}
+
 /** DB state and outbox commit together; physical deletion is idempotent and retried.
  * No filesystem operation occurs in a business transaction that might roll back.
  */
@@ -119,20 +151,31 @@ export async function processFileDeletions(filter: Prisma.FileDeletionJobWhereIn
       const release = await acquireDeletion().catch(() => null);
       if (!release) return;
       try {
-        const claimUntil = new Date(Date.now() + 60_000);
-        const claimed = await prisma.fileDeletionJob.updateMany({ where: { id: job.id, completedAt: null, nextAttemptAt: { lte: now },
-          OR: [{ claimUntil: null }, { claimUntil: { lt: now } }] }, data: { claimUntil, attempts: { increment: 1 } } });
-        if (!claimed.count) return;
+        const orphanRecording = job.kind === 'ORPHAN_MEDIA' && isLiveRecordingObjectPath(job.objectPath);
+        let claimUntil: Date | null;
+        try { claimUntil = orphanRecording ? await claimOrphanRecording(job, now) : await claimDeletionJob(prisma, job.id, now); }
+        catch (error) {
+          // A failed claim transaction rolled back. Back off this still-ready
+          // job without resetting another worker's later claim.
+          await prisma.fileDeletionJob.updateMany({ where: { id: job.id, completedAt: null, nextAttemptAt: { lte: now },
+            OR: [{ claimUntil: null }, { claimUntil: { lt: now } }] },
+            data: { ...retryDeletion(error, job.attempts), attempts: { increment: 1 } } });
+          return;
+        }
+        if (!claimUntil) return;
         try {
           if (job.kind === 'EXAM_SWEEP' || job.kind === 'EXAM_SESSION' || job.kind === 'EXAM_VOICE') {
             if (!job.examId) throw new Error('考试清理目标无效');
             await processExamCleanup(job.kind, job.examId, job.objectPath, job.storage, job.requestedById);
           } else {
             const settings = StorageSettingsSchema.parse(job.storage);
-            const referenced = job.kind === 'INSTALLER' ? await desktopArtifactHasReferences(job.objectPath)
-              : await mediaHasReferences(prisma, job.objectPath, settings);
+            const referenced = !orphanRecording && (job.kind === 'INSTALLER' ? await desktopArtifactHasReferences(job.objectPath)
+              : await mediaHasReferences(prisma, job.objectPath, settings));
             if (referenced && job.kind !== 'ORPHAN_MEDIA') throw new Error('文件仍被其他记录引用，等待后续清理');
             if (!referenced) {
+              // S3 deletion has a 10s timeout. If the process stalled after
+              // the reference check, allow a fresh claim to decide instead.
+              if (orphanRecording && +claimUntil - Date.now() <= 15_000) return;
               await deleteStoredObject(job.objectPath, settings);
               if (job.kind === 'INSTALLER') await releaseDesktopArtifactQuota(job.objectPath);
             }
@@ -141,10 +184,7 @@ export async function processFileDeletions(filter: Prisma.FileDeletionJobWhereIn
             completedAt: new Date(), claimUntil: null, lastError: null
           } });
         } catch (error) {
-          await prisma.fileDeletionJob.updateMany({ where: { id: job.id, claimUntil }, data: {
-            claimUntil: null, lastError: (error instanceof Error ? error.message : '文件清理失败').slice(0, 2000),
-            nextAttemptAt: new Date(Date.now() + Math.min(3600_000, 30_000 * 2 ** Math.min(job.attempts, 7)))
-          } });
+          await prisma.fileDeletionJob.updateMany({ where: { id: job.id, claimUntil }, data: retryDeletion(error, job.attempts) });
         }
       } finally { release(); }
     }));

@@ -2,30 +2,51 @@ import { Prisma } from '@prisma/client';
 import { prisma } from './db';
 import { getStorageSettings } from './settings';
 import { publicTestExamId } from './public-test';
-import { ingestLiveRecordings, liveRecordingDirectory, liveRecordingMode, recoverLiveRecordingMarkers } from './live-recordings';
-import { listLiveRecordingPaths, removeLiveRecordingPath, setLiveRecording } from './media-recording-control';
+import { type LiveRecordingScanCache, ingestLiveRecordings, liveRecordingDirectory, liveRecordingMode, recoverLiveRecordingMarkers } from './live-recordings';
+import { hasLiveRecordingPath, listLiveRecordingPaths, removeLiveRecordingPath, setLiveRecording } from './media-recording-control';
 import { withMediaSegmentWrite } from './media-segment-write';
 import { incidentAlertsForSegments } from './recording-policy';
 import { sweepIncidentFiles } from './incident-video-cache';
 import { expireFullRecordingArchives, expireRecordingSegments } from './recording-expiry-storage';
 import { expireReactionRecordings } from './reaction-retention';
 import type { LiveChannel } from './media-read-token';
+import { isRequestAdmissionError } from './request-admission';
 
 export const liveRecordingPolicySelect = {
   saveFullRecording: true, saveIncidentRecording: true, reactionEnabled: true, recordingsDeletedAt: true,
 } as const;
 
+export class RecordingNotReadyError extends Error {
+  constructor(reason: 'directory not configured' | 'media configuration failed') {
+    super('录像服务尚未就绪，请稍后重试');
+    const now = Date.now();
+    if (now >= (state.nextRecordingWarning ?? 0)) {
+      state.nextRecordingWarning = now + 60_000;
+      console.error(`[live recording] publisher will retry: ${reason}`);
+    }
+  }
+}
+
 export async function prepareLiveRecording(sessionId: string, examId: string, channel: LiveChannel,
-  exam: Parameters<typeof liveRecordingMode>[0]) {
-  if (!liveRecordingDirectory()) return;
+  exam: NonNullable<Parameters<typeof liveRecordingMode>[0]> & { examChangedSinceLogin?: boolean }, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const mode = liveRecordingMode(exam, channel);
-  if (mode === '000' || examId === await publicTestExamId()) return;
+  if (sessionId.startsWith('test_')) return;
+  if (mode === '000') {
+    // A session created after the last exam edit could never have published
+    // under an earlier policy. Keep ordinary unrecorded exams independent of
+    // the media control API; check uncertain paths after edits or reconnects.
+    if (!liveRecordingDirectory() || (!exam.examChangedSinceLogin && !hasLiveRecordingPath(sessionId, channel))) return;
+  } else if (!liveRecordingDirectory()) throw new RecordingNotReadyError('directory not configured');
+  if (examId === await publicTestExamId()) return;
   try {
-    await setLiveRecording(sessionId, channel, mode);
-  } catch {
-    // A control API outage should leave monitoring available. The reconciler
-    // sets the policy on the established source as soon as the API recovers.
-    console.error('[live recording] could not prepare publisher recording');
+    await setLiveRecording(sessionId, channel, mode, signal);
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (isRequestAdmissionError(error)) throw error;
+    // The client retries initial publication. Admitting a new stream here
+    // would lose its opening footage while waiting for reconciliation.
+    throw new RecordingNotReadyError('media configuration failed');
   }
 }
 
@@ -50,8 +71,12 @@ async function reconcileLiveRecordingPaths() {
       // Live session shutdown closes the publisher separately. Reconcile
       // recording options in place so a setting edit also affects open streams.
       const mode = liveRecordingMode(active ? session.exam : null, item.channel);
-      if (mode === '000' && item.configured && item.mode && item.mode !== '000') await removeLiveRecordingPath(item.sessionId, item.channel);
-      else if (mode !== '000' && item.ready && mode !== item.mode) await setLiveRecording(item.sessionId, item.channel, mode);
+      if (mode === '000' && item.configured) {
+        // Retain the publisher’s exact path across a settings edit. Remove
+        // it only after both the session and its source have finished.
+        if (!item.ready && !active) await removeLiveRecordingPath(item.sessionId, item.channel);
+        else if (item.mode !== '000') await setLiveRecording(item.sessionId, item.channel, '000');
+      } else if (mode !== '000' && item.ready && mode !== item.mode) await setLiveRecording(item.sessionId, item.channel, mode);
     }));
   }
 }
@@ -121,6 +146,7 @@ async function cleanRecordingBatch(candidates: { id: string; examId: string }[],
 
 const state = globalThis as typeof globalThis & {
   liveRecordingWorker?: boolean;
+  nextRecordingWarning?: number;
 };
 
 export function startLiveRecordingWorker() {
@@ -139,8 +165,9 @@ export function startLiveRecordingWorker() {
 
   if (directory) {
     let recoveryCursor = '';
+    const metadata: LiveRecordingScanCache = new Map();
     run(async () => { recoveryCursor = await recoverLiveRecordingMarkers(directory, new Date(), recoveryCursor); }, 60_000, 'unfinished segment recovery');
-    run(() => ingestLiveRecordings(directory), 2_000, 'segment import');
+    run(() => ingestLiveRecordings(directory, new Date(), metadata), 2_000, 'segment import');
     run(reconcileLiveRecordingPaths, 4_000, 'media policy reconciliation');
   }
   run(async () => {

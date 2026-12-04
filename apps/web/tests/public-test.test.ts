@@ -40,3 +40,30 @@ test('stream success requires an actual ready path with received bytes and priva
     assert.equal(result.find(item => item.channel === 'MOBILE_CAMERA')!.ready, false);
   } finally { globalThis.fetch = original; if (oldSecret) process.env.SESSION_SECRET = oldSecret; else delete process.env.SESSION_SECRET; }
 });
+
+test('simultaneous public-test checks share only the in-flight read and preserve transaction visibility', async t => {
+  const { prisma } = await import('../src/lib/db');
+  const { publicTestExamId, isPublicTestExam } = await import('../src/lib/public-test');
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let current = 'first';
+  let reads = 0;
+  const original = prisma.systemSetting.findUnique;
+  t.after(() => { prisma.systemSetting.findUnique = original; });
+  prisma.systemSetting.findUnique = (async () => {
+    reads++;
+    await gate;
+    return { value: { examId: current } };
+  }) as unknown as typeof original;
+  const callers = Promise.all(Array.from({ length: 200 }, () => publicTestExamId()));
+  const markerCheck = isPublicTestExam('first');
+  assert.equal(reads, 1);
+  const tx = { systemSetting: { findUnique: async () => ({ value: { examId: 'inside-tx' } }) } };
+  assert.equal(await isPublicTestExam('inside-tx', tx as unknown as Pick<typeof prisma, 'systemSetting'>), true);
+  release();
+  assert.ok((await callers).every(id => id === 'first'));
+  assert.equal(await markerCheck, true);
+  current = 'second';
+  assert.equal(await isPublicTestExam('first'), false);
+  assert.equal(reads, 2);
+});

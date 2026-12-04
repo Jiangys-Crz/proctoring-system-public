@@ -5,7 +5,7 @@ import { serializeContestState } from '@/lib/client-contest-state';
 import { nativeJudgeLanguages } from '@/lib/native-judge';
 import { prisma } from '@/lib/db';
 import { isLocalContest, serializeLocalContest } from '@/lib/local-contest';
-import { options, fail, ok, toErrorMessage } from '@/lib/http';
+import { fail, ok, toErrorMessage } from '@/lib/http';
 import { canCandidateSubmit, canViewTeamSubmissions } from '@/lib/contest-format';
 import { candidateStartDeadline, flexibleExam } from '@/lib/contest-rules';
 import { isPublicTestExam } from '@/lib/public-test';
@@ -111,4 +111,4 @@ async function handleGet(request: Request) {
   }
 }
 
-export const OPTIONS = options;
+export { clientApiPreflight as OPTIONS } from '@/lib/client-api-cors';

@@ -1,4 +1,5 @@
 import type { NextConfig } from 'next';
+import { clientApiCorsHeaders } from './src/lib/client-api-cors';
 
 const clientWebBase = (process.env.PROCTOR_CLIENT_WEB_INTERNAL_BASE || 'http://127.0.0.1:4032').replace(/\/+$/, '');
 const nextConfig: NextConfig = {
@@ -12,6 +13,15 @@ const nextConfig: NextConfig = {
     '/api/client/{upload,public-test-login}': ['./node_modules/ffprobe-static/bin/**/*'],
   },
   transpilePackages: ['@cwnupaa/proctor-shared'],
+  async headers() {
+    const cors = Object.entries(clientApiCorsHeaders).map(([key, value]) => ({ key, value }));
+    return [
+      { source: '/dashboard/system', headers: [{ key: 'Cache-Control', value: 'no-store' }] },
+      { source: '/api/client/:action(heartbeat|credential-login|media-publish|whip|contest|qa)', headers: cors },
+      { source: '/api/client/contest/:action(state|submit|leaderboard)', headers: cors },
+      { source: '/api/client/qa/events', headers: cors },
+    ];
+  },
   async rewrites() {
     return [
       { source: '/contest/:path*', destination: `${clientWebBase}/contest/:path*` },

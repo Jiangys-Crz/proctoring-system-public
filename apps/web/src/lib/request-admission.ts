@@ -70,10 +70,13 @@ const shared = globalThis as typeof globalThis & {
   contestLoadAdmission?: ReturnType<typeof createRequestAdmission>;
   problemSearchAdmission?: ReturnType<typeof createRequestAdmission>;
 };
-export const acquireLoginSlot = shared.loginAdmission ??= createRequestAdmission(configuredConcurrency());
+// All seats in a 200-person exam can arrive on the same clock tick. Waiting
+// requests hold neither a database connection nor a parsed request body.
+export const EXAM_BURST_QUEUE_LIMIT = 200;
+export const acquireLoginSlot = shared.loginAdmission ??= createRequestAdmission(configuredConcurrency(), EXAM_BURST_QUEUE_LIMIT);
 const acquireAdministratorLoginSlot = shared.administratorLoginAdmission ??= createRequestAdmission(4, 64, 4000);
 const acquirePairPollSlot = shared.pairPollAdmission ??= createRequestAdmission(16, 256, 2000);
-const acquireContestLoadSlot = shared.contestLoadAdmission ??= createRequestAdmission(4, 128, 5000);
+const acquireContestLoadSlot = shared.contestLoadAdmission ??= createRequestAdmission(4, EXAM_BURST_QUEUE_LIMIT, 5000);
 export const acquireProblemSearchSlot = shared.problemSearchAdmission ??= createRequestAdmission(2, 16, 3000);
 
 /** Bound full statement/history/remote judge loading independently of the

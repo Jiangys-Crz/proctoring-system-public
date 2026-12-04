@@ -1,6 +1,6 @@
 import { requireContestSession } from '@/lib/client-contest';
 import { serializeContestState } from '@/lib/client-contest-state';
-import { fail, ok, options, toErrorMessage } from '@/lib/http';
+import { fail, ok, toErrorMessage } from '@/lib/http';
 
 export async function GET(request: Request) {
   try {
@@ -16,4 +16,4 @@ export async function GET(request: Request) {
   }
 }
 
-export const OPTIONS = options;
+export { clientApiPreflight as OPTIONS } from '@/lib/client-api-cors';

@@ -5,6 +5,7 @@ import type { Candidate, Prisma, PrismaClient } from '@prisma/client';
 import { prisma } from './db';
 import { nextExamCode } from './exam-code';
 import { publicTestProblemId } from './public-test-config';
+import { coalesceContestRead } from './contest-read-coalescing';
 import { PUBLIC_TEST_DURATION_MINUTES, PUBLIC_TEST_PROBLEMS, PUBLIC_TEST_ROOMS, PUBLIC_TEST_RULES, type PublicTestMode } from './public-test-template';
 
 export const PUBLIC_TEST_MARKER = 'public-test.exam.v1';
@@ -59,16 +60,24 @@ export async function ensurePublicTestExam(client: Pick<PrismaClient, '$transact
   }
 }
 
+type MarkerReader = Pick<Prisma.TransactionClient, 'systemSetting'>;
+const markerReads = globalThis as typeof globalThis & { pendingPublicTestMarker?: Map<string, Promise<string | null>> };
+const pendingMarker = markerReads.pendingPublicTestMarker ??= new Map();
+function readPublicTestMarker(client: MarkerReader) {
+  const read = async () => {
+    const marker = await client.systemSetting.findUnique({ where: { key: PUBLIC_TEST_MARKER }, select: { value: true } });
+    const id = objectValue(marker?.value).examId;
+    return typeof id === 'string' ? id : null;
+  };
+  return client === prisma ? coalesceContestRead(pendingMarker, PUBLIC_TEST_MARKER, read) : read();
+}
 export async function publicTestExamId() {
-  const marker = await prisma.systemSetting.findUnique({ where: { key: PUBLIC_TEST_MARKER } });
-  const id = objectValue(marker?.value).examId;
-  return typeof id === 'string' ? id : '';
+  return (await readPublicTestMarker(prisma)) ?? '';
 }
 // Transaction callers must reuse their connection: requesting a second pooled
 // connection while holding a session lock can exhaust the pool under load.
 export async function isPublicTestExam(examId: string, client: Pick<Prisma.TransactionClient, 'systemSetting'> = prisma) {
-  const marker = await client.systemSetting.findUnique({ where: { key: PUBLIC_TEST_MARKER } });
-  return objectValue(marker?.value).examId === examId;
+  return (await readPublicTestMarker(client)) === examId;
 }
 export async function getPublicTestExam() {
   // Instrumentation initializes the template once. Ordinary login reads must

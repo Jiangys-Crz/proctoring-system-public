@@ -57,6 +57,7 @@
     "test:qa-events": "tsx --test tests/qa-event-hub.test.ts",
     "test:qa-events:integration": "tsx tests/qa-events-integration.ts",
     "test:performance:heartbeat": "tsx tests/heartbeat-performance-integration.ts",
+    "test:performance:exam-capacity": "tsx tests/exam-capacity-http-integration.ts",
     "test:security": "tsx --test tests/auth-security.test.ts tests/bootstrap-security.test.ts tests/external-board.test.ts tests/attachment-response.test.ts tests/pairing-security.test.ts tests/auxiliary-upload-security.test.ts",
     "test:security:http": "tsx tests/auth-security-http-integration.ts",
     "test:monitor:notifications": "tsx tests/monitor-notifications-http-integration.ts",

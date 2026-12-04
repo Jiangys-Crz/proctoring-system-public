@@ -17,7 +17,7 @@ async function withStore(changes: Row, operation: (store: Row) => Promise<void>)
     status: 'APPROVED', startedAt: null, abnormal: false, createdAt: old, updatedAt: now,
     publicTestAccount: { externalUserId: '123', candidateId: 'candidate' }, ...changes,
   };
-  const exam = { id: 'exam', durationMinutes: 30, flexible: true, startAt: old,
+  const exam = { id: 'exam', durationMinutes: 30, flexible: true, startAt: old, updatedAt: now, latestStartAt: now,
     endAt: new Date('9999-12-31T23:30:00Z'), requireFrontCamera: true, requireMiniProgram: true };
   const store: Row = { candidate, sessions: [{ id: 'test_session', examId: 'exam', candidateId: candidate.id,
     status: 'APPROVED', createdAt: now, approvedAt: now, startedAt: null, endedAt: null, revokedAt: null,
@@ -29,8 +29,9 @@ async function withStore(changes: Row, operation: (store: Row) => Promise<void>)
   const sessionWithRelations = () => store.sessions[0] ? { ...store.sessions[0], candidate: store.candidate, exam } : null;
   const tx = {
     $queryRaw: async (query: TemplateStringsArray) => query.join('').includes('AS publicTest')
-      ? [{ publicTest: 1n, requireFrontCamera: null, requireSecondCamera: null }]
-      : [],
+      ? [{ ...exam, publicTest: 1n, requireFrontCamera: exam.requireFrontCamera, requireSecondCamera: exam.requireMiniProgram,
+        candidateStatus: candidate.status, candidateStartedAt: candidate.startedAt, candidateAbnormal: candidate.abnormal }]
+      : query.join('').includes('AS isHistoricalCopy') ? store.sessions : [],
     systemSetting: { findUnique: async () => ({ value: { examId: 'exam' } }) },
     candidate: {
       findUnique: async () => store.candidate,

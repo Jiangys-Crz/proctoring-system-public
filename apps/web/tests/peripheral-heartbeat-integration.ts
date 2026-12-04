@@ -1,6 +1,6 @@
 // Uses only a disposable exam/session and synthetic media metadata, never files.
 import assert from 'node:assert/strict';
-import { randomInt, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { prisma } from '../src/lib/db';
 import { createClientSessionToken } from '../src/lib/client-auth';
 import { withSessionWrite } from '../src/lib/session-write';
@@ -47,9 +47,11 @@ try {
   assert.equal(current.lastPeripheralsFingerprint, upgraded);
   assert.equal(await prisma.alert.count({ where: { sessionId: session.id } }), 0);
 
-  const objectPath = `${prefix}/synthetic-screen.webm`;
+  const recordingId = 'stream_' + createHash('sha256').update(prefix).digest('hex');
+  const objectPath = `${examId}/${candidate.id}/${recordingId}.mp4`;
   await prisma.mediaSegment.create({ data: { examId, candidateId: candidate.id, sessionId: session.id, channel: 'DESKTOP_SCREEN',
-    objectPath, startedAt: new Date(Date.now() - 1000), endedAt: new Date() } });
+    id: recordingId, objectPath, incidentRecording: true, liveRecordingExpiresAt: new Date(Date.now() + 60_000),
+    startedAt: new Date(Date.now() - 1000), endedAt: new Date() } });
   const incidents = await Promise.all(Array.from({ length: 30 }, (_, index) => index % 2 ? legacyReport() : beat(changed)));
   assert.ok(incidents.every(response => response.status === 200));
   const alerts = await prisma.alert.findMany({ where: { sessionId: session.id } });
@@ -57,8 +59,9 @@ try {
   assert.equal(alerts[0].type, 'PERIPHERAL_CHANGED');
   assert.equal(alerts[0].severity, 5);
   assert.equal(alerts[0].evidencePath, objectPath);
-  const body = (await incidents[0].json()).data;
-  assert.deepEqual(body.recordingEvents, [{ id: alerts[0].id, occurredAt: alerts[0].createdAt.toISOString(), channel: 'DESKTOP_SCREEN' }]);
+  const heartbeats = await Promise.all(incidents.filter((_, index) => index % 2 === 0).map(async response => (await response.json()).data));
+  assert.equal(heartbeats.reduce((total, event) => total + event.alertsCreated, 0), 1);
+  assert.ok(heartbeats.every(data => !data.recordingEvents?.length), 'server recordings do not request desktop uploads');
   current = await prisma.clientSession.findUniqueOrThrow({ where: { id: session.id } });
   assert.equal(current.lockdown, true);
   assert.equal(current.status, 'LOCKED');

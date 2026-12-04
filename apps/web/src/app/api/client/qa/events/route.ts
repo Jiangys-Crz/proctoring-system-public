@@ -1,13 +1,14 @@
 import { prisma } from '@/lib/db';
 import { clientSessionTokenFromRequest, verifyClientTokenForAnySide } from '@/lib/client-auth';
 import { qaEventHub, qaEventSessionSelect } from '@/lib/qa-event-hub';
-import { createRequestAdmission, isRequestAdmissionError, RequestAdmissionError } from '@/lib/request-admission';
+import { createRequestAdmission, EXAM_BURST_QUEUE_LIMIT, isRequestAdmissionError, RequestAdmissionError } from '@/lib/request-admission';
 import { fail } from '@/lib/http';
 
 const shared = globalThis as typeof globalThis & { qaEventConnectAdmission?: ReturnType<typeof createRequestAdmission> };
-const acquireConnect = shared.qaEventConnectAdmission ??= createRequestAdmission(8, 128, 3000);
+const acquireConnect = shared.qaEventConnectAdmission ??= createRequestAdmission(8, EXAM_BURST_QUEUE_LIMIT, 3000);
 
 export const dynamic = 'force-dynamic';
+export { clientApiPreflight as OPTIONS } from '@/lib/client-api-cors';
 
 async function openEvents(request: Request) {
   const url = new URL(request.url);

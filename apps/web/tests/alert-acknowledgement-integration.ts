@@ -113,17 +113,22 @@ try {
     const originalTransaction = prisma.$transaction;
     const transaction = originalTransaction.bind(prisma) as <T>(operation: (tx: Prisma.TransactionClient) => Promise<T>, options?: object) => Promise<T>;
     let held: Promise<unknown> | undefined;
+    let gatePending = true;
     try {
       prisma.$transaction = (async (operation: (tx: Prisma.TransactionClient) => Promise<unknown>, options?: object) => transaction(async tx => operation(new Proxy(tx, {
         get(target, key) {
-          if (key === 'clientSession') return new Proxy(target.clientSession, { get(model, method) {
-            if (method === 'findUnique') return async (args: Prisma.ClientSessionFindUniqueArgs) => {
-              const row = await model.findUnique(args);
-              if (args.where.id === second.id) { announce(); await gate; }
-              return row;
-            };
-            return Reflect.get(model, method);
-          } });
+          if (key === '$queryRaw') return async (...args: Parameters<Prisma.TransactionClient['$queryRaw']>) => {
+            const rows = await target.$queryRaw<Record<string, unknown>[]>(...args);
+            // Only the held heartbeat runs until this gate opens. Pause after
+            // its context read, so the candidate state is genuinely stale.
+            const snapshot = rows[0];
+            if (gatePending && snapshot && 'candidateStatus' in snapshot && 'candidateAbnormal' in snapshot) {
+              gatePending = false;
+              announce();
+              await gate;
+            }
+            return rows;
+          };
           return Reflect.get(target, key);
         }
       })), options)) as typeof originalTransaction;

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, copyFile, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { access, chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { ingestLiveRecordings, LIVE_RECORDING_RETENTION_MS, liveSegmentTime, recoverLiveRecordingMarkers, scanLiveRecordingSpool } from '../src/lib/live-recordings';
@@ -190,4 +190,39 @@ test('clock anchors are removed only after retention on an offline, drained sour
   await access(clock);
   await recoverLiveRecordingMarkers(root, now, '', offline);
   await assert.rejects(access(clock), { code: 'ENOENT' });
+});
+
+test('warm incident spool scans invalidate replaced markers and media, and still validate the durable anchor', async t => {
+  const { root, add } = await nativeFixture(t);
+  const cache = new Map();
+  const file = await add(0, 0, 0n, 2, '010');
+  const later = await add(500, 1, 3_000_000_000n, 3, '010');
+  const scan = () => scanLiveRecordingSpool(root, now, cache);
+  assert.equal((await scan()).length, 2);
+  assert.equal(cache.size, 2);
+  assert.equal(+(await scan())[1].startedAt, baseTime + 3000);
+
+  await writeFile(later + '.new', '4'); await rename(later + '.new', later + '.complete');
+  assert.equal(+(await scan())[1].endedAt, baseTime + 7000);
+  const replacement = await add(600, 2, 7_000_000_000n, 3, '010');
+  await rename(replacement, later);
+  assert.equal(+(await scan())[1].startedAt, baseTime + 7000);
+  const anchor = path.join(path.dirname(path.dirname(file)), '.clock-' + nativeRun);
+  await writeFile(anchor, 'corrupt');
+  assert.equal((await scan()).length, 0);
+  await access(later); await access(later + '.complete');
+});
+
+test('an unreadable source does not block healthy imports or unfinished recording recovery', {
+  skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, async t => {
+  const { root, file } = await spool(t);
+  const healthy = await file(1, yesterday);
+  const bad = path.join(root, 'live', 'blocked_DESKTOP_SCREEN');
+  await mkdir(path.join(bad, '100'), { recursive: true });
+  await chmod(bad, 0);
+  try {
+    await recoverLiveRecordingMarkers(root, now, '', offline);
+    assert.deepEqual((await scanLiveRecordingSpool(root, now)).map(row => row.filename), [healthy]);
+  } finally { await chmod(bad, 0o700); }
 });

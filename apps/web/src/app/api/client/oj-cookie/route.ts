@@ -23,7 +23,7 @@ const readSession = (id: string) => prisma.clientSession.findUnique({ where: { i
 type LoginSession = NonNullable<Awaited<ReturnType<typeof readSession>>>;
 
 function mayLogin(request: Request, session: LoginSession | null): session is LoginSession {
-  return Boolean(session?.approvedAt && ['APPROVED', 'IN_EXAM'].includes(session.status) && !session.lockdown
+  return Boolean(session?.approvedAt && session.candidate.examId === session.examId && ['APPROVED', 'IN_EXAM'].includes(session.status) && !session.lockdown
     && session.candidate.status !== 'FINISHED' && verifyClientTokenForSession(request, session, 'DESKTOP')
     && isBrowserExam(session.exam.platform) && !candidateLoginError(session.exam, session.candidate.startedAt || session.startedAt,
       new Date(), false, session.candidate.lateStartAllowedAt));
@@ -31,7 +31,7 @@ function mayLogin(request: Request, session: LoginSession | null): session is Lo
 
 function credentialIdentity(session: LoginSession) {
   const { id, desktopTokenHash, exam, candidate } = session;
-  return createHash('sha256').update(JSON.stringify([id, desktopTokenHash, exam.platform, exam.platformBaseUrl,
+  return createHash('sha256').update(JSON.stringify([id, session.examId, session.candidateId, desktopTokenHash, exam.platform, exam.platformBaseUrl,
     exam.platformContestId, exam.hydroBrowserApiKey, exam.novaJudgeApiKey, candidate.examNumber, candidate.password])).digest('hex');
 }
 
@@ -39,7 +39,7 @@ export async function POST(request: Request) {
   try {
     const input = await parseBody(request, TicketRequestSchema, 16 * 1024);
     const selectedSession = await readSession(input.sessionId);
-    if (!selectedSession) return fail('客户端会话不存在', 404);
+    if (!selectedSession || selectedSession.candidate.examId !== selectedSession.examId) return fail('客户端会话不存在', 404);
     if (!verifyClientTokenForSession(request, selectedSession, 'DESKTOP')) return fail('客户端会话令牌无效或已过期', 401);
     if (!selectedSession.approvedAt || !['APPROVED', 'IN_EXAM'].includes(selectedSession.status)) return fail('当前会话尚未通过审核或已被锁定', 403);
     if (selectedSession.lockdown || new Date() >= effectiveEnd(selectedSession.exam, selectedSession.candidate.startedAt || selectedSession.startedAt)) return fail('考试已结束或当前会话已锁定', 403);
@@ -51,7 +51,7 @@ export async function POST(request: Request) {
       new Date(), false, session.candidate.lateStartAllowedAt);
     if (loginError) return fail(loginError, 403);
     if (!mayLogin(request, session)) return fail('会话状态已变化，请重新连接', 403);
-    const retryId = await latestOjLoginRetryId(session.id);
+    const retryId = await latestOjLoginRetryId(session);
     if (input.retryId !== undefined && input.retryId !== retryId) return fail('监考已请求重新登录，请稍后重试', 409);
     const identity = credentialIdentity(session);
     const attemptId = JSON.stringify([identity, retryId, input.attemptId || null]);
@@ -61,7 +61,7 @@ export async function POST(request: Request) {
       if (!mayLogin(request, live) || credentialIdentity(live) !== identity) {
         throw new OjLoginAttemptError(`会话状态已变化，无法登录 ${platformName}`, 403);
       }
-      if (await latestOjLoginRetryId(session.id) !== retryId) throw new OjLoginAttemptError('监考已请求重新登录，请稍后重试');
+      if (await latestOjLoginRetryId(live) !== retryId) throw new OjLoginAttemptError('监考已请求重新登录，请稍后重试');
       return live;
     };
     const recordFailure = async (error: unknown) => {

@@ -9,7 +9,7 @@ import { matchCandidateCredentials } from '@/lib/candidate-verify';
 import { LoginFlowError, requireRoomLoginMethod } from '@/lib/room-login-policy';
 import { requireLoginAdmission } from '@/lib/late-admission';
 import { candidateStartDeadline } from '@/lib/contest-rules';
-import { fail, ok, options, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
+import { fail, ok, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 import { assertLoginIp, desktopRequestIp } from '@/lib/login-ip';
 import { UploadSecurityError } from '@/lib/upload-security';
 import { restrictHydroBrowserAccount } from '@/lib/hydro-browser';
@@ -109,4 +109,4 @@ async function handlePost(request: Request) {
   }
 }
 
-export const OPTIONS = options;
+export { clientApiPreflight as OPTIONS } from '@/lib/client-api-cors';

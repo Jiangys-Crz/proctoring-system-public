@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { ZodError, type ZodSchema } from 'zod';
-import { stripCredentialHashes } from './public-dto';
+import { publicDto, stripCredentialHashes } from './public-dto';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -19,9 +19,10 @@ function withCors(init?: ResponseInit) {
   };
 }
 
-export function ok<T>(data: T, { includeServerTime, ...init }: ResponseInit & { includeServerTime?: boolean } = {}) {
+type SuccessOptions = ResponseInit & { includeServerTime?: boolean; strictRedaction?: boolean };
+export function ok<T>(data: T, { includeServerTime, strictRedaction, ...init }: SuccessOptions = {}) {
   return NextResponse.json({
-    ok: true, data: stripCredentialHashes(data),
+    ok: true, data: strictRedaction ? publicDto(data) : stripCredentialHashes(data),
     ...(includeServerTime ? { serverNow: new Date().toISOString() } : {})
   }, withCors(init));
 }

@@ -40,9 +40,16 @@ async function withStore(operation: (rows: Row[], session: Row) => Promise<void>
     $queryRaw: async (query: TemplateStringsArray) => {
       if (query.join('').includes('AS publicTest')) {
         assert.equal(locked, true);
-        return [{ publicTest: 0n, requireFrontCamera: null, requireSecondCamera: null }];
+        return [{ ...session.exam, publicTest: 0n, requireFrontCamera: session.exam.requireFrontCamera,
+          requireSecondCamera: session.exam.requireMiniProgram, candidateStatus: session.candidate.status,
+          candidateStartedAt: session.candidate.startedAt, candidateAbnormal: session.candidate.abnormal }];
       }
+      if (query.join('').includes('SELECT abnormal, status FROM Candidate')) return [session.candidate];
       locked = true;
+      if (query.join('').includes('AS isHistoricalCopy')) {
+        const { candidate: _candidate, exam: _exam, ...row } = session;
+        return [row];
+      }
       return [{ id: session.id }];
     },
     systemSetting: { findUnique: async () => null },
@@ -53,7 +60,7 @@ async function withStore(operation: (rows: Row[], session: Row) => Promise<void>
     candidate: { findUniqueOrThrow: async () => ({ ...session.candidate, examId: session.examId, exam: session.exam, rooms: [] }),
       update: async ({ data }: Row) => Object.assign(session.candidate, data),
       updateMany: async ({ where, data }: Row) => {
-        if (where.status.notIn.includes(session.candidate.status)) return { count: 0 };
+        if (where.status?.notIn?.includes(session.candidate.status)) return { count: 0 };
         Object.assign(session.candidate, data);
         return { count: 1 };
       } },

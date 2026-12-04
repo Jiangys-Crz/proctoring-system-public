@@ -2,6 +2,7 @@ import { admittedQaRead, admittedQaWrite } from '@/lib/qa-admission';
 import { randomUUID } from 'node:crypto';
 import { appendQuestionMessage, ensureQuestionMessages, initialQuestionMessageId, resolveQaMessageId, qaContentDto, qaMessagesForRead, refreshQuestionSummary, requireFreshQaSession, requireQuestionExam } from '@/lib/qa-thread';
 import { readCandidateQa } from '@/lib/qa-read';
+import { qaEventSessionSelect, type QaEventSession } from '@/lib/qa-event-hub';
 import { attachQaImages } from '@/lib/qa-image-assets';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
@@ -9,7 +10,7 @@ import { verifyClientTokenForAnySide } from '@/lib/client-auth';
 import { AuthError } from '@/lib/auth';
 import { withSessionWrite, SessionWriteQueueError } from '@/lib/session-write';
 import { effectiveEnd, problemLabel } from '@/lib/contest-rules';
-import { fail, ok, options, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
+import { fail, ok, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 
 const QuestionSchema = z.discriminatedUnion('action', [z.object({
   action: z.literal('message'), sessionId: z.string().min(1), questionId: z.string().min(1).optional(), content: z.string().trim().min(1).max(10000),
@@ -20,8 +21,7 @@ const QuestionSchema = z.discriminatedUnion('action', [z.object({
   }).nullable().optional()
 }), z.object({ action: z.literal('ack-announcement'), sessionId: z.string().min(1), announcementId: z.string().min(1) }), z.object({ action: z.literal('ack-reply'), sessionId: z.string().min(1), messageId: z.string().min(1) })]);
 
-async function authorizedSession(request: Request, sessionId: string) {
-  const session = await prisma.clientSession.findUnique({ where: { id: sessionId }, include: { exam: true, candidate: { select: { startedAt: true } } } });
+function authorize<T extends QaEventSession>(request: Request, session: T | null) {
   if (!session) return { error: fail('客户端会话不存在', 404) };
   if (!verifyClientTokenForAnySide(request, session)) return { error: fail('客户端会话令牌无效或已过期', 401) };
   return { session };
@@ -31,7 +31,9 @@ async function getQa(request: Request) {
   try {
     const sessionId = new URL(request.url).searchParams.get('sessionId') || '';
     if (!sessionId) return fail('缺少有效 sessionId', 400);
-    const authorized = await authorizedSession(request, sessionId);
+    const authorized = authorize(request, await prisma.clientSession.findUnique({
+      where: { id: sessionId }, select: qaEventSessionSelect,
+    }));
     if ('error' in authorized) return authorized.error!;
     const { questions, announcements } = await readCandidateQa(authorized.session.examId, authorized.session.candidateId);
     return ok(qaContentDto({
@@ -50,7 +52,12 @@ async function getQa(request: Request) {
 async function postQa(request: Request) {
   try {
     const input = await parseBody(request, QuestionSchema, 65536);
-    const authorized = await authorizedSession(request, input.sessionId);
+    const authorized = authorize(request, await prisma.clientSession.findUnique({
+      where: { id: input.sessionId }, select: {
+        ...qaEventSessionSelect, status: true, startedAt: true, candidate: { select: { startedAt: true } },
+        exam: { select: { startAt: true, latestStartAt: true, endAt: true, durationMinutes: true, contestRule: true, flexible: true } },
+      },
+    }));
     if ('error' in authorized) return authorized.error!;
     if (input.action === 'ack-announcement') {
       await withSessionWrite(input.sessionId, async tx => {
@@ -134,7 +141,7 @@ async function postQa(request: Request) {
   }
 }
 
-export const OPTIONS = options;
+export { clientApiPreflight as OPTIONS } from '@/lib/client-api-cors';
 
 export async function GET(request: Request) { return admittedQaRead(request, () => getQa(request)); }
 export async function POST(request: Request) { return admittedQaWrite(request, () => postQa(request)); }

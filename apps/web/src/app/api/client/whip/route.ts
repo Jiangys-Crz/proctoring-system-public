@@ -1,16 +1,16 @@
 import { clientSessionTokenFromRequest, verifyClientTokenForSession } from '@/lib/client-auth';
 import { createMediaPublishToken } from '@/lib/media-publish-token';
 import type { LiveChannel } from '@/lib/media-read-token';
-import { options, fail, toErrorMessage } from '@/lib/http';
+import { fail, toErrorMessage } from '@/lib/http';
 import { browserIceAnswer } from '@/lib/browser-ice';
 import { AuthError } from '@/lib/auth';
 import { readContestLiveBody } from '@/lib/contest-live-body';
 import { liveWebRtcResource, liveWebRtcResourceProof, verifyLiveWebRtcResourceProof } from '@/lib/live-webrtc';
 import { liveChannels, mediaStreamPath } from '@/lib/media-read-token';
 import { readClientMediaSession } from '@/lib/client-media-session';
-import { acquireMediaPublishOffer } from '@/lib/media-signaling-admission';
+import { acquireMediaPublishAuth, acquireMediaPublishOffer } from '@/lib/media-signaling-admission';
 import { isRequestAdmissionError } from '@/lib/request-admission';
-import { prepareLiveRecording } from '@/lib/live-recording-worker';
+import { prepareLiveRecording, RecordingNotReadyError } from '@/lib/live-recording-worker';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -96,12 +96,14 @@ export async function POST(request: Request) {
     const contentType = request.headers.get('content-type') || '';
     if (!contentType.toLowerCase().startsWith('application/sdp')) return fail('WHIP 请求体必须是 application/sdp', 415);
     const { sessionId, channel } = requestParams(request);
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(channel === 'MOBILE_CAMERA' ? 10_000 : 20_000)]);
     const offer = (await readContestLiveBody(request, 65536)).toString('utf8');
     if (!offer.trim().startsWith('v=0')) return fail('WHIP SDP offer 无效', 400);
-    release = await acquireMediaPublishOffer(request.signal);
-    const auth = await authenticate(request, sessionId, channel);
+    const releaseAuth = await acquireMediaPublishAuth(signal);
+    const auth = await authenticate(request, sessionId, channel).finally(releaseAuth);
     if (!auth.ok) return auth.response;
-    await prepareLiveRecording(sessionId, auth.session.examId, channel as LiveChannel, auth.session);
+    await prepareLiveRecording(sessionId, auth.session.examId, channel as LiveChannel, auth.session, signal);
+    release = await acquireMediaPublishOffer(signal);
     const { token } = createMediaPublishToken(auth.session, channel as LiveChannel);
 
     const upstream = await fetch(`${mediaBase()}${publishPath(sessionId, channel)}?token=${encodeURIComponent(token)}`, {
@@ -116,7 +118,7 @@ export async function POST(request: Request) {
       body: offer,
       cache: 'no-store',
       redirect: 'error',
-      signal: AbortSignal.any([request.signal, AbortSignal.timeout(15_000)])
+      signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)])
     });
     const headers = upstreamHeaders(upstream);
     const location = upstream.headers.get('location');
@@ -142,8 +144,8 @@ export async function POST(request: Request) {
     return new Response(upstream.ok ? browserIceAnswer(body) : body, { status: upstream.status, headers });
   } catch (error) {
     if (created) await closeUnissuedPublisher(created);
-    if (isRequestAdmissionError(error)) {
-      return Response.json({ ok: false, message: '推流建连繁忙，请稍后重试' }, {
+    if (isRequestAdmissionError(error) || error instanceof RecordingNotReadyError) {
+      return Response.json({ ok: false, message: error instanceof RecordingNotReadyError ? error.message : '推流建连繁忙，请稍后重试' }, {
         status: 503, headers: { ...corsHeaders, 'Retry-After': '2', 'Cache-Control': 'no-store' }
       });
     }
@@ -191,4 +193,4 @@ export async function DELETE(request: Request) {
   }
 }
 
-export const OPTIONS = options;
+export { clientApiPreflight as OPTIONS } from '@/lib/client-api-cors';

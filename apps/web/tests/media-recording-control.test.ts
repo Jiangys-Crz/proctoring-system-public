@@ -14,7 +14,7 @@ test('recording configuration keeps an exact path and changes only the native re
     assert.equal((init?.headers as Record<string, string>).authorization, 'Bearer private-token');
     assert.equal(init?.redirect, 'error');
     assert.ok(pathname.endsWith(`/${name}`));
-    if (init?.method === 'GET') return config ? Response.json(config) : new Response(null, { status: 404 });
+    if (init?.method === 'GET') return config ? Response.json(config) : Response.json({ status: 'error', error: 'path configuration not found' }, { status: 404 });
     const method = init?.method ?? '';
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
     writes.push({ method, path: pathname, body });
@@ -38,14 +38,113 @@ test('recording configuration keeps an exact path and changes only the native re
   await assert.rejects(manager.setLiveRecording('../sample', channel, '100'), /参数不正确/);
 });
 
+test('a generic HTTP success cannot confirm that recording has started', async () => {
+  const manager = createMediaRecordingControl({ base: () => 'http://media.test', token: () => 'secret',
+    fetch: async () => new Response('proxy error page', { status: 200 }) });
+  await assert.rejects(manager.setLiveRecording('candidate-session', channel, '100'));
+});
+
 test('an exact config created by another request is patched on add conflict', async () => {
   const methods: (string | undefined)[] = [];
   const manager = createMediaRecordingControl({ base: () => 'http://media.test', token: () => 'secret', fetch: async (_url, init) => {
     methods.push(init?.method);
-    return new Response(null, { status: init?.method === 'GET' ? 404 : init?.method === 'POST' ? 400 : 200 });
+    if (init?.method === 'GET') return Response.json({ name, record: false, recordPath: recordPath('000') });
+    return init?.method === 'POST' ? new Response(null, { status: 400 }) : Response.json({ status: 'ok' });
   } });
   await manager.setLiveRecording('candidate-session', channel, '100');
-  assert.deepEqual(methods, ['GET', 'POST', 'PATCH']);
+  assert.deepEqual(methods, ['POST', 'GET', 'PATCH']);
+});
+
+test('600 simultaneous recording updates share duplicates, bound active control requests and order path removal', async () => {
+  let active = 0, peak = 0, mobile = 0, peakMobile = 0, peakDesktop = 0;
+  const events: string[] = [];
+  const manager = createMediaRecordingControl({ base: () => 'http://media.test', token: () => 'secret',
+    fetch: async (url, init) => {
+      const pathname = new URL(String(url)).pathname;
+      events.push(`${init?.method} ${pathname}`);
+      const phone = pathname.endsWith('_MOBILE_CAMERA');
+      if (phone) mobile++;
+      peak = Math.max(peak, ++active);
+      peakMobile = Math.max(peakMobile, mobile);
+      peakDesktop = Math.max(peakDesktop, active - mobile);
+      await new Promise(resolve => setImmediate(resolve));
+      if (phone) mobile--;
+      active--;
+      return init?.method === 'GET' ? Response.json({ status: 'error', error: 'path configuration not found' }, { status: 404 }) : Response.json({ status: 'ok' });
+    } });
+  const channels = ['DESKTOP_SCREEN', 'DESKTOP_CAMERA', 'MOBILE_CAMERA'] as const;
+  const work = Array.from({ length: 600 }, (_, i) =>
+    manager.setLiveRecording('session' + Math.floor(i / 3), channels[i % 3], '100'));
+  work.push(manager.setLiveRecording('session0', channels[0], '100'));
+  work.push(manager.removeLiveRecordingPath('session0', channels[0]));
+  work.push(manager.setLiveRecording('session0', channels[0], '100'));
+  await Promise.all(work);
+  assert.equal(peak, 32);
+  assert.equal(peakMobile, 16);
+  assert.equal(peakDesktop, 16);
+  assert.equal(events.filter(event => event.startsWith('POST ')).length, 601);
+  const firstPath = '/live/session0_DESKTOP_SCREEN';
+  assert.deepEqual(events.filter(event => event.endsWith(firstPath)).map(event => event.split(' ')[0]),
+    ['POST', 'DELETE', 'POST']);
+});
+
+test('disconnecting a queued publisher frees its wait and an independent retry configures the same path once', async () => {
+  let unblock!: () => void;
+  const gate = new Promise<void>(resolve => { unblock = resolve; });
+  const methods: string[] = [];
+  const manager = createMediaRecordingControl({ base: () => 'http://media.test', token: () => 'secret',
+    fetch: async (url, init) => {
+      if (String(url).includes('/queued_')) methods.push(init?.method || '');
+      await gate;
+      return Response.json({ status: 'ok' });
+    } });
+  const active = Array.from({ length: 16 }, (_, i) => manager.setLiveRecording('busy' + i, channel, '100'));
+  const controller = new AbortController();
+  const disconnected = manager.setLiveRecording('queued', channel, '100', controller.signal);
+  const retry = manager.setLiveRecording('queued', channel, '100', new AbortController().signal);
+  controller.abort();
+  await assert.rejects(disconnected, { name: 'AbortError' });
+  assert.deepEqual(methods, []);
+  unblock();
+  await Promise.all([...active, retry]);
+  assert.deepEqual(methods, ['POST']);
+});
+
+test('opt-out while first publish is being configured waits for the write and disables that same path', async () => {
+  let entered!: () => void, finishAdd!: () => void, record = false;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const pending = new Promise<void>(resolve => { finishAdd = resolve; });
+  const calls: string[] = [];
+  const manager = createMediaRecordingControl({ base: () => 'http://media.test', token: () => 'secret', fetch: async (_url, init) => {
+    calls.push(init?.method || 'GET');
+    if (init?.method === 'POST') { entered(); await pending; record = true; }
+    if (init?.method === 'GET') return Response.json({ name, record, recordPath: recordPath('100') });
+    if (init?.method === 'PATCH') record = JSON.parse(String(init.body)).record;
+    return Response.json({ status: 'ok' });
+  } });
+  const enable = manager.setLiveRecording('candidate-session', channel, '100');
+  await started;
+  assert.equal(manager.hasLiveRecordingPath('candidate-session', channel), true);
+  const disable = manager.setLiveRecording('candidate-session', channel, '000');
+  assert.deepEqual(calls, ['POST']);
+  finishAdd();
+  await Promise.all([enable, disable]);
+  assert.equal(record, false);
+  assert.deepEqual(calls, ['POST', 'GET', 'PATCH']);
+});
+
+test('alternating queued policies on one path count towards the total admission limit', async () => {
+  let unblock!: () => void;
+  const gate = new Promise<void>(resolve => { unblock = resolve; });
+  const manager = createMediaRecordingControl({ base: () => 'http://media.test', token: () => 'secret', fetch: async (_url, init) => {
+    await gate;
+    return init?.method === 'GET' ? Response.json({ status: 'error', error: 'path configuration not found' }, { status: 404 }) : Response.json({ status: 'ok' });
+  } });
+  const changes = Array.from({ length: 632 }, (_, i) => manager.setLiveRecording('busy', channel, i % 2 ? '000' : '100'));
+  await assert.rejects(manager.setLiveRecording('other', channel, '100'), { code: 'PROCTOR_REQUEST_ADMISSION' });
+  unblock();
+  await Promise.all(changes);
+  await manager.setLiveRecording('other', channel, '100');
 });
 
 test('inventory merges paginated runtime and configured exam paths, including inactive and unconfigured paths', async () => {
@@ -103,6 +202,7 @@ test('full-only uses a minute, evidence modes roll at ten seconds, and an old ru
   const manager = createMediaRecordingControl({ base: () => 'http://media.test', token: () => 'secret', fetch: async (url, init) => {
     const { pathname } = new URL(String(url));
     if (pathname === '/v3/paths/get/' + name) return Response.json({ name, ready });
+    if (init?.method === 'POST') return new Response(null, { status: 400 });
     if (init?.method === 'GET') return Response.json(config);
     assert.equal(pathname, '/v3/config/paths/patch/' + name);
     const patch = JSON.parse(String(init?.body));

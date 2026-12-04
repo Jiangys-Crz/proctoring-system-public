@@ -1,13 +1,14 @@
+import type { Prisma } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { constants } from 'node:fs';
+import { constants, type Stats } from 'node:fs';
 import { link, lstat, open, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import ffprobe from 'ffprobe-static';
 import { prisma } from './db';
 import { publicTestExamId } from './public-test';
-import { deletionStorage, queueFileDeletion } from './file-deletion';
+import { deletionStorage, fileDeletionId, objectHash, queueFileDeletion } from './file-deletion';
 import { getStorageSettings, type StorageSettings } from './settings';
 import { storeFile } from './storage';
 import { EVIDENCE_WINDOW_MS } from './evidence-window';
@@ -17,6 +18,7 @@ import { reactionStoredBytes } from './reaction-storage-budget';
 import { withMediaSegmentWrite } from './media-segment-write';
 import { RECORDING_RETENTION_MS } from './recording-retention-policy';
 import type { LiveChannel } from './media-read-token';
+export { liveRecordingMode } from './live-recording-mode';
 import { getLiveRecordingPublisher, type LiveRecordingMode } from './media-recording-control';
 import { processMedia } from './media-processing';
 import { nativeRecordingTimeMs, readNativeRecordingClock, type NativeRecordingClock } from './native-recording-clock';
@@ -29,13 +31,6 @@ const run = promisify(execFile);
 const mediaDirectory = /^([A-Za-z0-9_-]{1,128})_(DESKTOP_SCREEN|DESKTOP_CAMERA|MOBILE_CAMERA)$/;
 const mediaFilename = /^(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})-(\d{6})\.mp4$/;
 const modeDirectory = /^[01]{3}$/;
-
-type ExamPolicy = { saveFullRecording: boolean; saveIncidentRecording: boolean; reactionEnabled: boolean; recordingsDeletedAt: Date | null };
-
-export function liveRecordingMode(exam: ExamPolicy | null | undefined, channel: LiveChannel): LiveRecordingMode {
-  if (!exam || exam.recordingsDeletedAt) return '000';
-  return `${exam.saveFullRecording ? 1 : 0}${exam.saveIncidentRecording ? 1 : 0}${exam.reactionEnabled && channel !== 'MOBILE_CAMERA' ? 1 : 0}`;
-}
 
 export function liveRecordingDirectory() {
   const configured = process.env.LIVE_RECORDING_DIR;
@@ -53,7 +48,6 @@ type Segment = {
   endedAt: Date;
   duration: number;
 };
-type Owner = { examId: string; candidateId: string; exam: { recordingsDeletedAt: Date | null } };
 
 export function liveSegmentTime(filename: string, durationText: string) {
   const match = mediaFilename.exec(filename);
@@ -80,14 +74,16 @@ async function listDirectory(directory: string) {
   return readdir(directory, { withFileTypes: true }).catch(error => { missingFile(error); return []; });
 }
 
-async function* spoolSources(root: string) {
+async function spoolSources(root: string) {
+  const sources = [];
   const spool = path.join(root, 'live');
   for (const source of await listDirectory(spool)) {
     const match = source.isDirectory() && mediaDirectory.exec(source.name);
     if (!match) continue;
     const dir = path.join(spool, source.name);
-    yield { dir, source: source.name, sessionId: match[1], channel: match[2] as LiveChannel, entries: await listDirectory(dir) };
+    sources.push({ dir, source: source.name, sessionId: match[1], channel: match[2] as LiveChannel });
   }
+  return sources;
 }
 
 async function* spoolModes(source: { dir: string; entries: Awaited<ReturnType<typeof listDirectory>> }) {
@@ -140,60 +136,103 @@ async function clockAnchor(directory: string, first: NativeSegment, now: Date) {
   } finally { await unlink(temporary).catch(missingFile); }
 }
 
-export async function scanLiveRecordingSpool(root: string, now: Date) {
-  const segments: Segment[] = [];
-  for await (const source of spoolSources(root)) {
-    const resolved: Segment[] = [];
-    const groups = new Map<string, NativeSegment[]>();
-    for await (const { dir, mode, names } of spoolModes(source)) {
-      for (const mark of names) {
-        if (!mark.endsWith('.complete')) continue;
-        const name = mark.slice(0, -9);
-        if (!mediaFilename.test(name)) continue;
-        const filename = path.join(dir, name);
-        const info = await lstat(filename).catch(missingFile);
-        if (!info) { await unlink(filename + '.complete').catch(missingFile); continue; }
-        if (!info.isFile()) continue;
-        const marker = await readFile(filename + '.complete', 'utf8').catch(missingFile);
-        if (marker === undefined) continue;
-        const timing = liveSegmentTime(name, marker);
-        if (!timing || !info.size || info.size > MAX_SEGMENT_BYTES) {
-          await unlink(filename + '.complete').catch(missingFile);
-          continue;
-        }
-        const segment = {
-          id: `stream_${createHash('sha256').update(`${source.source}/${mode}/${name}`).digest('hex')}`,
-          sessionId: source.sessionId, channel: source.channel, mode, filename, size: info.size, ...timing,
-        };
-        let clock;
-        try { clock = await readNativeRecordingClock(filename); }
-        catch { console.error('[live recording] native clock read failed; source retained for retry'); continue; }
-        if (!clock) { resolved.push(segment); continue; }
-        const group = groups.get(clock.streamId) ?? [];
-        group.push({ segment, clock });
-        groups.set(clock.streamId, group);
-      }
-    }
-    for (const group of groups.values()) {
-      const first = group.reduce((a, b) => a.clock.segmentNumber < b.clock.segmentNumber ||
-        (a.clock.segmentNumber === b.clock.segmentNumber && a.clock.dtsNs <= b.clock.dtsNs) ? a : b);
-      try {
-        const anchor = await clockAnchor(source.dir, first, now);
-        for (const { segment, clock } of group) {
-          const start = nativeRecordingTimeMs(anchor.wallMs, anchor.dtsNs, clock.dtsNs);
-          const duration = +segment.endedAt - +segment.startedAt;
-          segment.startedAt = new Date(start);
-          segment.endedAt = new Date(start + duration);
-          if (!Number.isFinite(+segment.startedAt) || !Number.isFinite(+segment.endedAt)) throw new Error('Invalid recording segment time');
-        }
-        for (const item of group) resolved.push(item.segment);
-      } catch { console.error('[live recording] native clock anchor unavailable; source retained for retry'); }
-    }
-    for (const segment of resolved) {
-      if (+segment.endedAt <= +now - LIVE_RECORDING_RETENTION_MS) await removeSegment(segment.filename);
-      else segments.push(segment);
+type CompletedMetadata = {
+  media: Stats; marker: Stats; clock: NativeRecordingClock;
+  timing: NonNullable<ReturnType<typeof liveSegmentTime>>;
+};
+export type LiveRecordingScanCache = Map<string, CompletedMetadata>;
+
+function sameVersion(a: Stats, b: Stats) {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.ctimeMs === b.ctimeMs && a.mtimeMs === b.mtimeMs;
+}
+
+async function completedMetadata(filename: string, name: string, media: Stats, cache?: LiveRecordingScanCache) {
+  const markerName = filename + '.complete';
+  const marker = cache ? await lstat(markerName).catch(missingFile) : undefined;
+  if (cache && !marker?.isFile()) return;
+  const hit = cache?.get(filename);
+  if (marker && hit && sameVersion(hit.media, media) && sameVersion(hit.marker, marker)) return hit;
+  const value = await readFile(markerName, 'utf8').catch(missingFile);
+  if (value === undefined) return;
+  const timing = liveSegmentTime(name, value);
+  if (!timing || !media.size || media.size > MAX_SEGMENT_BYTES) {
+    await unlink(markerName).catch(missingFile);
+    return;
+  }
+  let clock;
+  try { clock = await readNativeRecordingClock(filename); }
+  catch { console.error('[live recording] native clock read failed; source retained for retry'); return; }
+  if (cache && marker && clock) {
+    // Only incident-only segments wait on disk across successive polls. The
+    // durable anchor is always re-read separately and errors never enter this cache.
+    if (cache.size >= 8192 && !hit) cache.delete(cache.keys().next().value!);
+    cache.set(filename, { media, marker, clock, timing });
+  }
+  return { clock, timing };
+}
+
+async function scanSpoolSource(source: Awaited<ReturnType<typeof spoolSources>>[number], now: Date, cache?: LiveRecordingScanCache) {
+  const resolved: Segment[] = [];
+  const groups = new Map<string, NativeSegment[]>();
+  for await (const { dir, mode, names } of spoolModes({ dir: source.dir, entries: await listDirectory(source.dir) })) {
+    for (const mark of names) {
+      if (!mark.endsWith('.complete')) continue;
+      const name = mark.slice(0, -9);
+      if (!mediaFilename.test(name)) continue;
+      const filename = path.join(dir, name);
+      const info = await lstat(filename).catch(missingFile);
+      if (!info) { await unlink(filename + '.complete').catch(missingFile); continue; }
+      if (!info.isFile()) continue;
+      const metadata = await completedMetadata(filename, name, info, (mode === '010' || mode === '011') ? cache : undefined);
+      if (!metadata) continue;
+      const { clock, timing } = metadata;
+      const segment = {
+        id: `stream_${createHash('sha256').update(`${source.source}/${mode}/${name}`).digest('hex')}`,
+        sessionId: source.sessionId, channel: source.channel, mode, filename, size: info.size, ...timing,
+      };
+      if (!clock) { resolved.push(segment); continue; }
+      const group = groups.get(clock.streamId) ?? [];
+      group.push({ segment, clock });
+      groups.set(clock.streamId, group);
     }
   }
+  for (const group of groups.values()) {
+    const first = group.reduce((a, b) => a.clock.segmentNumber < b.clock.segmentNumber ||
+      (a.clock.segmentNumber === b.clock.segmentNumber && a.clock.dtsNs <= b.clock.dtsNs) ? a : b);
+    try {
+      const anchor = await clockAnchor(source.dir, first, now);
+      for (const { segment, clock } of group) {
+        const start = nativeRecordingTimeMs(anchor.wallMs, anchor.dtsNs, clock.dtsNs);
+        const duration = +segment.endedAt - +segment.startedAt;
+        segment.startedAt = new Date(start);
+        segment.endedAt = new Date(start + duration);
+        if (!Number.isFinite(+segment.startedAt) || !Number.isFinite(+segment.endedAt)) throw new Error('Invalid recording segment time');
+      }
+      for (const item of group) resolved.push(item.segment);
+    } catch { console.error('[live recording] native clock anchor unavailable; source retained for retry'); }
+  }
+  const retained = [];
+  for (const segment of resolved) {
+    if (+segment.endedAt <= +now - LIVE_RECORDING_RETENTION_MS) await removeSegment(segment.filename);
+    else retained.push(segment);
+  }
+  return retained;
+}
+
+export async function scanLiveRecordingSpool(root: string, now: Date, cache?: LiveRecordingScanCache) {
+  const segments: Segment[] = [];
+  const sources = await spoolSources(root);
+  // Group all modes for one source before anchoring its native clock. Different
+  // sources share neither timelines nor files and can be scanned independently.
+  let failed = 0;
+  for (let i = 0; i < sources.length; i += 8) {
+    const scanned = await Promise.allSettled(sources.slice(i, i + 8).map(source => scanSpoolSource(source, now, cache)));
+    for (const result of scanned) {
+      if (result.status === 'rejected') failed++;
+      else for (const segment of result.value) segments.push(segment);
+    }
+  }
+  if (failed) console.error(`[live recording] will retry ${failed} unavailable spool sources`);
   return segments.sort((a, b) => +a.endedAt - +b.endedAt);
 }
 
@@ -223,30 +262,35 @@ async function probeClosedRecording(filename: string, size: number) {
 export async function recoverLiveRecordingMarkers(root: string, now = new Date(), cursor = '',
   getPublisher = getLiveRecordingPublisher) {
   const pending = [];
-  for await (const { dir: sourceDir, source, sessionId, channel, entries } of spoolSources(root)) {
-    let hasMedia = false;
-    for await (const { dir, names } of spoolModes({ dir: sourceDir, entries })) {
-      for (const name of names) {
-        const filename = path.join(dir, name);
-        if (/\.mp4\.complete\.(?:\d+|recovery-[a-f0-9-]+)$/.test(name)) {
-          const info = await lstat(filename).catch(missingFile);
-          if (info && info.mtimeMs < +now - LIVE_RECORDING_RETENTION_MS) await unlink(filename).catch(missingFile);
-        } else if (mediaFilename.test(name)) {
-          hasMedia = true;
-          if (!names.has(name + '.complete')) {
+  let failed = 0;
+  for (const { dir: sourceDir, source, sessionId, channel } of await spoolSources(root)) {
+    try {
+      const entries = await listDirectory(sourceDir);
+      let hasMedia = false;
+      for await (const { dir, names } of spoolModes({ dir: sourceDir, entries })) {
+        for (const name of names) {
+          const filename = path.join(dir, name);
+          if (/\.mp4\.complete\.(?:\d+|recovery-[a-f0-9-]+)$/.test(name)) {
             const info = await lstat(filename).catch(missingFile);
-            if (info?.isFile() && info.mtimeMs <= +now - RECOVERY_IDLE_MS) pending.push({ filename, source, sessionId, channel, info, anchor: false });
+            if (info && info.mtimeMs < +now - LIVE_RECORDING_RETENTION_MS) await unlink(filename).catch(missingFile);
+          } else if (mediaFilename.test(name)) {
+            hasMedia = true;
+            if (!names.has(name + '.complete')) {
+              const info = await lstat(filename).catch(missingFile);
+              if (info?.isFile() && info.mtimeMs <= +now - RECOVERY_IDLE_MS) pending.push({ filename, source, sessionId, channel, info, anchor: false });
+            }
           }
         }
       }
-    }
-    if (!hasMedia) for (const entry of entries) {
-      if (!entry.isFile() || !clockName.test(entry.name)) continue;
-      const filename = path.join(sourceDir, entry.name);
-      const info = await lstat(filename).catch(missingFile);
-      if (info?.isFile() && info.mtimeMs < +now - LIVE_RECORDING_RETENTION_MS) pending.push({ filename, source, sessionId, channel, info, anchor: true });
-    }
+      if (!hasMedia) for (const entry of entries) {
+        if (!entry.isFile() || !clockName.test(entry.name)) continue;
+        const filename = path.join(sourceDir, entry.name);
+        const info = await lstat(filename).catch(missingFile);
+        if (info?.isFile() && info.mtimeMs < +now - LIVE_RECORDING_RETENTION_MS) pending.push({ filename, source, sessionId, channel, info, anchor: true });
+      }
+    } catch { failed++; }
   }
+  if (failed) console.error(`[live recording] will retry recovery of ${failed} unavailable spool sources`);
   if (!pending.length) return '';
   pending.sort((a, b) => a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0);
   const after = pending.findIndex(p => p.filename > cursor);
@@ -294,53 +338,146 @@ export async function recoverLiveRecordingMarkers(root: string, now = new Date()
   return last;
 }
 
-async function keepSegment(segment: Segment, owner: Owner, incidentIds: string[], settings: StorageSettings) {
-  const { examId, candidateId } = owner;
-  const fullRecording = segment.mode[0] === '1';
-  const reaction = segment.mode[2] === '1';
-  const incidentRecording = segment.mode[1] === '1';
-  const stored = await storeFile({ filename: segment.filename, size: segment.size }, {
-    prefix: `${examId}/${candidateId}`, filename: `${segment.id}.mp4`, contentType: 'video/mp4', stableName: true, immutable: true,
-  }, settings);
+type OrphanState = { completedAt: Date | null; attempts: number };
+type StagedSegment = { segment: Segment; candidateId: string; objectPath: string; orphanId: string; stored: boolean; before?: OrphanState };
 
+function awaitingIncident(segment: Segment, now: Date) {
+  return segment.mode[1] === '1' && +now < +segment.endedAt + EVIDENCE_WINDOW_MS + INCIDENT_PROCESSING_GRACE_MS;
+}
+
+// Physical cleanup happens outside the catalogue transaction. A completed job
+// predating publication is safe. If a claim completed while storage was being
+// written, a fresh publication must occur on the next pass.
+function orphanChanged(before?: OrphanState, after?: OrphanState) {
+  if (!after) return Boolean(before);
+  return !after.completedAt || !before?.completedAt || +after.completedAt !== +before.completedAt || after.attempts !== before.attempts;
+}
+
+async function linkPendingReactions(tx: Prisma.TransactionClient, examId: string, stored: StagedSegment[]) {
+  const eligible = stored.filter(({ segment }) => segment.mode[2] === '1');
+  if (!eligible.length) return;
+  const pending = await tx.reaction.findMany({ where: {
+    examId, status: { in: activeReactionStates }, AND: { OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+    OR: eligible.map(({ candidateId, segment }) => ({ candidateId, windowStart: { lt: segment.endedAt },
+      OR: [{ windowEnd: null }, { windowEnd: { gt: segment.startedAt } }],
+    })),
+  }, select: { id: true, candidateId: true, windowStart: true, windowEnd: true } });
+  const links = eligible.flatMap(({ candidateId, segment }) => pending.filter(reaction =>
+    reaction.candidateId === candidateId && reaction.windowStart < segment.endedAt
+    && (!reaction.windowEnd || reaction.windowEnd > segment.startedAt)
+  ).map(({ id }) => ({ reactionId: id, segmentId: segment.id })));
+  if (links.length) await tx.reactionSegment.createMany({ data: links, skipDuplicates: true });
+}
+
+async function commitSegments(examId: string, batch: StagedSegment[], settings: StorageSettings, now: Date) {
   return withMediaSegmentWrite(async tx => {
+    const retry = new Set<string>();
     await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${examId} FOR UPDATE`;
-    if (await tx.mediaSegment.findUnique({ where: { id: segment.id }, select: { id: true } })) return true;
+    const existing = await tx.mediaSegment.findMany({ where: { id: { in: batch.map(({ segment }) => segment.id) } }, select: { id: true, deletedAt: true } });
+    const committed = new Set(existing.filter(row => !row.deletedAt).map(row => row.id));
+    const publishing = batch.filter(({ segment }) => !committed.has(segment.id));
+    if (!publishing.length) return retry;
+    const jobs = await tx.fileDeletionJob.findMany({ where: { id: { in: publishing.map(row => row.orphanId) } },
+      select: { id: true, completedAt: true, attempts: true } });
+    const orphans = new Map(jobs.map(job => [job.id, job]));
+    const fresh = publishing.filter(row => {
+      if (!orphanChanged(row.before, orphans.get(row.orphanId))) return true;
+      retry.add(row.segment.id);
+      return false;
+    });
+    if (!fresh.length) return retry;
+
+    // A worker that published storage late must not revive an object already
+    // handed to the deletion worker. That worker may already be deleting it.
+    const retired = new Set(existing.filter(row => row.deletedAt).map(row => row.id));
+    const deletions = await tx.fileDeletionJob.findMany({ where: { kind: 'MEDIA', examId,
+      objectHash: { in: fresh.map(row => objectHash(row.objectPath)) } }, select: { objectPath: true } });
+    const withdrawn = new Set(deletions.map(row => row.objectPath));
     const exam = await tx.exam.findUnique({ where: { id: examId }, select: {
       recordingsDeletedAt: true, reactionConfig: { select: { maxStorageBytes: true } },
     } });
-    const incident = incidentIds.length > 0 && Boolean(await tx.alert.findFirst({
-      where: { id: { in: incidentIds }, evidenceDeletedAt: null }, select: { id: true },
-    }));
-    const reactionCache = reaction && !fullRecording && !incident;
-    if (!exam || exam.recordingsDeletedAt || !fullRecording && !reaction && !incident || reactionCache && (!exam.reactionConfig
-      || await reactionStoredBytes(tx, examId) + BigInt(segment.size) > exam.reactionConfig.maxStorageBytes)) {
-      await queueFileDeletion(tx, { kind: 'MEDIA', examId, objectPath: stored.objectPath, storage: deletionStorage(settings), requestedById: 'live-recording' });
-      return true;
+    const sessions = await tx.clientSession.findMany({ where: { examId, id: { in: fresh.map(({ segment }) => segment.sessionId) } },
+      select: { id: true, candidateId: true } });
+    const owners = new Map(sessions.map(row => [row.id, row.candidateId]));
+    const incidentRows = fresh.filter(({ segment }) => segment.mode[0] === '0' && segment.mode[1] === '1');
+    const incidents = await incidentAlertsForSegments(tx, incidentRows.map(row => row.segment), 'first');
+    const storage = deletionStorage(settings);
+    const unwritten = fresh.filter(row => !row.stored).map(row => objectHash('live-recording-spool:' + row.orphanId));
+    const priorTemporary = unwritten.length ? await tx.fileDeletionJob.findMany({ where: { id: { in: unwritten } }, select: { id: true } }) : [];
+    const priorObjects = new Set(priorTemporary.map(job => job.id));
+    const temporary: Prisma.FileDeletionJobCreateManyInput[] = [];
+    const finishedTemporary: string[] = [];
+    const accepted: StagedSegment[] = [];
+    const records: Prisma.MediaSegmentCreateManyInput[] = [];
+    let quotaBytes: bigint | undefined;
+    for (const item of fresh) {
+      const { segment, objectPath, candidateId } = item;
+      const fullRecording = segment.mode[0] === '1';
+      const incident = incidents.has(segment.id);
+      const reaction = segment.mode[2] === '1';
+      const reactionCache = reaction && !fullRecording && !incident;
+      const eligible = !retired.has(segment.id) && !withdrawn.has(objectPath) && exam && !exam.recordingsDeletedAt
+        && owners.get(segment.sessionId) === candidateId;
+      let keep = Boolean(eligible && (fullRecording || incident || reaction));
+      if (keep && reactionCache) {
+        // Everyone shares the same locked budget. Charge accepted siblings in
+        // memory so a burst needs one exact usage query and cannot oversubscribe.
+        const limit = exam?.reactionConfig?.maxStorageBytes;
+        if (limit === undefined) keep = false;
+        else {
+          quotaBytes ??= await reactionStoredBytes(tx, examId);
+          keep = quotaBytes + BigInt(segment.size) <= limit;
+          if (keep && item.stored && segment.channel !== 'MOBILE_CAMERA') quotaBytes += BigInt(segment.size);
+        }
+      }
+      // A final negative preflight reaches this lock without uploading video.
+      // If an alert or quota appeared in the meantime, publish on the next poll.
+      if (!item.stored && keep) { retry.add(segment.id); continue; }
+      const temporaryId = objectHash('live-recording-spool:' + item.orphanId);
+      if (segment.mode === '010' || segment.mode === '011') {
+        if (!keep && eligible && awaitingIncident(segment, now)) {
+          retry.add(segment.id);
+          // The storage write won the race with a quota or alert change. Keep
+          // the source available for late evidence. If the source or process
+          // disappears, remove the unreferenced object after its useful lifetime.
+          temporary.push({ id: temporaryId, examId, objectPath, objectHash: objectHash(objectPath), storage,
+            kind: 'ORPHAN_MEDIA', requestedById: 'live-recording-spool', nextAttemptAt: new Date(+segment.endedAt + LIVE_RECORDING_RETENTION_MS) });
+          continue;
+        }
+        finishedTemporary.push(temporaryId);
+      }
+      if (!keep) {
+        if (item.stored || priorObjects.has(temporaryId)) {
+          await queueFileDeletion(tx, { kind: 'MEDIA', examId, objectPath, storage, requestedById: 'live-recording' }, true);
+        }
+        continue;
+      }
+      accepted.push(item);
+      records.push({
+        id: segment.id, examId, candidateId, sessionId: segment.sessionId, channel: segment.channel,
+        objectPath, byteSize: segment.size, durationSeconds: segment.duration, validatedAt: new Date(),
+        startedAt: segment.startedAt, endedAt: segment.endedAt, fullRecording, incidentRecording: segment.mode[1] === '1',
+        reactionCache, liveRecordingExpiresAt: new Date(+segment.endedAt + LIVE_RECORDING_RETENTION_MS),
+        clockOffsetMs: 0, clockUncertaintyMs: 0,
+      });
     }
-    await tx.mediaSegment.create({ data: {
-      id: segment.id, examId, candidateId, sessionId: segment.sessionId, channel: segment.channel,
-      objectPath: stored.objectPath, byteSize: segment.size, durationSeconds: segment.duration, validatedAt: new Date(),
-      startedAt: segment.startedAt, endedAt: segment.endedAt,
-      fullRecording, incidentRecording, reactionCache, liveRecordingExpiresAt: new Date(+segment.endedAt + LIVE_RECORDING_RETENTION_MS),
-      // Native segments share the recorder's wall-clock anchor and DTS timeline.
-      clockOffsetMs: 0, clockUncertaintyMs: 0,
-    } });
-    if (!reaction) return true;
-    const pending = await tx.reaction.findMany({ where: {
-      examId, candidateId, status: { in: activeReactionStates }, windowStart: { lt: segment.endedAt },
-      AND: { OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
-      OR: [{ windowEnd: null }, { windowEnd: { gt: segment.startedAt } }],
-    }, select: { id: true } });
-    if (pending.length) await tx.reactionSegment.createMany({ data: pending.map(({ id }) => ({ reactionId: id, segmentId: segment.id })), skipDuplicates: true });
-    return true;
+    if (temporary.length) await tx.fileDeletionJob.createMany({ data: temporary, skipDuplicates: true });
+    if (finishedTemporary.length) await tx.fileDeletionJob.deleteMany({ where: { id: { in: finishedTemporary } } });
+    if (records.length) {
+      await tx.mediaSegment.createMany({ data: records });
+      await linkPendingReactions(tx, examId, accepted);
+    }
+    return retry;
   });
 }
 
-export async function ingestLiveRecordings(root: string, now = new Date()) {
-  const segments = await scanLiveRecordingSpool(root, now);
+export async function ingestLiveRecordings(root: string, now = new Date(), cache?: LiveRecordingScanCache) {
+  const segments = await scanLiveRecordingSpool(root, now, cache);
   if (!segments.length) return;
   const [settings, testExamId] = await Promise.all([getStorageSettings(), publicTestExamId()]);
+  let failedFiles = 0, failedBatches = 0;
+  const storage = deletionStorage(settings);
+  const available = new Map<string, bigint>();
   for (let offset = 0; offset < segments.length; offset += 200) {
     const batch = segments.slice(offset, offset + 200);
     const incidentInputs = batch.filter(segment => segment.mode[0] === '0' && segment.mode[1] === '1');
@@ -354,20 +491,82 @@ export async function ingestLiveRecordings(root: string, now = new Date()) {
     ]);
     const bySession = new Map(owners.map(owner => [owner.id, owner]));
     const committed = new Set(existing.map(row => row.id));
-    for (let start = 0; start < batch.length; start += 6) {
-      const results = await Promise.allSettled(batch.slice(start, start + 6).map(async segment => {
-        const owner = bySession.get(segment.sessionId);
-        if (owner && owner.examId !== testExamId && !owner.exam.recordingsDeletedAt && !committed.has(segment.id)) {
-          const matching = incidents.get(segment.id) ?? [];
-          const kept = (segment.mode[0] === '1' || segment.mode[2] === '1' || matching.length > 0)
-            && await keepSegment(segment, owner, matching, settings);
-          if (!kept && +now < +segment.endedAt + EVIDENCE_WINDOW_MS + INCIDENT_PROCESSING_GRACE_MS) return;
-        }
-        await removeSegment(segment.filename);
-      }));
-      if (results.some(result => result.status === 'rejected' && (result.reason as NodeJS.ErrnoException)?.code !== 'ENOENT')) {
-        console.error('[live recording] one or more segments could not be catalogued and will retry');
+    const orphanIds = new Map<string, string>();
+    const quotaNeeded = new Set<string>();
+    for (const segment of batch) {
+      const owner = bySession.get(segment.sessionId);
+      if (!owner || owner.examId === testExamId || owner.exam.recordingsDeletedAt || committed.has(segment.id)) continue;
+      if (segment.mode === '010' && !incidents.has(segment.id) && awaitingIncident(segment, now)) continue;
+      const key = `${owner.examId}/${owner.candidateId}/${segment.id}.mp4`;
+      orphanIds.set(segment.id, fileDeletionId('ORPHAN_MEDIA', key, storage));
+      if (segment.mode === '011' && !incidents.has(segment.id) && !available.has(owner.examId)) quotaNeeded.add(owner.examId);
+    }
+    // This estimate can defer a storage write for one poll. Only the locked
+    // exact quota in commitSegments can admit a Reaction cache segment.
+    if (quotaNeeded.size) {
+      const configs = await prisma.reactionConfig.findMany({ where: { examId: { in: [...quotaNeeded] } },
+        select: { examId: true, maxStorageBytes: true } });
+      for (const examId of quotaNeeded) available.set(examId, 0n);
+      for (const config of configs) if (config.maxStorageBytes > 0n) {
+        available.set(config.examId, config.maxStorageBytes - await reactionStoredBytes(prisma, config.examId));
       }
     }
+    const deletes = orphanIds.size ? await prisma.fileDeletionJob.findMany({ where: { id: { in: [...orphanIds.values()] } },
+      select: { id: true, completedAt: true, attempts: true } }) : [];
+    const beforeUpload = new Map(deletes.map(job => [job.id, job]));
+    // Storage uses six independent transfers. Bound database batches separately
+    // to amortize the shared exam lock without holding it during file I/O.
+    for (let start = 0; start < batch.length; start += 32) {
+      const slice = batch.slice(start, start + 32);
+      const staged = new Map<string, StagedSegment[]>();
+      for (let i = 0; i < slice.length; i += 6) {
+        const results = await Promise.allSettled(slice.slice(i, i + 6).map(async segment => {
+          const owner = bySession.get(segment.sessionId);
+          if (owner && owner.examId !== testExamId && !owner.exam.recordingsDeletedAt && !committed.has(segment.id)) {
+            const { examId, candidateId } = owner;
+            const incident = incidents.has(segment.id);
+            const wait = awaitingIncident(segment, now);
+            const needsStorage = segment.mode[0] === '1' || incident || segment.mode[2] === '1' &&
+              (segment.mode !== '011' || (available.get(examId) ?? 0n) >= BigInt(segment.size));
+            if (!needsStorage && wait) return;
+            const orphanId = orphanIds.get(segment.id)!;
+            const before = beforeUpload.get(orphanId);
+            if (before && !before.completedAt) return;
+            const prefix = `${examId}/${candidateId}`, filename = `${segment.id}.mp4`;
+            let objectPath = `${prefix}/${filename}`;
+            if (needsStorage) {
+              if (segment.mode === '011' && !incident) available.set(examId, (available.get(examId) ?? 0n) - BigInt(segment.size));
+              const stored = await storeFile({ filename: segment.filename, size: segment.size }, {
+                prefix, filename, contentType: 'video/mp4', stableName: true, immutable: true,
+              }, settings);
+              objectPath = stored.objectPath;
+            }
+            return { examId, item: { segment, candidateId, objectPath, orphanId, stored: needsStorage, before } };
+          }
+          await removeSegment(segment.filename);
+        }));
+        for (const result of results) {
+          if (result.status === 'rejected') {
+            if ((result.reason as NodeJS.ErrnoException)?.code !== 'ENOENT') failedFiles++;
+          } else if (result.value) {
+            const { examId, item } = result.value;
+            const group = staged.get(examId);
+            if (group) group.push(item);
+            else staged.set(examId, [item]);
+          }
+        }
+      }
+      for (const [examId, items] of staged) {
+        try {
+          const retry = await commitSegments(examId, items, settings, now);
+          await Promise.all(items.filter(({ segment }) => !retry.has(segment.id)).map(({ segment }) => removeSegment(segment.filename)));
+        } catch {
+          failedBatches++;
+        }
+      }
+    }
+  }
+  if (failedFiles || failedBatches) {
+    console.error(`[live recording] will retry ${failedFiles} file operations and ${failedBatches} catalogue or cleanup batches`);
   }
 }

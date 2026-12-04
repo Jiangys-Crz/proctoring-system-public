@@ -6,6 +6,7 @@ type MediaRow = Pick<ClientSession, 'id' | 'examId' | 'startedAt' | 'revokedAt' 
   | 'lastDesktopSeenAt' | 'lastMiniProgramSeenAt' | 'miniProgramOfflineAt'>
   & Pick<Exam, 'startAt' | 'endAt' | 'latestStartAt' | 'durationMinutes' | 'contestRule' | 'flexible'> & {
   candidateStartedAt: Date | null;
+  examChangedSinceLogin: number | bigint;
   saveFullRecording: boolean | number;
   saveIncidentRecording: boolean | number;
   reactionEnabled: boolean | number;
@@ -20,7 +21,7 @@ type MediaRow = Pick<ClientSession, 'id' | 'examId' | 'startedAt' | 'revokedAt' 
   expiresAt: Date | null;
 };
 
-export async function readClientMediaSession(sessionId: string, recoveryPairCode?: string | null) {
+async function loadClientMediaSession(sessionId: string, recoveryPairCode?: string | null) {
   const pairFields = recoveryPairCode ? Prisma.sql`p.pairCode, p.claimedAt, p.expiresAt`
     : Prisma.sql`NULL AS pairCode, NULL AS claimedAt, NULL AS expiresAt`;
   const pairJoin = recoveryPairCode ? Prisma.sql`
@@ -33,6 +34,7 @@ export async function readClientMediaSession(sessionId: string, recoveryPairCode
       cs.lastDesktopSeenAt, cs.lastMiniProgramSeenAt, cs.miniProgramOfflineAt,
       c.startedAt AS candidateStartedAt, e.startAt, e.endAt, e.latestStartAt, e.durationMinutes, e.contestRule, e.flexible,
       e.saveFullRecording, e.saveIncidentRecording, e.reactionEnabled, e.recordingsDeletedAt,
+      (e.updatedAt >= cs.createdAt) AS examChangedSinceLogin,
       e.requireFrontCamera AS examNeedsFront, e.requireMiniProgram AS examNeedsSecond,
       r.id AS roomId, r.requireFrontCamera AS roomNeedsFront, r.requireSecondCamera AS roomNeedsSecond,
       ${pairFields}
@@ -57,11 +59,32 @@ export async function readClientMediaSession(sessionId: string, recoveryPairCode
     desktopTokenHash: row.desktopTokenHash, miniProgramTokenHash: row.miniProgramTokenHash,
     lastDesktopSeenAt: row.lastDesktopSeenAt, lastMiniProgramSeenAt: row.lastMiniProgramSeenAt,
     miniProgramOfflineAt: row.miniProgramOfflineAt, end,
-    hasRoom: row.roomId !== null,
+    hasRoom: row.roomId !== null, examChangedSinceLogin: Boolean(row.examChangedSinceLogin),
     requireFrontCamera: Boolean(row.roomNeedsFront ?? row.examNeedsFront),
     requireSecondCamera: Boolean(row.roomNeedsSecond ?? row.examNeedsSecond),
     saveFullRecording: Boolean(row.saveFullRecording), saveIncidentRecording: Boolean(row.saveIncidentRecording),
     reactionEnabled: Boolean(row.reactionEnabled), recordingsDeletedAt: row.recordingsDeletedAt,
     recoveryPair: row.pairCode ? { pairCode: row.pairCode, claimedAt: row.claimedAt, expiresAt: row.expiresAt } : null,
   };
+}
+
+const shared = globalThis as typeof globalThis & { pendingClientMediaSessions?: Map<string, ReturnType<typeof loadClientMediaSession>> };
+const pendingSessions = shared.pendingClientMediaSessions ??= new Map();
+
+export function readClientMediaSession(sessionId: string, recoveryPairCode?: string | null) {
+  if (recoveryPairCode) return loadClientMediaSession(sessionId, recoveryPairCode);
+  // During a reconnect the screen, camera and media gateway can request the
+  // same session together. Only share an outstanding query; the next request
+  // after it settles must see revocations and changed room policies.
+  const existing = pendingSessions.get(sessionId);
+  if (existing) return existing;
+  const query = loadClientMediaSession(sessionId).finally(() => pendingSessions.delete(sessionId));
+  pendingSessions.set(sessionId, query);
+  return query;
+}
+
+export function canPublishClientMedia(session: NonNullable<Awaited<ReturnType<typeof readClientMediaSession>>>, channel: string) {
+  if (session.revokedAt || !session.hasRoom || session.status === 'FINISHED' || +session.end <= Date.now()) return false;
+  return channel === 'DESKTOP_SCREEN' || (channel === 'DESKTOP_CAMERA' && session.requireFrontCamera)
+    || (channel === 'MOBILE_CAMERA' && session.requireSecondCamera);
 }

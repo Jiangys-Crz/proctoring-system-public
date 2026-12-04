@@ -1,4 +1,8 @@
 import { prisma } from './db';
+import { Prisma, type ClientSession, type Exam } from '@prisma/client';
+import { verifyClientTokenForSession } from './client-auth';
+import { contestSessionAccessError } from './client-contest';
+import { PUBLIC_TEST_MARKER } from './public-test';
 import { IGNORED_SUBMISSION_STATUS } from './contest-rules';
 import { calculateLeaderboards } from './leaderboards';
 import { admittedLeaderboardDataRead } from './heavy-read-admission';
@@ -27,6 +31,64 @@ async function loadLeaderboardData(examId: string) {
 }
 type Data = Awaited<ReturnType<typeof loadLeaderboardData>>;
 type Policy = Data['exam'];
+type SqlBoolean = boolean | number | bigint;
+type SessionRow = { requestedId: string } & Pick<ClientSession, 'approvedAt' | 'status' | 'startedAt' | 'revokedAt' | 'desktopTokenHash'>
+  & Pick<Exam, 'platform' | 'platformContestId'>
+  & Omit<Policy, 'problems' | 'published' | 'flexible' | 'showObjectiveScore'>
+  & { problems: Policy['problems'] | null; published: SqlBoolean; flexible: SqlBoolean; showObjectiveScore: SqlBoolean; publicTest: SqlBoolean | null };
+
+async function fetchLeaderboardSessions(ids: Set<string>) {
+  // Carry the requested spelling through MySQL's ID comparison. Two callers can
+  // use different case for the same stored ID and still authenticate separately.
+  const keys = Prisma.join([...ids].map(id => Prisma.sql`SELECT ${id} AS requestedId`), ' UNION ALL ');
+  const rows = await prisma.$queryRaw<SessionRow[]>`
+    SELECT lookup.requestedId, s.approvedAt, s.status, s.revokedAt, s.desktopTokenHash, COALESCE(c.startedAt, s.startedAt) AS startedAt,
+      e.id, e.platform, e.platformContestId, e.startAt, e.latestStartAt, e.endAt, e.durationMinutes,
+      e.contestRule, e.flexible, e.contestType, e.published, e.showObjectiveScore, e.scoreboardFrozenAt,
+      JSON_TYPE(JSON_EXTRACT(marker.value, '$.examId')) = 'STRING'
+        AND BINARY JSON_UNQUOTE(JSON_EXTRACT(marker.value, '$.examId')) = BINARY e.id AS publicTest,
+      (SELECT JSON_ARRAYAGG(JSON_OBJECT('id', p.id, 'order', p.\`order\`, 'score', p.score,
+          'hydroScore', p.hydroScore, 'problemType', p.problemType)) FROM ExamProblem p WHERE p.examId = e.id) AS problems
+    FROM (${keys}) lookup
+    JOIN ClientSession s ON s.id = lookup.requestedId
+    JOIN Exam e ON e.id = s.examId
+    JOIN Candidate c ON c.id = s.candidateId AND c.examId = e.id
+    LEFT JOIN SystemSetting marker ON marker.\`key\` = ${PUBLIC_TEST_MARKER}
+  `;
+  return new Map(rows.map(row => [row.requestedId, row]));
+}
+
+let pending: { ids: Set<string>; rows: ReturnType<typeof fetchLeaderboardSessions> } | undefined;
+
+/** Only collect callers before issuing the statement. A request arriving while
+ * SQL is in flight must see a later revocation or change of exam policy. */
+async function readLeaderboardSession(sessionId: string) {
+  if (!pending || pending.ids.size >= 32) {
+    const ids = new Set<string>();
+    const rows = new Promise<void>(resolve => setImmediate(resolve)).then(() => {
+      if (pending?.ids === ids) pending = undefined;
+      return fetchLeaderboardSessions(ids);
+    });
+    pending = { ids, rows };
+  }
+  pending.ids.add(sessionId);
+  return (await pending.rows).get(sessionId);
+}
+
+export async function authorizeLeaderboard(request: Request, sessionId: string) {
+  const row = await readLeaderboardSession(sessionId);
+  if (!row) return { ok: false as const, status: 404, message: '客户端会话不存在' };
+  const { approvedAt, status, revokedAt, desktopTokenHash, startedAt, publicTest, problems, requestedId: _requestedId, ...policy } = row;
+  if (!verifyClientTokenForSession(request, { desktopTokenHash, miniProgramTokenHash: null, revokedAt }, 'DESKTOP')) {
+    return { ok: false as const, status: 401, message: '客户端会话令牌无效或已过期' };
+  }
+  const exam = { ...policy, published: Boolean(policy.published), flexible: Boolean(policy.flexible), showObjectiveScore: Boolean(policy.showObjectiveScore),
+    problems: (problems || []).sort((a, b) => a.order - b.order) };
+  const denied = contestSessionAccessError({ approvedAt, status, exam });
+  if (denied) return { ok: false as const, status: 403, message: denied };
+  return { ok: true as const, exam, startedAt, publicTest: Boolean(publicTest) };
+}
+
 export function contestLeaderboardPolicy(exam: Policy) {
   return digest({ startAt: exam.startAt, latestStartAt: exam.latestStartAt, endAt: exam.endAt,
     durationMinutes: exam.durationMinutes, contestRule: exam.contestRule, flexible: exam.flexible, contestType: exam.contestType,

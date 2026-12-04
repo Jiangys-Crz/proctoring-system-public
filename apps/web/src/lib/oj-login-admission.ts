@@ -1,4 +1,5 @@
 import { createRequestAdmission } from './request-admission';
+import type { ClientSession } from '@prisma/client';
 import { prisma } from './db';
 import type { loginHydroBrowser } from './hydro-browser';
 import type { loginNovaJudge } from './novajudge';
@@ -27,8 +28,8 @@ export class OjLoginAttemptError extends Error {
   constructor(message: string, readonly status = 409) { super(message); }
 }
 
-export async function latestOjLoginRetryId(sessionId: string) {
-  const ticket = await prisma.oJLoginTicket.findFirst({ where: { sessionId, status: 'ISSUED' },
+export async function latestOjLoginRetryId(session: Pick<ClientSession, 'id' | 'candidateId' | 'examId'>) {
+  const ticket = await prisma.oJLoginTicket.findFirst({ where: { sessionId: session.id, examId: session.examId, candidateId: session.candidateId, status: 'ISSUED' },
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { id: true } });
   return ticket?.id ?? null;
 }

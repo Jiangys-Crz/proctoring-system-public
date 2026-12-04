@@ -4,7 +4,7 @@ import { RelayMediaAuthSchema, authorizeRelayMedia } from '@/lib/live-relay-medi
 import { prisma } from '@/lib/db';
 import { matchMediaPublishSession, readMediaPublishClaims } from '@/lib/media-publish-token';
 import { canPublishChannel } from '@/lib/media-publish-access';
-import { readClientMediaSession } from '@/lib/client-media-session';
+import { canPublishClientMedia, readClientMediaSession } from '@/lib/client-media-session';
 import { verifyMediaReadToken } from '@/lib/media-read-token';
 import { authorizeMediaRead } from '@/lib/media-read-access';
 import { verifyMediaApiToken } from '@/lib/media-api-auth';
@@ -73,10 +73,7 @@ export async function POST(request: Request) {
   const claims = readMediaPublishClaims(input.token, sessionId, channel);
   if (!claims) return unauthorized();
   const session = await readClientMediaSession(sessionId);
-  if (!session || !session.hasRoom || session.status === 'FINISHED' || !matchMediaPublishSession(claims, session) || session.end <= new Date()) {
-    return unauthorized();
-  }
-  if ((channel === 'DESKTOP_CAMERA' && !session.requireFrontCamera) || (channel === 'MOBILE_CAMERA' && !session.requireSecondCamera)) {
+  if (!session || !canPublishClientMedia(session, channel) || !matchMediaPublishSession(claims, session)) {
     return unauthorized();
   }
 

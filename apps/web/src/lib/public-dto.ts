@@ -21,15 +21,22 @@ export const PUBLIC_USER_SELECT = {
   school: true, email: true, role: true, status: true,
 } as const;
 
+const privateStoredFields = new Set([
+  'externalBoardApiKey', 'novaJudgeApiKey', 'hydroBrowserApiKey', 'hydroBrowserEventFeedApiKey',
+  'monitoringAlertState', 'apiKeyCiphertext', 'keyCiphertext', 'apiKeyHash', 'keyHash', 'readKeyHash',
+]);
+
+function isStoredCredential(key: string) {
+  return privateStoredFields.has(key) || /^passwordHash$|tokenHash$/i.test(key);
+}
+
 /** Safe default for public candidates, examinations and nested administrative actors. */
 export function publicDto<T>(value: T): T {
-  return mapPublicValue(value, key => /^password(?:Hash)?$/i.test(key)
-    || (key === 'externalBoardApiKey' || key === 'novaJudgeApiKey' || key === 'hydroBrowserApiKey' || key === 'hydroBrowserEventFeedApiKey' || key === 'monitoringAlertState' || key === 'apiKeyCiphertext' || key === 'keyCiphertext' || key === 'apiKeyHash' || key === 'keyHash' || key === 'readKeyHash')
-    || /(?:tokenHash|secret|credentialTicket)$/i.test(key)
-    || /^(?:apiKey|secretAccessKey|privateKey|desktopSessionToken|miniProgramSessionToken|loginIp|loginIpBoundAt|loginIpReleasedAt|desktopLoginIp)$/i.test(key));
+  return mapPublicValue(value, key => isStoredCredential(key) || /(?:secret|credentialTicket)$/i.test(key)
+    || /^(?:password|apiKey|secretAccessKey|privateKey|desktopSessionToken|miniProgramSessionToken|loginIp|loginIpBoundAt|loginIpReleasedAt|desktopLoginIp)$/i.test(key));
 }
 
 /** Response-wide safety net. Authorized token/password/config issuance remains explicit. */
 export function stripCredentialHashes<T>(value: T): T {
-  return mapPublicValue(value, key => (key === 'externalBoardApiKey' || key === 'novaJudgeApiKey' || key === 'hydroBrowserApiKey' || key === 'hydroBrowserEventFeedApiKey' || key === 'monitoringAlertState' || key === 'apiKeyCiphertext' || key === 'keyCiphertext' || key === 'apiKeyHash' || key === 'keyHash' || key === 'readKeyHash') || /^passwordHash$/i.test(key) || /tokenHash$/i.test(key));
+  return mapPublicValue(value, isStoredCredential);
 }

@@ -37,25 +37,35 @@ async function heartbeat(session: ReturnType<typeof fixture>, input: Record<stri
     return alert;
   };
   const tx = {
-    $queryRaw: async (query: TemplateStringsArray) => {
+    $queryRaw: async (query: TemplateStringsArray, ...values: unknown[]) => {
       if (query.join('').includes('AS publicTest')) {
         assert.equal(locked, true);
-        return [{ publicTest: 0n, requireFrontCamera: null, requireSecondCamera: null }];
+        const includesBrowserFields = values.some(value => typeof value === 'object' && value !== null && 'sql' in value && String(value.sql).includes('e.browserPolicy'));
+        examFields = { browserPolicy: includesBrowserFields, platformBaseUrl: includesBrowserFields, platformContestId: includesBrowserFields };
+        return [{ ...session.exam, publicTest: 0n, requireFrontCamera: session.exam.requireFrontCamera,
+          requireSecondCamera: session.exam.requireMiniProgram, candidateStatus: session.candidate.status,
+          candidateStartedAt: session.candidate.startedAt, candidateAbnormal: session.candidate.abnormal }];
+      }
+      if (query.join('').includes('SELECT abnormal, status FROM Candidate')) {
+        candidateLookups++;
+        return [session.candidate];
       }
       locked = true;
+      if (query.join('').includes('AS isHistoricalCopy')) {
+        const { candidate: _candidate, exam: _exam, ...row } = session;
+        return [row];
+      }
       return [{ id: session.id }];
     },
     systemSetting: { findUnique: async () => null },
     clientSession: {
-      findUnique: async ({ include }: { include: { exam: { select: Record<string, boolean> } } }) => {
-        assert.equal(locked, true);
-        examFields = include.exam.select;
-        return { ...session, exam: Object.fromEntries(Object.entries(session.exam).filter(([key]) => examFields[key])) };
-      },
       update: async ({ data }: { data: Record<string, unknown> }) => { sessionWrites.push(data); return { ...session, ...data }; },
       updateMany: async ({ data }: { data: Record<string, unknown> }) => { sessionWrites.push(data); return { count: 1 }; }
     },
-    candidate: { findUniqueOrThrow: async () => { candidateLookups++; return session.candidate; }, update: async ({ data }: { data: Record<string, unknown> }) => { candidateWrites.push(data); return session.candidate; } },
+    candidate: {
+      findUniqueOrThrow: async () => { candidateLookups++; return session.candidate; },
+      updateMany: async ({ data }: { data: Record<string, unknown> }) => { candidateWrites.push(data); return { count: 1 }; },
+    },
     mediaSegment: { findFirst: async () => { evidenceLookups++; return null; } },
     alert: {
       findFirst: async ({ where }: { where: { id?: string } }) => where.id ? savedAlerts.get(where.id) || null : null,
@@ -93,23 +103,17 @@ async function heartbeat(session: ReturnType<typeof fixture>, input: Record<stri
 test('browser exam timing includes platform settings on desktop and skips loading them on the second camera', async () => {
   const exam = { ...fixture().exam, platform: 'HYDRO_BROWSER', platformBaseUrl: 'https://judge.example.org',
     platformContestId: 'contest-1', browserPolicy: { allowedExternalUrls: ['https://docs.example.org/'], blockedUrls: [] } };
-  const ticket = prisma.oJLoginTicket.findFirst;
-  prisma.oJLoginTicket.findFirst = (async () => null) as typeof ticket;
-  try {
-    const computer = await heartbeat(fixture({ exam }));
-    const phone = await heartbeat(fixture({ exam }), { side: 'MINIPROGRAM', deviceId: 'mobile-device' }, 'mobile-token');
-    assert.equal(computer.response.status, 200);
-    assert.equal(phone.response.status, 200);
-    for (const key of ['platformBaseUrl', 'platformContestId', 'browserPolicy'] as const) {
-      assert.equal(computer.examFields[key], true);
-      assert.deepEqual(computer.body.data.examTiming[key], exam[key]);
-      assert.equal(phone.examFields[key], false);
-      assert.equal(key in phone.body.data.examTiming, false);
-    }
-    assert.equal(phone.body.data.examTiming.examId, exam.id);
-  } finally {
-    prisma.oJLoginTicket.findFirst = ticket;
+  const computer = await heartbeat(fixture({ exam }));
+  const phone = await heartbeat(fixture({ exam }), { side: 'MINIPROGRAM', deviceId: 'mobile-device' }, 'mobile-token');
+  assert.equal(computer.response.status, 200);
+  assert.equal(phone.response.status, 200);
+  for (const key of ['platformBaseUrl', 'platformContestId', 'browserPolicy'] as const) {
+    assert.equal(computer.examFields[key], true);
+    assert.deepEqual(computer.body.data.examTiming[key], exam[key]);
+    assert.equal(phone.examFields[key], false);
+    assert.equal(key in phone.body.data.examTiming, false);
   }
+  assert.equal(phone.body.data.examTiming.examId, exam.id);
 });
 
 test('missing optional front camera leaves the candidate normal even when the exam enables it', async () => {

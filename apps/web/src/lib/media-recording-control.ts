@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { mediaApiToken } from './media-api-auth';
 import { mediaStreamPath, type LiveChannel } from './media-read-token';
+import { createRequestAdmission, RequestAdmissionError } from './request-admission';
 
 const pathPattern = /^live\/([A-Za-z0-9_-]{1,128})_(DESKTOP_SCREEN|DESKTOP_CAMERA|MOBILE_CAMERA)$/;
 const modePattern = /^[01]{3}$/;
@@ -13,6 +14,7 @@ const livePath = z.object({ name: z.string(), ready: z.boolean() });
 const publisherPath = livePath.extend({
   online: z.boolean().optional(), onlineTime: z.string().nullable().optional(), readyTime: z.string().nullable().optional(),
 });
+const mediaSuccess = z.object({ status: z.literal('ok') });
 const mediaError = z.object({ status: z.literal('error'), error: z.string().min(1) });
 const pageShape = z.object({
   items: z.array(z.unknown()).max(pathPageSize).nullable(),
@@ -52,29 +54,86 @@ function exactPath(sessionId: string, channel: LiveChannel) {
 }
 
 export function createMediaRecordingControl(options: { fetch: typeof fetch; base: () => string; token: () => string }) {
-  function mediaRequest() {
+  // MediaMTX serializes exact-path configuration mutations. Start the HTTP
+  // deadline once admitted so a simultaneous three-stream launch can drain.
+  // Phone browsers give a WHIP offer 10s; desktop publishers allow 20s.
+  // Reserve independent slots so two desktop channels per candidate cannot
+  // occupy the entire queue ahead of every phone during a cold start.
+  const acquireMobileWrite = createRequestAdmission(16, 600, 30_000);
+  const acquireDesktopWrite = createRequestAdmission(16, 600, 30_000);
+  const writes = new Map<string, { mode: LiveRecordingMode | 'remove'; work: Promise<void>; signal?: AbortSignal }>();
+  let pendingChanges = 0;
+  // Presence is only a request-order hint. A restarted gateway, another Web
+  // worker or an administrator can change the actual configuration at any time.
+  const knownPaths = new Set<string>();
+  function rememberPath(name: string) {
+    if (knownPaths.size >= 2400 && !knownPaths.has(name)) knownPaths.delete(knownPaths.values().next().value!);
+    knownPaths.add(name);
+  }
+
+  function configure(name: string, channel: LiveChannel, mode: LiveRecordingMode | 'remove', update: () => Promise<void>, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const previous = writes.get(name);
+    if (previous?.mode === mode && !previous.signal && !signal) return previous.work;
+    // Count jobs waiting behind the same path as well as admitted API work.
+    // Each has its own deadline and an aborted predecessor can be retried.
+    if (pendingChanges >= 632) throw new RequestAdmissionError();
+    pendingChanges++;
+    const deadline = Date.now() + 30_000;
+    const work = (async () => {
+      if (previous) {
+        const applied = await previous.work.then(() => true, () => false);
+        signal?.throwIfAborted();
+        if (applied && previous.mode === mode) return;
+      }
+      const release = await (channel === 'MOBILE_CAMERA' ? acquireMobileWrite : acquireDesktopWrite)(signal, deadline);
+      try { signal?.throwIfAborted(); await update(); } finally { release(); }
+    })().finally(() => {
+      pendingChanges--;
+      if (writes.get(name)?.work === work) writes.delete(name);
+    });
+    writes.set(name, { mode, work, signal });
+    if (!signal) return work;
+    // Release the caller immediately on disconnect, while preserving write
+    // ordering for any mutation the media server has already received.
+    return new Promise<void>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+    });
+  }
+
+  function mediaRequest(callerSignal?: AbortSignal) {
     const base = new URL(options.base());
     if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.pathname !== '/' || base.search || base.hash) {
       throw new Error('媒体管理地址无效');
     }
     const token = options.token();
-    const signal = AbortSignal.timeout(5000);
-    return (path: string, method = 'GET', body?: RecordingConfig) => options.fetch(base.origin + '/v3/' + path, {
-      method, signal, redirect: 'error', cache: 'no-store',
-      headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    const timeout = AbortSignal.timeout(5000);
+    const readSignal = callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout;
+    return (path: string, method = 'GET', body?: RecordingConfig) => {
+      callerSignal?.throwIfAborted();
+      return options.fetch(base.origin + '/v3/' + path, {
+        method, signal: method === 'GET' ? readSignal : timeout, redirect: 'error', cache: 'no-store',
+        headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+    };
   }
 
   async function checkedStatus(response: Response, accepted: readonly number[] = []) {
+    if (response.ok) {
+      mediaSuccess.parse(await response.json());
+      return response.status;
+    }
     await response.body?.cancel();
-    if (response.ok || accepted.includes(response.status)) return response.status;
+    if (accepted.includes(response.status)) return response.status;
     throw new Error(`媒体服务无法更新直播录像配置（HTTP ${response.status}）`);
   }
 
-  async function getLiveRecordingPublisher(sessionId: string, channel: LiveChannel): Promise<{ ready: boolean; since?: string | null }> {
+  async function getLiveRecordingPublisher(sessionId: string, channel: LiveChannel, signal?: AbortSignal): Promise<{ ready: boolean; since?: string | null }> {
     const name = exactPath(sessionId, channel);
-    const response = await mediaRequest()(`paths/get/${name}`);
+    const response = await mediaRequest(signal)(`paths/get/${name}`);
     if (response.status === 404) {
       // A proxy's generic 404 is not proof that a recording has closed.
       mediaError.parse(await response.json());
@@ -86,46 +145,67 @@ export function createMediaRecordingControl(options: { fetch: typeof fetch; base
     return { ready: item.online || item.ready, since: item.online ? item.onlineTime : item.readyTime };
   }
 
-  return {
-    getLiveRecordingPublisher,
+  async function updateRecording(name: string, sessionId: string, channel: LiveChannel, mode: LiveRecordingMode, signal?: AbortSignal) {
+    const wanted = { record: mode !== '000', recordPath: recordPathPrefix + mode + recordFileTemplate,
+      recordSegmentDuration: mode === '100' ? '1m0s' : '10s' };
+    const request = mediaRequest(signal);
+    const add = async () => {
+      const status = await checkedStatus(await request(`config/paths/add/${name}`, 'POST', wanted), [400]);
+      if (status !== 400) rememberPath(name);
+      return status !== 400;
+    };
 
-    async setLiveRecording(sessionId: string, channel: LiveChannel, mode: LiveRecordingMode) {
-      const name = exactPath(sessionId, channel);
-      if (!modePattern.test(mode)) throw new Error('直播录像模式无效');
-      const wanted = { record: mode !== '000', recordPath: recordPathPrefix + mode + recordFileTemplate,
-        recordSegmentDuration: mode === '100' ? '1m0s' : '10s' };
-      const request = mediaRequest();
+    // An atomic add covers the common first publication in one request. It
+    // cannot replace a path created by another worker or a running recorder.
+    if (wanted.record && !knownPaths.has(name) && await add()) return;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
       const existing = await request(`config/paths/get/${name}`);
       if (existing.ok) {
         const config = pathConfig.parse(await existing.json());
         if (config.name !== name) throw new Error('媒体服务返回的直播录像配置路径无效');
+        rememberPath(name);
         if (recordingMode(config) === mode) {
           const duration = config.recordSegmentDuration ?? '10s';
           if (mode === '000' || duration === wanted.recordSegmentDuration || (mode === '100' && duration === '60s')) return;
-          // MediaMTX 1.21.3 hot-reloads recording fields on the existing stream
-          // but restarts the recorder. Avoid a keyframe gap just to upgrade an
-          // already-running recorder's rollover interval.
-          if ((await getLiveRecordingPublisher(sessionId, channel)).ready) return;
+          // Avoid restarting an active recorder just to upgrade its rollover
+          // interval, including when the initial add raced another worker.
+          if ((await getLiveRecordingPublisher(sessionId, channel, signal)).ready) return;
         }
         const status = await checkedStatus(await request(`config/paths/patch/${name}`, 'PATCH', wanted), [404]);
         if (status !== 404) return;
       } else {
-        await checkedStatus(existing, [404]);
+        if (!wanted.record && existing.status === 404) {
+          // A reverse proxy returning a generic 404 cannot confirm that the
+          // gateway is using its record:false default for this path.
+          mediaError.parse(await existing.json());
+        } else await checkedStatus(existing, [404]);
       }
-      // Missing exact paths already inherit record:false. Creating one for an
-      // enabled stream preserves the rest of the same gateway path defaults.
-      if (!wanted.record) return;
-      const status = await checkedStatus(await request(`config/paths/add/${name}`, 'POST', wanted), [400]);
-      if (status === 400) {
-        // MediaMTX uses 400 if another request already created this config.
-        // Keep any unrelated settings, and surface any real write error.
-        await checkedStatus(await request(`config/paths/patch/${name}`, 'PATCH', wanted));
-      }
+      knownPaths.delete(name);
+      // Missing exact paths already inherit record:false.
+      if (!wanted.record || await add()) return;
+    }
+    throw new Error('直播录像配置正在变更，请稍后重试');
+  }
+
+  return {
+    getLiveRecordingPublisher,
+    hasLiveRecordingPath(sessionId: string, channel: LiveChannel) {
+      const name = exactPath(sessionId, channel);
+      return knownPaths.has(name) || writes.has(name);
+    },
+    async setLiveRecording(sessionId: string, channel: LiveChannel, mode: LiveRecordingMode, signal?: AbortSignal) {
+      const name = exactPath(sessionId, channel);
+      if (!modePattern.test(mode)) throw new Error('直播录像模式无效');
+      return configure(name, channel, mode, () => updateRecording(name, sessionId, channel, mode, signal), signal);
     },
 
     async removeLiveRecordingPath(sessionId: string, channel: LiveChannel) {
       const name = exactPath(sessionId, channel);
-      await checkedStatus(await mediaRequest()(`config/paths/delete/${name}`, 'DELETE'), [404]);
+      return configure(name, channel, 'remove', async () => {
+        await checkedStatus(await mediaRequest()(`config/paths/delete/${name}`, 'DELETE'), [404]);
+        knownPaths.delete(name);
+      });
     },
 
     async listLiveRecordingPaths(): Promise<LiveRecordingPath[]> {
@@ -162,6 +242,7 @@ export function createMediaRecordingControl(options: { fetch: typeof fetch; base
           const config = pathConfig.parse(item);
           const row = getPath(config.name);
           if (row) {
+            rememberPath(config.name);
             row.configured = true;
             row.mode = recordingMode(config);
           }
@@ -172,7 +253,8 @@ export function createMediaRecordingControl(options: { fetch: typeof fetch; base
   };
 }
 
-export const { setLiveRecording, removeLiveRecordingPath, listLiveRecordingPaths, getLiveRecordingPublisher } = createMediaRecordingControl({
+const shared = globalThis as typeof globalThis & { mediaRecordingControl?: ReturnType<typeof createMediaRecordingControl> };
+export const { hasLiveRecordingPath, setLiveRecording, removeLiveRecordingPath, listLiveRecordingPaths, getLiveRecordingPublisher } = shared.mediaRecordingControl ??= createMediaRecordingControl({
   fetch: (...args) => fetch(...args),
   base: () => process.env.MEDIA_API_INTERNAL_BASE || 'http://127.0.0.1:9997',
   token: mediaApiToken,

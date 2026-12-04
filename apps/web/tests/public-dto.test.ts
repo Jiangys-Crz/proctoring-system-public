@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { publicDto, stripCredentialHashes } from '../src/lib/public-dto';
 import { ok } from '../src/lib/http';
+import { publicClientSession } from '../src/lib/client-auth';
 
 test('public DTO strips nested credentials and preserves dates without changing the original', () => {
   const date = new Date();
@@ -24,6 +25,7 @@ test('response safety net removes hashes while preserving explicitly authorized 
   const response = await ok(issued).json();
   assert.equal(response.data.desktopSessionToken, issued.desktopSessionToken);
   assert.equal(response.data.miniProgramSessionToken, issued.miniProgramSessionToken);
+  assert.equal(response.data.pollToken, issued.pollToken);
   assert.equal(response.data.recoverySecret, issued.recoverySecret);
   assert.equal(response.data.credentialTicket, issued.credentialTicket);
   assert.equal(response.data.sharedSecret, issued.sharedSecret);
@@ -41,4 +43,23 @@ test('redaction preserves JSON own keys and removes nested credentials in those 
     assert.equal(Object.hasOwn(clean, '__proto__'), true);
     assert.deepEqual(JSON.parse(JSON.stringify(clean)), JSON.parse('{"__proto__":{"id":1},"constructor":"literal"}'));
   }
+});
+
+test('strict monitor responses preserve public session fields and redact nested secrets in one response policy', async () => {
+  const date = new Date('2026-01-01T00:00:00Z');
+  const data = {
+    sessions: [publicClientSession({
+      id: 'session', startedAt: date, status: 'IN_EXAM', liveMediaStoppedAt: date, liveMediaRechecked: true,
+      desktopTokenHash: 'hash', miniProgramTokenHash: 'hash', monitoringAlertState: { active: true },
+    })],
+    candidates: [{ examNumber: '001', password: 'private', loginIp: 'private', loginIpBoundAt: date }],
+    exam: { externalBoardApiKey: 'private', settings: [{ signingSecret: 'private', keyHash: 'private', enabled: true }] },
+    nested: { desktopSessionToken: 'private', miniProgramSessionToken: 'private', credentialTicket: 'private' },
+  };
+  const response = ok(data, { strictRedaction: true, headers: { 'Cache-Control': 'no-store' } });
+  assert.equal(response.headers.get('Cache-Control'), 'no-store');
+  assert.deepEqual(await response.json(), { ok: true, data: {
+    sessions: [{ id: 'session', startedAt: date.toISOString(), status: 'IN_EXAM' }],
+    candidates: [{ examNumber: '001' }], exam: { settings: [{ enabled: true }] }, nested: {},
+  } });
 });
