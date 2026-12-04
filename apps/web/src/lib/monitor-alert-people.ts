@@ -77,12 +77,12 @@ export async function listCandidateAlerts(scope: Scope, id: string, { status, pa
   }, { isolationLevel: 'RepeatableRead' });
 }
 
-export async function monitorAlertDetail(scope: Scope, candidateId: string, alertId: string) {
+export async function monitorAlertDetail(scope: Scope, candidateId: string, alertId: string, view: 'segments' | 'playback' = 'segments') {
   const alert = await prisma.alert.findFirst({ where: { id: alertId, examId: scope.examId, candidateId, candidate: scopedCandidate(scope, candidateId) },
     include: { candidate: { select: { id: true, name: true, teamName: true, examNumber: true } } } });
   if (!alert) return null;
-  const evidence = (await evidenceForAlerts([alert])).get(alert.id);
-  return { item: { ...alert, evidence, evidencePath: await publicObjectUrl(alert.evidencePath) } };
+  const evidence = (await evidenceForAlerts([alert], view)).get(alert.id);
+  return { item: { ...alert, evidence, evidencePath: view === 'playback' ? null : await publicObjectUrl(alert.evidencePath) } };
 }
 
 export async function acknowledgeCandidateAlerts(scope: Scope, id: string, ids: string[]) {

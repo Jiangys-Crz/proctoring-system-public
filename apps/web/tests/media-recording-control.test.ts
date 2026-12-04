@@ -29,9 +29,9 @@ test('recording configuration keeps an exact path and changes only the native re
   await manager.setLiveRecording('candidate-session', channel, '000');
   await manager.removeLiveRecordingPath('candidate-session', channel);
   assert.deepEqual(writes, [
-    { method: 'POST', path: `/v3/config/paths/add/${name}`, body: { record: true, recordPath: recordPath('101') } },
-    { method: 'PATCH', path: `/v3/config/paths/patch/${name}`, body: { record: true, recordPath: recordPath('110') } },
-    { method: 'PATCH', path: `/v3/config/paths/patch/${name}`, body: { record: false, recordPath: recordPath('000') } },
+    { method: 'POST', path: `/v3/config/paths/add/${name}`, body: { record: true, recordPath: recordPath('101'), recordSegmentDuration: '10s' } },
+    { method: 'PATCH', path: `/v3/config/paths/patch/${name}`, body: { record: true, recordPath: recordPath('110'), recordSegmentDuration: '10s' } },
+    { method: 'PATCH', path: `/v3/config/paths/patch/${name}`, body: { record: false, recordPath: recordPath('000'), recordSegmentDuration: '10s' } },
     { method: 'DELETE', path: `/v3/config/paths/delete/${name}`, body: null },
   ]);
   await assert.rejects(manager.setLiveRecording('test_sample', channel, '100'), /路径无效/);
@@ -74,4 +74,50 @@ test('inventory merges paginated runtime and configured exam paths, including in
     manual: { sessionId: 'manual', channel: 'DESKTOP_CAMERA', ready: false, configured: true, mode: null },
   });
   assert.deepEqual(requests.sort(), ['/v3/config/paths/list:0', '/v3/paths/list:0', '/v3/paths/list:1']);
+});
+
+test('recording recovery checks the exact runtime path and rejects ambiguous or incomplete answers', async () => {
+  let response: Response;
+  const manager = createMediaRecordingControl({ base: () => 'http://media.test', token: () => 'secret', fetch: async url => {
+    assert.equal(new URL(String(url)).pathname, '/v3/paths/get/' + name);
+    return response;
+  } });
+  const check = () => manager.getLiveRecordingPublisher('candidate-session', channel);
+  const since = '2026-12-04T10:00:00Z';
+  response = Response.json({ name, online: true, onlineTime: since, ready: true });
+  assert.deepEqual(await check(), { ready: true, since });
+  response = Response.json({ name, ready: true, readyTime: since });
+  assert.deepEqual(await check(), { ready: true, since });
+  response = Response.json({ status: 'error', error: 'path not found' }, { status: 404 });
+  assert.deepEqual(await check(), { ready: false });
+  for (const invalid of [Response.json({ name: 'other', ready: false }), Response.json({ name }),
+    new Response(null, { status: 404 }), new Response(null, { status: 503 })]) {
+    response = invalid; await assert.rejects(check());
+  }
+});
+
+test('full-only uses a minute, evidence modes roll at ten seconds, and an old running recorder is left intact', async () => {
+  let ready = true;
+  let config = { name, record: true, recordPath: recordPath('100'), recordSegmentDuration: '10s' };
+  const writes: string[] = [];
+  const manager = createMediaRecordingControl({ base: () => 'http://media.test', token: () => 'secret', fetch: async (url, init) => {
+    const { pathname } = new URL(String(url));
+    if (pathname === '/v3/paths/get/' + name) return Response.json({ name, ready });
+    if (init?.method === 'GET') return Response.json(config);
+    assert.equal(pathname, '/v3/config/paths/patch/' + name);
+    const patch = JSON.parse(String(init?.body));
+    assert.equal('recordPartDuration' in patch, false);
+    config = { ...config, ...patch }; writes.push(patch.recordSegmentDuration);
+    return Response.json({ status: 'ok' });
+  } });
+  await manager.setLiveRecording('candidate-session', channel, '100');
+  assert.deepEqual(writes, []);
+  ready = false;
+  await manager.setLiveRecording('candidate-session', channel, '100');
+  ready = true;
+  await manager.setLiveRecording('candidate-session', channel, '100');
+  await manager.setLiveRecording('candidate-session', channel, '101');
+  await manager.setLiveRecording('candidate-session', channel, '101');
+  await manager.setLiveRecording('candidate-session', channel, '010');
+  assert.deepEqual(writes, ['1m0s', '10s', '10s']);
 });

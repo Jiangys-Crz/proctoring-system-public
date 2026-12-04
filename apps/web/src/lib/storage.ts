@@ -22,6 +22,9 @@ export function isLocalRecordingStagingPath(filename: string) {
 export function isLiveRecordingObjectPath(key: string) {
   return /^[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/stream_[a-f0-9]{64}\.mp4$/.test(key);
 }
+export function isFullRecordingArchivePath(key: string) {
+  return /^[A-Za-z0-9_-]{1,128}\/[A-Za-z0-9_-]{1,128}\/full_[a-f0-9]{64}\.mp4$/.test(key);
+}
 
 function safeName(name: string) {
   return name.replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -67,6 +70,7 @@ export function verifySignedLocalObjectUrl(key: string, exp: string | null, sig:
 
 export async function publicObjectUrl(objectPath?: string | null, localTtlSeconds = 10 * 60) {
   if (!objectPath) return objectPath;
+  if (isFullRecordingArchivePath(objectPath)) return signedLocalObjectUrl(objectPath, localTtlSeconds);
   if (/^(https?:|data:|blob:)/i.test(objectPath)) {
     return objectPath;
   }

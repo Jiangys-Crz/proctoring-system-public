@@ -36,6 +36,48 @@ function fixture(post: (url: string, init: any) => Promise<Response>, onReset?: 
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+test('playback checks serialize slow responses, recover after an outage and stop on denial or page exit', async () => {
+  const source = readFileSync(new URL('../public/live-playback-access.js', import.meta.url), 'utf8').replace('export function ', 'function ');
+  const pending = new Map<number, () => void>(), signals: AbortSignal[] = [], states: string[] = [];
+  let id = 0, reply!: (response: Response) => void;
+  const context = vm.createContext({
+    URL, AbortController, location: { href: 'https://example.test/camera/1?ticket=sample' },
+    setTimeout: (fn: () => void) => { pending.set(++id, fn); return id; },
+    clearTimeout: (timer: number) => pending.delete(timer),
+    fetch: (url: URL, init: RequestInit) => {
+      assert.equal(url.searchParams.get('check'), '1');
+      assert.equal(url.searchParams.get('ticket'), 'sample');
+      signals.push(init.signal!);
+      return new Promise<Response>(resolve => { reply = resolve; });
+    },
+  });
+  vm.runInContext(source, context);
+  const start = () => context.watchPlaybackAccess(5000, (state: string) => states.push(state));
+  const runTimer = () => {
+    assert.equal(pending.size, 1);
+    const [timer, callback] = [...pending][0];
+    pending.delete(timer);
+    callback();
+  };
+  start();
+  runTimer();
+  runTimer(); // The next timer bounds the outstanding fetch, it cannot launch another one.
+  assert.equal(signals.length, 1);
+  assert.ok(signals[0].aborted);
+  reply(new Response(null, { status: 503 })); await tick();
+  runTimer(); reply(new Response(null, { status: 503 })); await tick();
+  runTimer(); reply(new Response(null, { status: 204 })); await tick();
+  runTimer(); reply(new Response(null, { status: 403 })); await tick();
+  assert.deepEqual(states, ['unavailable', 'granted', 'denied']);
+  assert.equal(pending.size, 0);
+  const stop = start();
+  runTimer(); stop();
+  assert.ok(signals.at(-1)!.aborted);
+  reply(new Response(null, { status: 401 })); await tick();
+  assert.equal(states.length, 3);
+  assert.equal(pending.size, 0);
+});
+
 test('ICE candidates arriving before and after the answer are sent without delaying the initial offer', async () => {
   let answer: (value: Response) => void = () => {};
   const f = fixture(() => new Promise(resolve => { answer = resolve; }));

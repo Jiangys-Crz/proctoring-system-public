@@ -2,11 +2,19 @@ import { AuthError } from './auth';
 import { RequestParseError } from './http';
 import { createRequestAdmission, isRequestAdmissionError } from './request-admission';
 
-const shared = globalThis as typeof globalThis & { relayAdmission?: ReturnType<typeof createRequestAdmission>; relaySignalAdmission?: ReturnType<typeof createRequestAdmission> };
+type Admission = ReturnType<typeof createRequestAdmission>;
+const shared = globalThis as typeof globalThis & {
+  relayAdmission?: Admission;
+  relaySignalAdmission?: Admission;
+  relayControlAdmission?: Admission;
+};
 const acquire = shared.relayAdmission ??= createRequestAdmission(2, 24, 2000);
 // A signaling request waits for a MediaMTX auth callback. Never let these two
 // directions share slots, otherwise concurrent offers deadlock their callbacks.
 const acquireSignal = shared.relaySignalAdmission ??= createRequestAdmission(4, 16, 3000);
+// Existing peers need ICE, authorization checks and cleanup even while every
+// offer is waiting on the media server. Keep this traffic bounded separately.
+const acquireControl = shared.relayControlAdmission ??= createRequestAdmission(4, 16, 3000);
 export const relayHeaders = { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' };
 export function relayFailure(error: unknown) {
   const status = error instanceof AuthError ? error.status : error instanceof RequestParseError ? 400 : isRequestAdmissionError(error) ? 503 : 503;
@@ -20,4 +28,5 @@ async function admitted(request: Request, work: () => Promise<Response>, admissi
   finally { release?.(); }
 }
 export const admittedRelay = (request: Request, work: () => Promise<Response>) => admitted(request, work, acquire);
-export const admittedRelaySignal = (request: Request, work: () => Promise<Response>) => admitted(request, work, acquireSignal);
+export const admittedRelaySignal = (request: Request, work: () => Promise<Response>) =>
+  admitted(request, work, request.method === 'POST' ? acquireSignal : acquireControl);

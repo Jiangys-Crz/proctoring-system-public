@@ -236,6 +236,7 @@ model Exam {
   sessions           ClientSession[]
   alerts             Alert[]
   mediaSegments      MediaSegment[]
+  fullRecordingArchives FullRecordingArchive[]
   liveFrames         LiveFrame[]
   ojTickets          OJLoginTicket[]
   cheatingRecords    CheatingRecord[]
@@ -553,6 +554,7 @@ model Candidate {
   sessions             ClientSession[]
   alerts               Alert[]
   mediaSegments        MediaSegment[]
+  fullRecordingArchives FullRecordingArchive[]
   liveFrames           LiveFrame[]
   ojTickets            OJLoginTicket[]
   cheatingRecords      CheatingRecord[]
@@ -774,6 +776,28 @@ model Alert {
   @@index([sessionId, evidenceDeletedAt, createdAt])
 }
 
+model FullRecordingArchive {
+  id            String       @id
+  examId        String
+  candidateId   String
+  memberName    String?
+  channel       MediaChannel
+  windowStart   DateTime
+  windowEnd     DateTime
+  expiresAt     DateTime
+  objectPath    String       @unique @db.VarChar(512)
+  byteSize      BigInt
+  coverage      Json
+  sourceVersion String
+  updatedAt     DateTime     @updatedAt
+  exam          Exam         @relation(fields: [examId], references: [id], onDelete: Cascade)
+  candidate     Candidate    @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+
+  @@index([examId, candidateId, channel], map: "FullRecordingArchive_exam_candidate_idx")
+  @@index([candidateId])
+  @@index([expiresAt, id], map: "FullRecordingArchive_expiry_idx")
+}
+
 model MediaSegment {
   id          String         @id @default(cuid())
   examId      String
@@ -789,6 +813,7 @@ model MediaSegment {
   durationSeconds Float?
   reactionCache Boolean @default(false)
   fullRecording Boolean @default(false)
+  fullArchivedAt DateTime?
   incidentRecording Boolean @default(false)
   liveRecordingExpiresAt DateTime?
   clockOffsetMs Float?
@@ -808,6 +833,7 @@ model MediaSegment {
   @@index([examId, candidateId, deletedAt, channel, endedAt], map: "MediaSegment_candidate_overlap_idx")
   @@index([deletedAt, liveRecordingExpiresAt], map: "MediaSegment_live_expiration_idx")
   @@index([candidateId, fullRecording, deletedAt, startedAt], map: "MediaSegment_full_recording_idx")
+  @@index([fullArchivedAt, id], map: "MediaSegment_full_archived_idx")
   @@index([reactionCache, deletedAt, endedAt], map: "MediaSegment_reaction_cache_age_idx")
 }
 

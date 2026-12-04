@@ -8,107 +8,140 @@ import ts from 'typescript';
 import { ZipReader, Uint8ArrayReader, TextWriter } from '@zip.js/zip.js';
 import { prisma } from '../src/lib/db';
 import * as fullRecordings from '../src/lib/full-recordings';
+import { fullRecordingTrackId, type fullRecordingTracks } from '../src/lib/full-recording-archive';
 import * as storedZip from '../src/lib/stored-zip';
 import * as attachment from '../src/lib/attachment-admission';
 import * as admission from '../src/lib/request-admission';
-import * as storage from '../src/lib/storage';
 
 const routeCode = ts.transpileModule(readFileSync(new URL('../src/app/api/recordings/full/route.ts', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
+type Track = Awaited<ReturnType<typeof fullRecordingTracks>>[number];
 
-function routeFixture() {
+function routeFixture(tracks: Track[]) {
   class AuthError extends Error { constructor(message: string, public status: number) { super(message); } }
+  const proctorRooms = { some: { room: { examId: 'exam', proctors: { some: { userId: 'viewer' } } } } };
+  let lists = 0;
   const stubs: Record<string, unknown> = {
     '@/lib/auth': { AuthError, requireUser: async (request: Request) => {
       if (!request.headers.has('test-signed-in')) throw new AuthError('login required', 401);
       return { id: 'viewer' };
     } },
     '@/lib/permissions': { getExamAccess: async (_user: unknown, examId: string) => ({ accessible: examId === 'exam', manageable: false }),
-      candidateRoomScope: () => ({ examId: 'exam', rooms: { some: { room: { examId: 'exam', proctors: { some: { userId: 'viewer' } } } } } }) },
+      candidateRoomScope: () => ({ rooms: proctorRooms }), monitorRoomScope: () => ({ examId: 'exam' }) },
     '@/lib/http': { ok: (data: unknown, init?: ResponseInit) => Response.json({ data }, init), fail: (message: string, status: number) => Response.json({ message }, { status }) },
+    '@/lib/full-recording-archive': { fullRecordingTracks: async (examId: string, where: { examId: string; id?: string; rooms: unknown; AND?: unknown[] }) => {
+      lists++;
+      assert.equal(examId, 'exam'); assert.equal(where.examId, 'exam'); assert.deepEqual(where.rooms, proctorRooms);
+      if (where.AND) assert.deepEqual(where.AND, [{ rooms: { some: { roomId: 'room', room: { examId: 'exam' } } } }]);
+      return tracks.filter(track => !where.id || track.candidateId === where.id);
+    } },
     '@/lib/full-recordings': fullRecordings, '@/lib/stored-zip': storedZip, '@/lib/attachment-admission': attachment, '@/lib/request-admission': admission,
-    '@/lib/storage': storage,
   };
   const exports: { GET?: (request: Request) => Promise<Response> } = {};
   new Function('require', 'exports', routeCode)((name: string) => { assert.ok(name in stubs, name); return stubs[name]; }, exports);
-  return (query: string, signedIn = true) => exports.GET!(new Request(`http://localhost/api/recordings/full?${query}`, { headers: signedIn ? { 'test-signed-in': '1' } : {} }));
+  function get(query: string, headers: HeadersInit = { 'test-signed-in': '1' }, method = 'GET') {
+    return exports.GET!(new Request('http://localhost/api/recordings/full?examId=exam&' + query, { headers, method }));
+  }
+  return { get, lists: () => lists, proctorRooms };
 }
 
-test('full recording archive stays authenticated and scoped, stores original bytes and lists offline gaps', async () => {
-  const get = routeFixture();
+test('only completed full tracks are downloadable, with scoped Range MP4 and one original file per track in ZIP', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'proctor-full-recording-test.'));
-  const before = { settings: prisma.systemSetting.findUnique, records: prisma.mediaSegment.findMany, file: prisma.mediaSegment.findFirst, count: prisma.mediaSegment.count };
-  const savedSessionSecret = process.env.SESSION_SECRET;
-  process.env.SESSION_SECRET = 'full-recording-synthetic-test-secret';
-  const beganAt = new Date('2026-11-30T01:00:00Z');
-  const date = (seconds: number) => new Date(+beganAt + seconds * 1000);
-  const expires = new Date(Date.now() + 60_000);
-  const rows = [0, 2].map((offset, index) => ({
-    id: `stream_${String(index).repeat(64)}`, examId: 'exam', candidateId: 'candidate', sessionId: 'session', channel: 'DESKTOP_SCREEN',
-    objectPath: `exam/candidate/stream_${String(index).repeat(64)}.mp4`, byteSize: 5,
-    startedAt: date(offset), endedAt: date(offset + 1), liveRecordingExpiresAt: expires,
-    candidate: { examNumber: '001', name: '../考生', teamName: null }, session: { startedAt: beganAt, endedAt: date(3), memberName: null },
-  }));
-  let reads = 0;
-  prisma.systemSetting.findUnique = (async () => ({ value: { provider: 'LOCAL', localUploadDir: root } })) as never;
-  const allowedRows = ({ where }: { where: Record<string, unknown> }) => {
-    reads++;
+  const original = { sessions: prisma.clientSession.findMany, archive: prisma.fullRecordingArchive.findFirst, settings: prisma.systemSetting.findUnique, sources: prisma.mediaSegment.findMany, file: prisma.mediaSegment.findFirst };
+  const began = new Date(), ended = new Date(+began + 30_000);
+  const tracks: Track[] = ['DESKTOP_SCREEN', 'MOBILE_CAMERA'].map(channel => {
+    const id = fullRecordingTrackId('exam', 'candidate', channel, { memberStudentId: 'one' });
+    return { id, examId: 'exam', candidateId: 'candidate', memberName: '成员', channel, ready: true, windowStart: began, windowEnd: ended,
+      examNumber: '001', candidateName: '../考生', byteSize: 5, objectPath: 'exam/candidate/' + id + '.mp4', expiresAt: new Date(+ended + 86_400_000) };
+  });
+  const { get, lists, proctorRooms } = routeFixture(tracks);
+  const legacy = 'stream_' + '0'.repeat(64);
+  let previews = 0;
+  prisma.fullRecordingArchive.findFirst = (async ({ where }: { where: any }) => {
     assert.equal(where.examId, 'exam');
-    assert.equal(where.fullRecording, true);
-    assert.equal(where.deletedAt, null);
-    assert.ok((where.liveRecordingExpiresAt as { gt: Date }).gt instanceof Date);
-    assert.deepEqual(where.candidate, { examId: 'exam', id: 'candidate',
-      rooms: { some: { room: { examId: 'exam', proctors: { some: { userId: 'viewer' } } } } } });
-    const id = where.id as { startsWith: string; equals?: string };
-    assert.equal(id.startsWith, 'stream_');
-    return rows.filter(row => row.id.startsWith(id.startsWith) && (!id.equals || row.id === id.equals));
-  };
-  prisma.mediaSegment.findMany = (async (query: Parameters<typeof allowedRows>[0]) => allowedRows(query)) as never;
-  prisma.mediaSegment.findFirst = (async (query: Parameters<typeof allowedRows>[0] & { select: unknown }) => {
-    assert.deepEqual(query.select, { objectPath: true });
-    return allowedRows(query)[0] ?? null;
+    assert.deepEqual(where.candidate.rooms, proctorRooms); assert.equal(where.exam.recordingsDeletedAt, null);
+    assert.ok(where.expiresAt.gt instanceof Date);
+    return tracks.find(track => track.id === where.id && track.candidateId === where.candidate.id && track.objectPath) || null;
   }) as never;
-  prisma.mediaSegment.count = (async (query: Parameters<typeof allowedRows>[0]) => allowedRows(query).length) as never;
+  prisma.systemSetting.findUnique = (async () => ({ value: { provider: 'LOCAL', localUploadDir: root } })) as never;
+  const sessions = ['one', 'two', 'one'].map((memberStudentId, index) => ({ id: 'session-' + index, memberStudentId }));
+  prisma.clientSession.findMany = (async ({ where }: { where: any }) => {
+    assert.deepEqual(where.candidate.rooms, proctorRooms);
+    assert.equal(where.candidateId, 'candidate');
+    return sessions;
+  }) as never;
+  prisma.mediaSegment.findMany = (async ({ where }: { where: any }) => {
+    previews++;
+    assert.deepEqual(where.candidate, { examId: 'exam', id: 'candidate', rooms: proctorRooms });
+    assert.equal(where.candidateId, 'candidate'); assert.equal(where.channel, tracks[0].channel);
+    assert.ok(where.liveRecordingExpiresAt.gt instanceof Date); assert.equal(where.deletedAt, null); assert.equal(where.fullRecording, true);
+    assert.deepEqual(where.OR, [{ sessionId: { in: ['session-0', 'session-2'] } }]);
+    return [0, 2].map(index => ({ id: 'segment-' + index, startedAt: began, endedAt: ended }));
+  }) as never;
+  prisma.mediaSegment.findFirst = (async ({ where }: { where: any }) => {
+    assert.deepEqual(where.candidate, { examId: 'exam', id: 'candidate', rooms: proctorRooms });
+    assert.deepEqual(where.OR, [{ fullRecording: true }, { fullArchivedAt: { not: null } }]);
+    return where.id.equals === legacy ? { examId: 'exam', candidateId: 'candidate', objectPath: 'exam/candidate/' + legacy + '.mp4', byteSize: 5 } : null;
+  }) as never;
   try {
-    assert.equal((await get('examId=exam&download=1', false)).status, 401);
-    assert.equal((await get('examId=other&download=1')).status, 403);
-    assert.equal(reads, 0);
     await mkdir(path.join(root, 'exam/candidate'), { recursive: true });
-    for (const row of rows) await writeFile(path.join(root, row.objectPath), 'video');
-    const playback = await get('examId=exam&candidateId=candidate');
-    assert.equal(playback.status, 200);
-    const { data: tracks } = await playback.json();
-    const segmentLink = `/api/recordings/full?examId=exam&candidateId=candidate&segmentId=${rows[0].id}`;
-    assert.equal(tracks[0].segments[0].objectPath, segmentLink);
-    const redirect = await get(`examId=exam&candidateId=candidate&segmentId=${rows[0].id}`);
-    assert.equal(redirect.status, 302);
-    assert.match(redirect.headers.get('location') || '', /^\/api\/uploads\/file\/exam\/candidate\/stream_0+\.mp4\?exp=/);
-    assert.equal((await get('examId=exam&candidateId=candidate&segmentId=not-found')).status, 404);
-    assert.deepEqual(await (await get('examId=exam&candidateId=candidate&download=check')).json(), { data: { segmentCount: 2 } });
-    const response = await get('examId=exam&candidateId=candidate&download=1');
-    assert.equal(response.status, 200);
-    assert.match(response.headers.get('content-disposition') || '', /attachment.*recordings-.*\.zip/);
-    const reader = new ZipReader(new Uint8ArrayReader(new Uint8Array(await response.arrayBuffer())));
-    try {
-      const entries = await reader.getEntries();
-      assert.equal(entries.length, 3);
-      assert.equal(entries[0].filename, '录像时间线.json');
-      assert.ok(!entries[0].directory);
-      const manifest = JSON.parse(await entries[0].getData(new TextWriter()));
-      assert.deepEqual(manifest[0].timeline[1], { file: null, start: date(1).toISOString(), end: date(2).toISOString(), note: '无录制画面' });
-      for (const entry of entries.slice(1)) {
-        assert.equal(entry.filename.split('/').includes('..'), false);
-        assert.ok(!entry.directory);
-        assert.equal(await entry.getData(new TextWriter()), 'video');
-      }
-    } finally { await reader.close(); }
+    for (const track of tracks) await writeFile(path.join(root, track.objectPath!), 'media');
+    await writeFile(path.join(root, 'exam/candidate/' + legacy + '.mp4'), 'older');
+    const scope = 'candidateId=candidate';
+    const first = scope + '&trackId=' + tracks[0].id;
+    assert.equal((await get(scope, {})).status, 401);
+    assert.equal(lists(), 0);
+    assert.equal((await get('candidateId=outside&trackId=' + tracks[0].id)).status, 404);
+    const catalog = (await (await get(scope)).json()).data;
+    assert.equal(catalog.length, 2);
+    assert.ok(catalog.every((track: Track) => track.ready));
+    assert.ok(!JSON.stringify(catalog).includes('exam/candidate/'));
+    assert.equal(previews, 0);
+    const priorLists = lists();
+    const range = await get(first, { 'test-signed-in': '1', range: 'bytes=1-3' });
+    assert.equal(range.status, 206); assert.equal(range.headers.get('content-range'), 'bytes 1-3/5'); assert.equal(await range.text(), 'edi');
+    assert.equal((await get(first, { 'test-signed-in': '1', range: 'bytes=6-' })).status, 416);
+    assert.equal((await get(first, { 'test-signed-in': '1' }, 'HEAD')).headers.get('content-length'), '5');
+    assert.equal(lists(), priorLists, 'seeking an archive never groups temporary recordings');
+    const single = await get(first + '&download=1');
+    assert.equal(single.headers.get('content-type'), 'video/mp4'); assert.match(single.headers.get('content-disposition')!, /attachment.*\.mp4/); assert.equal(await single.text(), 'media');
+    const legacyRead = await get(scope + '&segmentId=' + legacy);
+    assert.equal(legacyRead.status, 200); assert.equal(await legacyRead.text(), 'older');
+    assert.equal((await get(scope + '&segmentId=not-found')).status, 404);
+    tracks[0].ready = false;
+    assert.equal(await (await get(first)).text(), 'media', 'late footage keeps the previous archive playable');
+    assert.ok((await (await get(scope)).json()).data.find((row: Track) => row.id === tracks[0].id).videoUrl);
+    assert.equal((await get(first + '&download=1')).status, 409);
+    assert.equal((await get(scope + '&download=check')).status, 409);
+    assert.equal((await get('roomId=room&download=1')).status, 409);
+    const preview = (await (await get(first + '&preview=1')).json()).data;
+    assert.deepEqual(preview.segments.map((row: { id: string }) => row.id), ['segment-0', 'segment-2']);
+    assert.equal(previews, 1);
+    tracks[0].ready = true;
+    for (const selection of [scope, 'roomId=room']) {
+      const response = await get(selection + '&download=1');
+      assert.equal(response.headers.get('content-type'), 'application/zip');
+      const reader = new ZipReader(new Uint8ArrayReader(new Uint8Array(await response.arrayBuffer())));
+      try {
+        const entries = await reader.getEntries();
+        assert.equal(entries.length, 2); assert.equal(new Set(entries.map(row => row.filename)).size, 2);
+        for (const entry of entries) {
+          assert.ok(!entry.directory); assert.match(entry.filename, /\.mp4$/); assert.ok(!entry.filename.split('/').includes('..'));
+          assert.equal(await entry.getData(new TextWriter()), 'media');
+        }
+      } finally { await reader.close(); }
+    }
+    tracks.pop();
+    assert.deepEqual((await (await get(scope + '&download=check')).json()).data, { format: 'mp4', trackCount: 1 });
+    assert.equal(await (await get(scope + '&download=1')).text(), 'media');
+    tracks[0].objectPath = 'exam/outside/' + tracks[0].id + '.mp4';
+    assert.equal((await get(first)).status, 500);
   } finally {
-    prisma.systemSetting.findUnique = before.settings;
-    prisma.mediaSegment.findMany = before.records; prisma.mediaSegment.findFirst = before.file;
-    prisma.mediaSegment.count = before.count;
-    if (savedSessionSecret === undefined) delete process.env.SESSION_SECRET;
-    else process.env.SESSION_SECRET = savedSessionSecret;
+    prisma.clientSession.findMany = original.sessions;
+    prisma.fullRecordingArchive.findFirst = original.archive;
+    prisma.systemSetting.findUnique = original.settings;
+    prisma.mediaSegment.findMany = original.sources; prisma.mediaSegment.findFirst = original.file;
     await rm(root, { recursive: true, force: true });
   }
 });

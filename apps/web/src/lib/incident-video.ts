@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, open, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, open, rm } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { nodeReadableBody } from './node-readable-body';
 import { findIncidentFile, saveIncidentFile, type IncidentFile } from './incident-video-cache';
@@ -12,7 +12,6 @@ import { byteRange, rangeRequest } from './s3-media-response';
 import type { evidenceWindow } from './evidence-window';
 
 type Timeline = ReturnType<typeof evidenceWindow>;
-type Movie = { body: Blob; partial: boolean; retry: boolean };
 const acquire = createRequestAdmission(2, 8, 10_000);
 const pending = new Map<string, Promise<IncidentFile | null>>();
 
@@ -21,7 +20,7 @@ export function incidentMovieKey(alertId: string, window: Timeline) {
     window.segments.map(s => [s.id, s.channel, s.objectPath, s.startedAt, s.endedAt, s.estimated])])).digest('hex');
 }
 
-export async function renderIncidentMovie(window: Timeline, load = materializeReactionObject): Promise<Movie | null> {
+export async function renderIncidentMovie(id: string, expiresAt: number, key: string, window: Timeline, load = materializeReactionObject): Promise<IncidentFile | null> {
   if (!window.segments.length) return null;
   const directory = await mkdtemp(path.join(os.tmpdir(), 'proctor-incident-'));
   try {
@@ -48,9 +47,9 @@ export async function renderIncidentMovie(window: Timeline, load = materializeRe
     const render = await renderReactionTimeline(report, (+window.windowEnd - +window.windowStart) / 1000,
       async id => inputs.get(id)!, directory, 'incident');
     if (!render) return null;
-    return { body: new Blob([new Uint8Array(await readFile(render.output))], { type: 'video/mp4' }),
+    return await saveIncidentFile(id, expiresAt, key, { filename: render.output,
       partial: !window.complete || !report.complete || measured.length < window.segments.length,
-      retry: measured.length < window.segments.length || report.issues.some(issue => issue.startsWith('SOURCE_UNAVAILABLE') || issue.startsWith('AUDIO_SOURCE_UNAVAILABLE')) };
+      retry: measured.length < window.segments.length || report.issues.some(issue => issue.startsWith('SOURCE_UNAVAILABLE') || issue.startsWith('AUDIO_SOURCE_UNAVAILABLE')) });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -66,8 +65,7 @@ export async function incidentMovie(id: string, expiresAt: number, key: string, 
     try {
       const existing = await findIncidentFile(id, expiresAt, key);
       if (existing) return existing;
-      const movie = await renderIncidentMovie(window);
-      return movie ? saveIncidentFile(id, expiresAt, key, movie) : null;
+      return await renderIncidentMovie(id, expiresAt, key, window);
     } finally { release(); }
   })().finally(() => pending.delete(key));
   pending.set(key, work);

@@ -42,8 +42,15 @@ export async function probeReactionVideo(filename:string) {
   return {duration,width:video.width,height:video.height,codec:video.codec_name};
 }
 export async function probeReactionFrameTiming(filename: string, from: number, duration: number) {
-  const result = JSON.parse(await runMedia(process.env.FFPROBE_PATH || 'ffprobe', ['-v', 'error', '-threads', '1', '-select_streams', 'v:0', '-show_frames', '-show_entries', 'frame=best_effort_timestamp_time,pkt_duration_time', '-of', 'json', filename], 30000)) as { frames?: DecodedFrameTime[] };
-  return auditReactionFrameTiming(result.frames || [], from, duration);
+  let frames: DecodedFrameTime[] = [];
+  try {
+    const result = JSON.parse(await runMedia(process.env.FFPROBE_PATH || 'ffprobe', ['-v', 'error', '-threads', '1', '-select_streams', 'v:0', '-show_frames', '-show_entries', 'frame=best_effort_timestamp_time,pkt_duration_time', '-of', 'json', filename], 30000));
+    if (Array.isArray(result.frames)) frames = result.frames;
+  } catch {
+    // The cadence audit can time out even when FFmpeg can decode the clip.
+    // Keep the source available to the renderer and report timing as unverified.
+  }
+  return auditReactionFrameTiming(frames, from, duration);
 }
 export async function materializeReactionObject(key:string,destination:string) {
   if(!key || key.includes('\\') || key.split('/').some(p=>!p || p==='..' || p==='.') || key.includes(':')) throw new Error('INVALID_STORAGE_KEY');

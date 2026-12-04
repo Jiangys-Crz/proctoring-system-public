@@ -5,23 +5,47 @@ export const activeReactionStates = ['PENDING', 'TAIL', 'CAPTURING'];
 export type CcsEvent = { id?: string | null; type: string; op?: string; token?: string; data?: Record<string, unknown> | null };
 export const eventHash = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 
+/** Limit time to response headers without imposing a lifetime on a live feed. */
+export async function fetchReactionFeed(url: string, options: RequestInit & { signal: AbortSignal }, connectMs = 30_000) {
+  const connecting = new AbortController();
+  const signal = AbortSignal.any([options.signal, connecting.signal]);
+  const timeout = setTimeout(() => connecting.abort(new Error('CCS feed connection timed out')), connectMs);
+  try { return await fetch(url, { ...options, signal }); }
+  finally { clearTimeout(timeout); }
+}
+
 /** A streaming decoder must retain both split UTF-8 characters and partial lines. */
-export async function* readNdjson(body: ReadableStream<Uint8Array>): AsyncGenerator<CcsEvent> {
+export async function* readNdjson(body: ReadableStream<Uint8Array>, signal?: AbortSignal, idleMs?: number): AsyncGenerator<CcsEvent> {
   const reader = body.getReader(); const decoder = new TextDecoder(); let pending = '';
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener('abort', cancel, { once: true });
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      // Measure the wait for the next chunk (including blank heartbeats),
+      // never time spent persisting an event or processing buffered lines.
+      let expired = false;
+      const timer = idleMs === undefined ? undefined : setTimeout(() => { expired = true; cancel(); }, idleMs);
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try { chunk = await reader.read(); } finally { clearTimeout(timer); }
+      signal?.throwIfAborted();
+      if (expired) throw new Error('CCS feed read timed out');
+      const { done, value } = chunk;
       pending += decoder.decode(value, { stream: !done });
       if (pending.length > 8 * 1024 * 1024) throw new Error('CCS line exceeds limit');
       let end;
       while ((end = pending.indexOf('\n')) !== -1) {
+        signal?.throwIfAborted();
         const line = pending.slice(0, end).trim(); pending = pending.slice(end + 1);
         if (line) yield JSON.parse(line) as CcsEvent;
       }
       if (done) break;
     }
     if (pending.trim()) yield JSON.parse(pending) as CcsEvent;
-  } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    await reader.cancel().catch(() => {}); reader.releaseLock();
+  }
 }
 
 export function finalVerdict(data: Record<string, unknown>) {

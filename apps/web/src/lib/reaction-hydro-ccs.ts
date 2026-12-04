@@ -1,6 +1,6 @@
 import type { Exam, Prisma, ReactionConfig } from '@prisma/client';
 import { prisma } from './db';
-import { eventHash, readNdjson, type CcsEvent } from './reaction-domain';
+import { eventHash, fetchReactionFeed, readNdjson, type CcsEvent } from './reaction-domain';
 import { acceptReactionEvent } from './reaction-events';
 import { sameReactionSource } from './reaction-source';
 import { hydroCcsConnection } from './reaction-hydro-credentials';
@@ -44,9 +44,9 @@ export async function consumeHydroCcsFeed(exam: ConfiguredExam, signal: AbortSig
   const payload = cursor?.payload as { token?: string; source?: string } | null;
   const token = payload?.source === source ? payload.token : null;
   const query = new URLSearchParams({ stream: 'true', ...(token ? { since_token: token } : {}) });
-  const request = () => fetch(`${base}/api/ccs/contests/${contestId}/event-feed?${query}`, {
+  const request = () => fetchReactionFeed(`${base}/api/ccs/contests/${contestId}/event-feed?${query}`, {
     headers: { accept: 'application/x-ndjson', 'x-ccs-api-key': apiKey }, cache: 'no-store', redirect: 'error', credentials: 'omit',
-    signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+    signal,
   });
   let response = await request();
   if (response.status === 400 && token) {
@@ -59,7 +59,7 @@ export async function consumeHydroCcsFeed(exam: ConfiguredExam, signal: AbortSig
   if (!response.ok || !response.body) { await response.body?.cancel(); throw new Error(`HYDRO_HTTP_${response.status}`); }
   if (!response.headers.get('content-type')?.includes('application/x-ndjson')) { await response.body.cancel(); throw new Error('HYDRO_CCS_INVALID_EVENT'); }
   try { await connected(); } catch (error) { await response.body.cancel(); throw error; }
-  for await (const event of readNdjson(response.body)) {
+  for await (const event of readNdjson(response.body, signal, 120_000)) {
     signal.throwIfAborted();
     const normalized = normalizeHydroCcsEvent(event, exam.platformContestId);
     if (event.type === 'teams') {

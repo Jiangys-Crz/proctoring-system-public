@@ -2099,7 +2099,7 @@ export function ExamDetailClient({
 
       {notificationsOpen && !pendingLock && !usbHandling ? <MonitorAlertPanel
         key={examId} sidebar={tab === 'monitor'} examId={examId}
-        examName={state.exam.name} onAcknowledged={load} focusCandidate={focusMonitorCandidate} onClose={() => setNotificationsOpen(false)}
+        examName={state.exam.name} focusCandidate={focusMonitorCandidate} onClose={() => setNotificationsOpen(false)}
       /> : null}
 
       {tab === 'settings' && canManage ? (

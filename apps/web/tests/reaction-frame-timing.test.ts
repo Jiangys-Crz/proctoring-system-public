@@ -121,3 +121,35 @@ test('captured clips and a missing interval join on one frame clock with aligned
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('unavailable frame timing leaves decodable source footage in a partial Reaction', async () => {
+  const { probeReactionFrameTiming, renderReactionTimeline, runMedia } = await import('../src/lib/reaction-media');
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'reaction-timing-fallback-'));
+  const ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg';
+  try {
+    const source = path.join(directory, 'source.mp4');
+    await runMedia(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=64x64:r=25:d=1', '-c:v', 'libx264', source]);
+    const originalProbe = process.env.FFPROBE_PATH;
+    let timing;
+    try {
+      process.env.FFPROBE_PATH = path.join(directory, 'unavailable-ffprobe');
+      timing = await probeReactionFrameTiming(source, 0, 1);
+    } finally {
+      if (originalProbe === undefined) delete process.env.FFPROBE_PATH;
+      else process.env.FFPROBE_PATH = originalProbe;
+    }
+    assert.equal(timing.complete, false);
+    assert.equal(timing.issue, 'FRAME_TIMING_UNVERIFIED');
+    const report = { complete: timing.complete, issues: [timing.issue], gaps: [], slices: [
+      { id: 'source', from: 0, duration: 1, timelineStart: 0 },
+    ] };
+    const rendered = await renderReactionTimeline(report, 1, async () => source, directory, 'partial');
+    assert.ok(rendered);
+    const pixel = spawnSync(ffmpeg, ['-v', 'error', '-ss', '0.5', '-i', rendered.output, '-frames:v', '1',
+      '-vf', 'scale=1:1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-']);
+    assert.equal(pixel.status, 0);
+    assert.ok(pixel.stdout[0] > 128 && pixel.stdout[1] < 32 && pixel.stdout[2] < 32);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

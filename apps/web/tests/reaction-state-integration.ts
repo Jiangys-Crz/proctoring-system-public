@@ -41,7 +41,7 @@ async function main() {
   const exam = await prisma.exam.create({ data: {
     examCode: String(randomInt(1_000_000_000, 10_000_000_000)), name: `Reaction module fixture ${fixtureId}`,
     startAt: at(-3600), latestStartAt: at(3600), endAt: at(7200), durationMinutes: 180,
-    platform: 'NOVAJUDGE', platformBaseUrl: 'http://127.0.0.1:3001', platformContestId: `module-${fixtureId}`,
+    platform: 'NOVAJUDGE', platformBaseUrl: 'http://127.0.0.1:3001', platformContestId: String(randomInt(1, 1_000_000_000)),
     contestType: 'TEAM', teamAccountMode: 'TEAM_ACCOUNT', contestRule: 'ACM', rules: 'Database MODULE test only; no live media or contest.',
     saveFullRecording: false, saveIncidentRecording: false, reactionEnabled: true,
     reactionConfig: { create: { initializedAt: at(-300), bufferSeconds: 60, beforeSeconds: 3, afterSeconds: 10, maxPendingSeconds: 1800,

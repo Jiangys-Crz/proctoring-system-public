@@ -6,7 +6,7 @@ import { options } from '@/lib/http';
 import path from 'node:path';
 import { open, realpath } from 'node:fs/promises';
 import { getStorageSettings } from '@/lib/settings';
-import { isLiveRecordingObjectPath, isLocalRecordingStagingPath, verifySignedLocalObjectUrl } from '@/lib/storage';
+import { isFullRecordingArchivePath, isLiveRecordingObjectPath, isLocalRecordingStagingPath, verifySignedLocalObjectUrl } from '@/lib/storage';
 import { s3MediaResponse, storageStatus } from '@/lib/s3-media-response';
 import { nodeReadableBody } from '@/lib/node-readable-body';
 import { createRequestAdmission, isRequestAdmissionError } from '@/lib/request-admission';
@@ -57,7 +57,9 @@ function deletionPending(objectKey: string) {
   // Coalesce parallel seeks for one key without keeping stale negative results.
   const deleted = isLiveRecordingObjectPath(objectKey)
     ? prisma.mediaSegment.findFirst({ where: { objectPath: objectKey, deletedAt: null, liveRecordingExpiresAt: { gt: new Date() } }, select: { id: true } }).then(record => !record)
-    : legacyDeletionPending(objectKey, hash);
+    : isFullRecordingArchivePath(objectKey)
+      ? prisma.fullRecordingArchive.findUnique({ where: { objectPath: objectKey, expiresAt: { gt: new Date() } }, select: { id: true } }).then(record => !record)
+      : legacyDeletionPending(objectKey, hash);
   const read = deleted.finally(() => deletionReads.delete(hash));
   deletionReads.set(hash, read);
   return read;

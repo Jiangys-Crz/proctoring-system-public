@@ -18,6 +18,8 @@ export async function register() {
     startFileDeletionWorker();
     const { startLiveRecordingWorker } = await import('./lib/live-recording-worker');
     startLiveRecordingWorker();
+    const { startFullRecordingWorker } = await import('./lib/full-recording-archive');
+    startFullRecordingWorker();
     const { startDeferredJudgeWorker } = await import('./lib/deferred-judge');
     const { startSessionHealthWorker } = await import('./lib/session-health');
     startDeferredJudgeWorker();

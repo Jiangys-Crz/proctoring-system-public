@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { AuthError } from './auth';
 import { prisma } from './db';
 import { admittedRelaySignal, relayHeaders } from './live-relay-http';
-import { readRelayPaths } from './live-relay-media';
+import { isRelayStreamOnline } from './live-relay-media';
 import { browserIceAnswer } from './browser-ice';
 import { authorizeRelayTicket, relayStreamForKey } from './live-relay';
 import { closeRelayConnection, relayConnectionAllowed, reserveRelayConnection, type RelayOwner } from './live-relay-connections';
@@ -55,7 +55,20 @@ function resourceSecret(location: string, base: string, path: string) {
 }
 function playerPage() {
   const nonce = randomBytes(18).toString('base64');
-  const html = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Live Stream</title><style nonce="${nonce}">html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;color:#fff}video{display:block;width:100%;height:100%;object-fit:contain}#status{position:fixed;bottom:48px;left:0;right:0;text-align:center;font:16px sans-serif}</style><video autoplay muted controls playsinline></video><div id="status">Connecting to the live stream…</div><script type="module" nonce="${nonce}">import{createRelayWebRtcReader}from'/live-relay-webrtc.js';const video=document.querySelector('video'),status=document.getElementById('status');const reader=createRelayWebRtcReader({url:location.pathname+location.search,video,onStatus:text=>{status.textContent=text;status.hidden=!text;}});const checkUrl=new URL(location.href);checkUrl.searchParams.set('check','1');const timer=setInterval(()=>fetch(checkUrl,{cache:'no-store'}).then(r=>{if([401,403].includes(r.status)){clearInterval(timer);reader.close();status.hidden=false;status.textContent='Playback authorization expired';}}).catch(()=>{}),10000);addEventListener('pagehide',()=>{clearInterval(timer);reader.close();});</script></html>`;
+  const html = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Live Stream</title><style nonce="${nonce}">html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;color:#fff}video{display:block;width:100%;height:100%;object-fit:contain}#status{position:fixed;bottom:48px;left:0;right:0;text-align:center;font:16px sans-serif}</style><video autoplay muted controls playsinline></video><div id="status">Connecting to the live stream…</div><script type="module" nonce="${nonce}">
+    import { createRelayWebRtcReader } from '/live-relay-webrtc.js';
+    import { watchPlaybackAccess } from '/live-playback-access.js';
+    const video = document.querySelector('video'), status = document.getElementById('status');
+    const reader = createRelayWebRtcReader({ url: location.pathname + location.search, video, onStatus: text => { status.textContent = text; status.hidden = !text; } });
+    const stopChecking = watchPlaybackAccess(10000, access => {
+      if (access === 'denied') {
+        reader.close();
+        status.hidden = false;
+        status.textContent = 'Playback authorization expired';
+      }
+    });
+    addEventListener('pagehide', () => { stopChecking(); reader.close(); }, { once: true });
+</script></html>`;
   return new Response(html, { headers: { ...headers, 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': `default-src 'none'; script-src 'self' 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; media-src blob:; base-uri 'none'; form-action 'none'` } });
 }
 export function relayWebRtcOptions() { return new Response(null, { status: 204, headers: { ...headers, 'Accept-Post': 'application/sdp' } }); }
@@ -82,10 +95,7 @@ export async function serveRelayWebRtc(request: Request, id: string, mode: 'publ
       if (!request.headers.get('content-type')?.toLowerCase().startsWith('application/sdp')) throw new AuthError('协商需要 application/sdp', 415);
       const body = await boundedSdp(request.body, request.signal);
       if (!body.trim().startsWith('v=0')) throw new AuthError('SDP offer 无效', 400);
-      if (mode === 'read') {
-        const paths = await readRelayPaths();
-        if (!paths.some(p => p.name === `relay/${id}` && (p.available ?? p.ready ?? p.online))) throw new AuthError('尚未收到此直播的音视频，请先启动推流', 404);
-      }
+      if (mode === 'read' && !await isRelayStreamOnline(id)) throw new AuthError('尚未收到此直播的音视频，请先启动推流', 404);
       const row = await reserveRelayConnection(id, mode, owner);
       try {
         const signal = AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]);
@@ -103,6 +113,7 @@ export async function serveRelayWebRtc(request: Request, id: string, mode: 'publ
         if (!fresh || !relayUuid.test(mediaId) || reportedId && reportedId !== mediaId || !await relayConnectionAllowed(fresh) || request.signal.aborted) throw new AuthError('直播授权已失效', 401);
         const updated = await prisma.liveRelayWebRtcConnection.updateMany({ where: { id: row.id, mediaId, expiresAt: { gt: new Date() } }, data: { resourceSecret: secret, expiresAt: owner.expiresAt } });
         if (!updated.count) throw new AuthError('直播连接已回收', 409);
+        if (request.signal.aborted) throw new AuthError('直播请求已取消', 408);
         url.searchParams.set('resource', row.id);
         const responseHeaders = new Headers({ 'Content-Type': 'application/sdp', Location: url.pathname + url.search, ETag: '*' });
         const link = upstream.headers.get('link');

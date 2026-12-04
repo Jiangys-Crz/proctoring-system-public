@@ -1,11 +1,37 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createEvidenceLookup, evidenceWindow, type EvidenceAlert, type EvidenceSegment } from '../src/lib/evidence-window';
+import { createEvidenceLookup, evidenceWindow, EVIDENCE_WINDOW_MS, type EvidenceAlert, type EvidenceSegment } from '../src/lib/evidence-window';
+import { evidenceForAlerts } from '../src/lib/alert-evidence';
+import { prisma } from '../src/lib/db';
 
 const base = new Date('2026-10-01T00:00:00Z').getTime();
 const channels = ['DESKTOP_SCREEN', 'DESKTOP_CAMERA', 'MOBILE_CAMERA'];
 const types = ['SCREEN_SWITCH', 'CAMERA_CAPTURE_LOST', 'SECOND_CAMERA_OFFLINE'];
 const date = (offset: number) => new Date(base + offset);
+
+test('playback-only monitor detail keeps the authorized clip URL and coverage without returning per-segment links', async () => {
+  const createdAt = new Date(Date.now() - 3_600_000);
+  const alert = { id: 'alert', sessionId: 'session', type: 'SCREEN_SWITCH', createdAt };
+  const segments = Array.from({ length: 10 }, (_, index) => ({
+    id: String(index), sessionId: 'session', channel: 'DESKTOP_SCREEN', objectPath: `https://example.invalid/clip-${index}.mp4`,
+    startedAt: new Date(+createdAt - EVIDENCE_WINDOW_MS + index * EVIDENCE_WINDOW_MS / 5),
+    endedAt: new Date(+createdAt - EVIDENCE_WINDOW_MS + (index + 1) * EVIDENCE_WINDOW_MS / 5)
+  }));
+  const original = prisma.mediaSegment.findMany;
+  try {
+    prisma.mediaSegment.findMany = (async () => segments) as unknown as typeof original;
+    const full = (await evidenceForAlerts([alert])).get(alert.id)!;
+    const playback = (await evidenceForAlerts([alert], 'playback')).get(alert.id)!;
+    assert.equal(full.segments.length, segments.length);
+    assert.equal(full.videoUrl, '/api/recordings/incidents/alert/video');
+    assert.equal(full.complete, true);
+    assert.deepEqual(playback, { ...full, segments: [] });
+    const pending = { ...alert, createdAt: new Date(), id: 'pending' };
+    const missing = (await evidenceForAlerts([pending], 'playback')).get(pending.id)!;
+    assert.equal(missing.pending, true);
+    assert.equal(missing.videoUrl, null);
+  } finally { prisma.mediaSegment.findMany = original; }
+});
 
 test('indexed evidence matches a full scan across randomized sessions, channels, duplicates and old clips', () => {
   let seed = 824963;

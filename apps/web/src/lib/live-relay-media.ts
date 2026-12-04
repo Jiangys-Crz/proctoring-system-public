@@ -1,19 +1,25 @@
 import { z } from 'zod';
 import { AuthError } from './auth';
-import { relayEnabled } from './live-relay-token';
+import { relayEnabled, relayIdPattern } from './live-relay-token';
 import { mediaApiToken } from './media-api-auth';
 
 const PathSchema = z.object({ name: z.string().max(128), ready: z.boolean().optional(), available: z.boolean().optional(), online: z.boolean().optional(), onlineTime: z.string().nullable().optional(), readyTime: z.string().nullable().optional(),
   source: z.object({ type: z.string(), id: z.string() }).nullable().optional(),
   tracks: z.array(z.unknown()).max(32).optional(), readers: z.array(z.object({ type: z.string(), id: z.string() })).max(256).optional(), bytesReceived: z.number().optional(), bytesSent: z.number().optional() });
 export type RelayMediaPath = z.infer<typeof PathSchema>;
+const PathStatus = PathSchema.pick({ name: true, online: true, ready: true, available: true });
+export function relayPathOnline(path: z.infer<typeof PathStatus>) {
+  // available can include a placeholder when the real source is offline.
+  return path.online ?? path.ready ?? path.available ?? false;
+}
+const pendingStatus = new Map<string, Promise<boolean>>();
 const SessionSchema = z.object({ id: z.string().uuid() });
 export type RelayMediaProtocol = 'webrtc' | 'rtmp' | 'rtmps';
 const endpoints = { webrtc: 'webrtcsessions', rtmp: 'rtmp/conns', rtmps: 'rtmps/conns' } as const;
 const maxPages = 64;
 const state = globalThis as typeof globalThis & { relayPaths?: { until: number; rows: RelayMediaPath[] }; relayPathsTask?: Promise<RelayMediaPath[]> };
 async function mediaRequest(path: string, method = 'GET') {
-  if (!/^\/v3\/(?:(?:paths|webrtcsessions|rtmps?\/conns)\/list\?page=\d+&itemsPerPage=100|(?:webrtcsessions|rtmps?\/conns)\/(?:get|kick)\/[a-f0-9-]{36})$/i.test(path)) throw new AuthError('直播管理请求无效', 400);
+  if (!/^\/v3\/(?:(?:paths|webrtcsessions|rtmps?\/conns)\/list\?page=\d+&itemsPerPage=100|(?:webrtcsessions|rtmps?\/conns)\/(?:get|kick)\/[a-f0-9-]{36}|paths\/get\/relay\/[a-z0-9_-]{1,64})$/i.test(path)) throw new AuthError('直播管理请求无效', 400);
   const base = new URL(process.env.MEDIA_API_INTERNAL_BASE || 'http://127.0.0.1:9997');
   if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.pathname !== '/') throw new AuthError('直播内部服务配置无效', 503);
   const response = await fetch(base.origin + path, { method, redirect: 'error', cache: 'no-store',
@@ -27,6 +33,22 @@ async function mediaRequest(path: string, method = 'GET') {
     if (size > 1024 * 1024) { await reader.cancel(); throw new AuthError('直播媒体服务响应过大', 502); } chunks.push(value); } }
   finally { reader.releaseLock(); }
   return JSON.parse(Buffer.concat(chunks, size).toString('utf8')) as unknown;
+}
+export async function isRelayStreamOnline(id: string) {
+  if (!relayIdPattern.test(id)) throw new AuthError('直播编号无效', 400);
+  if (!relayEnabled()) return false;
+  const inFlight = pendingStatus.get(id);
+  if (inFlight) return inFlight;
+  const path = `relay/${id}`;
+  const task = mediaRequest(`/v3/paths/get/${path}`).then(value => {
+    const result = PathStatus.parse(value);
+    return result.name === path && relayPathOnline(result);
+  }).catch((error: unknown) => {
+    if (error instanceof AuthError && error.status === 404) return false;
+    throw error;
+  }).finally(() => pendingStatus.delete(id));
+  pendingStatus.set(id, task);
+  return task;
 }
 export async function readRelayPaths(force = false) {
   if (!relayEnabled()) return [];

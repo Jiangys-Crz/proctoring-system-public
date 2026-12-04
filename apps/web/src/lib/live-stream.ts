@@ -9,6 +9,8 @@ import { fail, toErrorMessage } from './http';
 import { deleteLiveWebRtcResource, liveWebRtcResource } from './live-webrtc';
 import { browserIceAnswer } from './browser-ice';
 import { readContestLiveBody } from './contest-live-body';
+import { acquireLiveApiReadOffer } from './media-signaling-admission';
+import { isRequestAdmissionError } from './request-admission';
 
 export type LiveStreamParams = { examCode: string; examNumber: string; camera: string; stream?: string[] };
 const channels: Record<string, LiveChannel> = { '1': 'DESKTOP_SCREEN', '2': 'DESKTOP_CAMERA', '3': 'MOBILE_CAMERA' };
@@ -26,14 +28,35 @@ const headers = { 'cache-control': 'private, no-store', 'referrer-policy': 'no-r
   'access-control-allow-origin': '*', 'access-control-expose-headers': 'location,etag' };
 function playerPage() {
   const nonce = randomBytes(18).toString('base64');
-  const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>实时直播</title><style nonce="${nonce}">html,body{margin:0;width:100%;height:100%;background:#000;color:#fff}video{width:100%;height:100%;object-fit:contain}#status{position:fixed;bottom:16px;left:0;right:0;text-align:center;font:16px sans-serif}</style><video autoplay muted playsinline></video><div id="status">正在连接直播…</div><script type="module" nonce="${nonce}">import {playProctorWebRtcVideo} from '/live-webrtc.js';const video=document.querySelector('video'),status=document.getElementById('status');const text={connecting:'正在连接直播…',waiting:'等待实时画面…',playing:'',stalled:'等待实时画面…',retrying:'连接中断，正在重试…',unsupported:'当前浏览器无法播放 WebRTC'};const player=playProctorWebRtcVideo({url:location.pathname+location.search,video,audio:false,onStatus:value=>{status.textContent=text[value];status.hidden=value==='playing';}});const checkUrl=new URL(location.href);checkUrl.searchParams.set('check','1');const check=setInterval(()=>fetch(checkUrl).then(r=>{if(!r.ok){player.close();clearInterval(check);status.hidden=false;status.textContent='直播授权已失效';}}).catch(()=>{}),5000);addEventListener('pagehide',()=>{clearInterval(check);player.close();});</script></html>`;
+  const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>实时直播</title><style nonce="${nonce}">html,body{margin:0;width:100%;height:100%;background:#000;color:#fff}video{width:100%;height:100%;object-fit:contain}#status{position:fixed;bottom:16px;left:0;right:0;text-align:center;font:16px sans-serif}</style><video autoplay muted playsinline></video><div id="status">正在连接直播…</div><script type="module" nonce="${nonce}">
+    import { playProctorWebRtcVideo } from '/live-webrtc.js';
+    import { watchPlaybackAccess } from '/live-playback-access.js';
+    const video = document.querySelector('video'), status = document.getElementById('status');
+    const text = { connecting: '正在连接直播…', waiting: '等待实时画面…', playing: '', stalled: '等待实时画面…', retrying: '连接中断，正在重试…', unsupported: '当前浏览器无法播放 WebRTC' };
+    function show(message) { status.textContent = message; status.hidden = !message; }
+    const open = () => playProctorWebRtcVideo({ url: location.pathname + location.search, video, audio: false, onStatus: value => show(text[value]) });
+    let player = open();
+    const stopChecking = watchPlaybackAccess(5000, access => {
+      if (access === 'granted') {
+        show(text.connecting);
+        player = open();
+      } else {
+        player.close();
+        show(access === 'denied' ? '直播授权已失效' : '正在重新验证直播授权…');
+      }
+    });
+    addEventListener('pagehide', () => { stopChecking(); player.close(); }, { once: true });
+</script></html>`;
   return new Response(html, { headers: { ...headers, 'content-type': 'text/html; charset=utf-8', 'content-security-policy': `default-src 'none'; script-src 'self' 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; media-src blob:; base-uri 'none'; form-action 'none'` } });
 }
 export async function serveLiveStream(request: Request, params: LiveStreamParams) {
   let created: string | undefined;
   let createdTarget: { sessionId: string; channel: LiveChannel } | undefined;
+  let release: (() => void) | undefined;
   try {
-    const parsed = parseLiveStreamRequest(request, params), keyId = await authorizeLiveApiKey(parsed.key);
+    const parsed = parseLiveStreamRequest(request, params);
+    if (request.method === 'POST') release = await acquireLiveApiReadOffer(request.signal);
+    const keyId = await authorizeLiveApiKey(parsed.key);
     const session = await prisma.clientSession.findFirst({ where: { exam: { examCode: params.examCode }, candidate: { examNumber: params.examNumber, exam: { examCode: params.examCode } }, revokedAt: null,
       status: { in: ['APPROVED', 'IN_EXAM', 'LOCKED', 'OFFLINE'] } }, orderBy: { createdAt: 'desc' }, select: { id: true, examId: true, candidateId: true, startedAt: true, status: true, revokedAt: true } });
     if (!session || !await canPublishChannel(session, parsed.channel)) throw new AuthError('该机位暂无可用直播', 404);
@@ -60,6 +83,7 @@ export async function serveLiveStream(request: Request, params: LiveStreamParams
         if (!key?.enabled || !fresh || fresh.revokedAt || fresh.status === 'FINISHED') throw new AuthError('直播授权已失效', 401);
         await tx.liveWebRtcConnection.create({ data: { id: created!, keyId, sessionId: session.id, channel: parsed.channel } });
       });
+      if (request.signal.aborted) throw new AuthError('观看请求已取消', 408);
       const url = new URL(request.url); url.searchParams.set('resource', created);
       return new Response(answer, { status: 201, headers: { ...headers, 'content-type': 'application/sdp', location: url.pathname + url.search, etag: response.headers.get('etag') || '*' } });
     }
@@ -80,7 +104,9 @@ export async function serveLiveStream(request: Request, params: LiveStreamParams
     if (created && createdTarget) {
       try { await deleteLiveWebRtcResource(created, createdTarget.sessionId, createdTarget.channel); await prisma.liveWebRtcConnection.deleteMany({ where: { id: created } }); } catch {}
     }
+    if (isRequestAdmissionError(error)) return Response.json({ ok: false, message: '直播建连繁忙，请稍后重试' },
+      { status: 503, headers: { ...headers, 'Retry-After': '2' } });
     if (error instanceof AuthError) return fail(error.message, error.status);
     return fail(toErrorMessage(error), 502);
-  }
+  } finally { release?.(); }
 }

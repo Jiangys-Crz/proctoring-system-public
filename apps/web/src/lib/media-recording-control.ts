@@ -8,8 +8,12 @@ const recordPathPrefix = '/live-recordings/%path/';
 const recordFileTemplate = '/%Y-%m-%d_%H-%M-%S-%f';
 const pathPageSize = 250;
 const maxPages = 40;
-const pathConfig = z.object({ name: z.string(), record: z.boolean(), recordPath: z.string() });
+const pathConfig = z.object({ name: z.string(), record: z.boolean(), recordPath: z.string(), recordSegmentDuration: z.string().optional() });
 const livePath = z.object({ name: z.string(), ready: z.boolean() });
+const publisherPath = livePath.extend({
+  online: z.boolean().optional(), onlineTime: z.string().nullable().optional(), readyTime: z.string().nullable().optional(),
+});
+const mediaError = z.object({ status: z.literal('error'), error: z.string().min(1) });
 const pageShape = z.object({
   items: z.array(z.unknown()).max(pathPageSize).nullable(),
   pageCount: z.number().int().min(0).max(maxPages),
@@ -18,7 +22,7 @@ const pageShape = z.object({
 type Bit = '0' | '1';
 export type LiveRecordingMode = `${Bit}${Bit}${Bit}`;
 
-type RecordingConfig = { record: boolean; recordPath: string };
+type RecordingConfig = { record: boolean; recordPath: string; recordSegmentDuration?: string };
 
 export type LiveRecordingPath = {
   sessionId: string;
@@ -68,17 +72,41 @@ export function createMediaRecordingControl(options: { fetch: typeof fetch; base
     throw new Error(`媒体服务无法更新直播录像配置（HTTP ${response.status}）`);
   }
 
+  async function getLiveRecordingPublisher(sessionId: string, channel: LiveChannel): Promise<{ ready: boolean; since?: string | null }> {
+    const name = exactPath(sessionId, channel);
+    const response = await mediaRequest()(`paths/get/${name}`);
+    if (response.status === 404) {
+      // A proxy's generic 404 is not proof that a recording has closed.
+      mediaError.parse(await response.json());
+      return { ready: false };
+    }
+    if (!response.ok) await checkedStatus(response);
+    const item = publisherPath.parse(await response.json());
+    if (item.name !== name) throw new Error('媒体服务返回的直播路径无效');
+    return { ready: item.online || item.ready, since: item.online ? item.onlineTime : item.readyTime };
+  }
+
   return {
+    getLiveRecordingPublisher,
+
     async setLiveRecording(sessionId: string, channel: LiveChannel, mode: LiveRecordingMode) {
       const name = exactPath(sessionId, channel);
       if (!modePattern.test(mode)) throw new Error('直播录像模式无效');
-      const wanted = { record: mode !== '000', recordPath: recordPathPrefix + mode + recordFileTemplate };
+      const wanted = { record: mode !== '000', recordPath: recordPathPrefix + mode + recordFileTemplate,
+        recordSegmentDuration: mode === '100' ? '1m0s' : '10s' };
       const request = mediaRequest();
       const existing = await request(`config/paths/get/${name}`);
       if (existing.ok) {
         const config = pathConfig.parse(await existing.json());
         if (config.name !== name) throw new Error('媒体服务返回的直播录像配置路径无效');
-        if (recordingMode(config) === mode) return;
+        if (recordingMode(config) === mode) {
+          const duration = config.recordSegmentDuration ?? '10s';
+          if (mode === '000' || duration === wanted.recordSegmentDuration || (mode === '100' && duration === '60s')) return;
+          // MediaMTX 1.21.3 hot-reloads recording fields on the existing stream
+          // but restarts the recorder. Avoid a keyframe gap just to upgrade an
+          // already-running recorder's rollover interval.
+          if ((await getLiveRecordingPublisher(sessionId, channel)).ready) return;
+        }
         const status = await checkedStatus(await request(`config/paths/patch/${name}`, 'PATCH', wanted), [404]);
         if (status !== 404) return;
       } else {
@@ -144,7 +172,7 @@ export function createMediaRecordingControl(options: { fetch: typeof fetch; base
   };
 }
 
-export const { setLiveRecording, removeLiveRecordingPath, listLiveRecordingPaths } = createMediaRecordingControl({
+export const { setLiveRecording, removeLiveRecordingPath, listLiveRecordingPaths, getLiveRecordingPublisher } = createMediaRecordingControl({
   fetch: (...args) => fetch(...args),
   base: () => process.env.MEDIA_API_INTERNAL_BASE || 'http://127.0.0.1:9997',
   token: mediaApiToken,

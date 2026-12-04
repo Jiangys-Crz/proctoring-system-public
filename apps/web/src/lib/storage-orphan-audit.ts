@@ -6,6 +6,7 @@ import { deletionStorage, fileDeletionId, objectHash } from './file-deletion';
 import { getStorageSettings, type StorageSettings } from './settings';
 import { withS3Client } from './s3-client-pool';
 import { canonicalMediaObjectKey, hasLegacyQaImageReference, referencedMediaObjects } from './media-object-references';
+import { isFullRecordingArchivePath } from './storage';
 
 const day = 24 * 60 * 60_000;
 const id = '[A-Za-z0-9_-]{1,128}';
@@ -33,7 +34,7 @@ export function auditManagedMediaKey(key: string) {
   if (canonicalMediaObjectKey(key) !== key) return null;
   const atomic = temp.exec(key);
   if (atomic && auditManagedMediaKey(atomic[1])) return { minimumAge: day, reportOnly: false };
-  if (stream.test(key)) return { minimumAge: 7 * day, reportOnly: false };
+  if (stream.test(key) || isFullRecordingArchivePath(key)) return { minimumAge: 7 * day, reportOnly: false };
   if (material.test(key) || qa.test(key) || voice.test(key) || screen.test(key) || reaction.test(key) || snapshot.test(key)) return { minimumAge: day, reportOnly: false };
   // A stable key can still be reused by an old publisher or a matching logo.
   if (stableFrame.test(key) || reactionAsset.test(key)) return { minimumAge: day, reportOnly: true };

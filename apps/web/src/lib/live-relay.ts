@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { AuthError } from './auth';
 import { prisma } from './db';
 import { liveApiKeyHash, validLiveApiKey } from './live-api-key';
-import { kickRelayPath, readRelayPaths } from './live-relay-media';
+import { kickRelayPath, readRelayPaths, relayPathOnline } from './live-relay-media';
 import { lockRelayCapacity } from './live-relay-lock';
 import { readRelayAccess, reconcileRelayConnections } from './live-relay-connections';
 import { createRelayTicket, relayEnabled, relayIdPattern, relayStreamLimit, requireRelayEnabled, verifyRelayTicket } from './live-relay-token';
@@ -48,9 +48,7 @@ export async function liveRelayState() {
   const registered = await prisma.liveRelayStream.findMany({ where: { archived: false }, select: { id: true, name: true, enabled: true }, orderBy: { createdAt: 'desc' }, take: 256 });
   let mediaError = '';
   const paths = relayEnabled() ? await readRelayPaths().catch(() => { mediaError = '直播媒体服务暂不可用'; return []; }) : [];
-  // MediaMTX's online field reflects a real source; available may also
-  // describe an always-available placeholder. Preserve older API fallback.
-  const active = new Set(paths.filter(p => p.online ?? p.ready ?? p.available ?? false).map(p => p.name.slice(6)));
+  const active = new Set(paths.filter(relayPathOnline).map(p => p.name.slice(6)));
   const streams = registered.map(s => ({ ...s, online: active.has(s.id) }));
   return { configured: relayEnabled(), sharedMedia: true, ...relayPublishBases(), onlineCount: streams.filter(s => s.online).length, registrationLimit: relayStreamLimit(), mediaError, streams };
 }

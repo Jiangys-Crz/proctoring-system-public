@@ -98,6 +98,7 @@ export async function POST(request: Request) {
       }
     }
     const body = await upstream.text();
+    if (request.signal.aborted) throw new AuthError('观看请求已取消', 408);
     return new Response(upstream.ok ? browserIceAnswer(body) : body, { status: upstream.status, headers });
   } catch (error) {
     if (created) {

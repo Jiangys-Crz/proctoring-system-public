@@ -42,6 +42,7 @@ async function queueOwnedFiles(tx: Prisma.TransactionClient, examId: string, use
 async function ownedPaths(tx: Prisma.TransactionClient, examId: string) {
   const rows = await tx.$queryRaw<Array<{ objectPath: string | null }>>`
     SELECT objectPath FROM MediaSegment WHERE examId = ${examId}
+    UNION SELECT objectPath FROM FullRecordingArchive WHERE examId = ${examId}
     UNION SELECT objectPath FROM LiveFrame WHERE examId = ${examId}
     UNION SELECT evidencePath FROM Alert WHERE examId = ${examId}
     UNION SELECT identityPhotoPath FROM LoginRequest WHERE examId = ${examId}

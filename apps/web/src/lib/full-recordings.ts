@@ -1,121 +1,172 @@
-import { createReadStream } from 'node:fs';
-import { realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { open, realpath } from 'node:fs/promises';
 import path from 'node:path';
-import { Readable } from 'node:stream';
-import type { Prisma } from '@prisma/client';
+import type { MediaChannel, Prisma } from '@prisma/client';
 import { prisma } from './db';
-import { recordingPlaybackParts, type RecordingSegment } from './recording-playback';
+import { fullRecordingTrackId, type fullRecordingTracks } from './full-recording-archive';
 import { getStorageSettings } from './settings';
 import { isLocalRecordingStagingPath } from './storage';
+import { canonicalMediaObjectKey } from './media-object-references';
 import { openS3ObjectStream } from './s3-object-stream';
-import { type StoredZipEntry } from './stored-zip';
+import { byteRange, rangeRequest, s3MediaResponse, storageStatus } from './s3-media-response';
+import { holdAttachment } from './attachment-admission';
+import { nodeReadableBody } from './node-readable-body';
+import { attachmentDisposition } from './statement-download';
+import type { StoredZipEntry } from './stored-zip';
 
-function fullRecordingWhere(examId: string, candidate: Prisma.CandidateWhereInput, segmentId?: string): Prisma.MediaSegmentWhereInput {
-  return { examId, candidate, id: { startsWith: 'stream_', ...(segmentId ? { equals: segmentId } : {}) },
-    fullRecording: true, deletedAt: null, liveRecordingExpiresAt: { gt: new Date() } };
-}
+type Track = Awaited<ReturnType<typeof fullRecordingTracks>>[number];
+type File = { examId: string; candidateId: string | null; objectPath: string | null; byteSize: number };
+const channels: Record<string, string> = { DESKTOP_SCREEN: '电脑屏幕', DESKTOP_CAMERA: '电脑摄像头', MOBILE_CAMERA: '第二机位' };
 
-export function countFullRecordings(examId: string, candidate: Prisma.CandidateWhereInput) {
-  return prisma.mediaSegment.count({ where: fullRecordingWhere(examId, candidate) });
+function sourceScope(examId: string, candidate: Prisma.CandidateWhereInput): Prisma.MediaSegmentWhereInput {
+  return { examId, candidate, exam: { recordingsDeletedAt: null }, id: { startsWith: 'stream_' }, deletedAt: null, liveRecordingExpiresAt: { gt: new Date() } };
 }
 
 export function fullRecordingFile(examId: string, candidate: Prisma.CandidateWhereInput, segmentId: string) {
   return prisma.mediaSegment.findFirst({
-    where: fullRecordingWhere(examId, candidate, segmentId), select: { objectPath: true },
+    where: { ...sourceScope(examId, candidate), id: { equals: segmentId, startsWith: 'stream_' },
+      OR: [{ fullRecording: true }, { fullArchivedAt: { not: null } }] },
+    select: { examId: true, candidateId: true, objectPath: true, byteSize: true },
   });
 }
 
-export function fullRecordingSources(examId: string, candidate: Prisma.CandidateWhereInput) {
-  return prisma.mediaSegment.findMany({
-    where: fullRecordingWhere(examId, candidate),
-    orderBy: [{ candidateId: 'asc' }, { sessionId: 'asc' }, { channel: 'asc' }, { startedAt: 'asc' }, { id: 'asc' }],
-    select: {
-      id: true, examId: true, sessionId: true, candidateId: true, channel: true, objectPath: true, byteSize: true,
-      startedAt: true, endedAt: true, liveRecordingExpiresAt: true,
-      candidate: { select: { examNumber: true, name: true, teamName: true } },
-      session: { select: { startedAt: true, endedAt: true, memberName: true } },
-    },
+export async function fullRecordingArchiveFile(examId: string, candidate: Prisma.CandidateWhereInput, id: string) {
+  const row = await prisma.fullRecordingArchive.findFirst({ where: { id, examId, candidate, expiresAt: { gt: new Date() }, exam: { recordingsDeletedAt: null } },
+    select: { examId: true, candidateId: true, objectPath: true, byteSize: true } });
+  return row && { ...row, byteSize: Number(row.byteSize) };
+}
+
+export function fullRecordingPlayback(track: Track) {
+  const { id, examId, candidateId, memberName, channel, windowStart, windowEnd, expiresAt, ready } = track;
+  const query = new URLSearchParams({ examId, candidateId, trackId: id });
+  return { id, memberName, channel, windowStart, windowEnd, expiresAt, ready,
+    videoUrl: track.objectPath && track.byteSize > 0 ? '/api/recordings/full?' + query : null };
+}
+
+export async function fullRecordingPreview(track: Track, candidate: Prisma.CandidateWhereInput) {
+  const where = sourceScope(track.examId, candidate);
+  const sessions = await prisma.clientSession.findMany({
+    where: { examId: track.examId, candidateId: track.candidateId, candidate },
+    select: { id: true, memberStudentId: true, memberName: true },
   });
-}
-
-type Source = Awaited<ReturnType<typeof fullRecordingSources>>[number];
-
-type Track = { id: string; candidateId: string | null; candidate: Source['candidate']; memberName: string | null; channel: string;
-  windowStart: string; windowEnd: string; expiresAt: string | null; sources: Source[] };
-
-function recordingTracks(sources: Source[]) {
-  const tracks = new Map<string, Track>();
-  for (const source of sources) {
-    if (!source.endedAt || source.endedAt <= source.startedAt) continue;
-    const id = `${source.candidateId}/${source.sessionId || 'session'}/${source.channel}`;
-    const start = new Date(Math.min(+source.startedAt, +(source.session?.startedAt ?? source.startedAt))).toISOString();
-    const end = new Date(Math.max(+source.endedAt, +(source.session?.endedAt ?? source.endedAt))).toISOString();
-    const expires = source.liveRecordingExpiresAt?.toISOString() ?? null;
-    const track = tracks.get(id);
-    if (!track) {
-      tracks.set(id, { id, candidateId: source.candidateId, candidate: source.candidate, memberName: source.session?.memberName ?? null,
-        channel: source.channel, windowStart: start, windowEnd: end, expiresAt: expires, sources: [source] });
-      continue;
-    }
-    track.sources.push(source);
-    if (start < track.windowStart) track.windowStart = start;
-    if (end > track.windowEnd) track.windowEnd = end;
-    if (expires && (!track.expiresAt || expires < track.expiresAt)) track.expiresAt = expires;
-  }
-  return [...tracks.values()];
-}
-
-function segmentDto(source: Source, objectPath: string): RecordingSegment {
-  return { id: source.id, channel: source.channel, startedAt: source.startedAt.toISOString(), endedAt: source.endedAt?.toISOString() || null, objectPath };
-}
-
-export function fullRecordingPlayback(sources: Source[]) {
-  return recordingTracks(sources).map(({ sources: rows, candidateId: _candidateId, candidate: _candidate, ...track }) => ({
-    ...track,
-    // Sign recording files as they are opened. Full sessions can outlive the
-    // normal storage URL TTL long before viewers reach the later clips.
-    segments: rows.map(row => segmentDto(row, `/api/recordings/full?${new URLSearchParams({ examId: row.examId, candidateId: row.candidateId || '', segmentId: row.id })}`)),
-  }));
+  const belongs = (session: typeof sessions[number] | null) => fullRecordingTrackId(track.examId, track.candidateId, track.channel, session) === track.id;
+  const sessionIds = sessions.filter(belongs).map(session => session.id);
+  const unbound = belongs(null);
+  if (!sessionIds.length && !unbound) return [];
+  const rows = await prisma.mediaSegment.findMany({
+    where: { ...where, fullRecording: true, candidateId: track.candidateId, channel: track.channel as MediaChannel, endedAt: { not: null },
+      OR: [{ sessionId: { in: sessionIds } }, ...(unbound ? [{ sessionId: null }] : [])] },
+    orderBy: [{ startedAt: 'asc' }, { id: 'asc' }], select: { id: true, startedAt: true, endedAt: true }
+  });
+  return rows.map(({ id, startedAt, endedAt }) => ({ id, channel: track.channel, startedAt, endedAt,
+    objectPath: '/api/recordings/full?' + new URLSearchParams({ examId: track.examId, candidateId: track.candidateId, segmentId: id }) }));
 }
 
 function safePart(value: string) {
-  const cleaned = value.replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '_').replace(/^[. ]+|[. ]+$/g, '').slice(0, 70);
-  return cleaned || '未命名';
+  const cleaned = value.replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '_').replace(/^[. ]+|[. ]+$/g, '');
+  let result = '', bytes = 0;
+  for (const char of cleaned) {
+    bytes += Buffer.byteLength(char);
+    if (bytes > 210) break;
+    result += char;
+  }
+  return result || '未命名';
 }
 
-export async function fullRecordingZipEntries(sources: Source[]): Promise<StoredZipEntry[]> {
+export function fullRecordingFilename(track: Track) {
+  const label = [track.examNumber, track.candidateName, track.memberName, channels[track.channel] || track.channel].filter(Boolean).join('-');
+  return safePart(label) + '.mp4';
+}
+
+function recordingKey(file: File, archive: boolean) {
+  const key = file.objectPath;
+  if (!key || !file.candidateId || canonicalMediaObjectKey(key) !== key || isLocalRecordingStagingPath(key)
+    || !Number.isSafeInteger(file.byteSize) || file.byteSize <= 0) throw new Error('Invalid recording file');
+  const [examId, candidateId, basename, ...rest] = key.split('/');
+  const name = archive ? /^full_[a-f0-9]{64}\.mp4$/ : /^stream_[a-f0-9]{64}\.mp4$/;
+  if (examId !== file.examId || candidateId !== file.candidateId || rest.length || !name.test(basename || '')) throw new Error('Invalid recording file');
+  return key;
+}
+
+async function openLocalRecording(directory: string, key: string, size: number) {
+  const root = await realpath(path.resolve(/* turbopackIgnore: true */ process.cwd(), directory || './uploads'));
+  const filename = await realpath(path.join(root, key));
+  if (!filename.startsWith(root + path.sep) || isLocalRecordingStagingPath(root) || isLocalRecordingStagingPath(filename)) throw new Error('Invalid recording path');
+  const handle = await open(/* turbopackIgnore: true */ filename, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = await handle.stat();
+    if (stat.isFile() && stat.size === size) return handle;
+    throw new Error('Recording file is incomplete');
+  } catch (error) { await handle.close(); throw error; }
+}
+
+export async function fullRecordingResponse(request: Request, file: File, archive: boolean, filename?: string) {
+  const key = recordingKey(file, archive);
   const storage = await getStorageSettings();
-  const root = storage.provider === 'LOCAL'
-    ? await realpath(path.resolve(/* turbopackIgnore: true */ process.cwd(), storage.localUploadDir || './uploads')) : null;
-  if (root && isLocalRecordingStagingPath(root)) throw new Error('Invalid recording store');
-  const entries: StoredZipEntry[] = [];
-  const manifest = [];
-  for (const track of recordingTracks(sources)) {
-    const name = track.candidate?.teamName || track.candidate?.name || '考生';
-    const folder = `${safePart(track.candidate?.examNumber || '')}-${safePart(name)}/${track.id.split('/').map(safePart).join('/')}`;
-    const media = [];
-    for (const [index, row] of track.sources.entries()) {
-      const key = row.objectPath;
-      if (!row.candidateId || !key.startsWith(`${row.examId}/${row.candidateId}/`) || !/^stream_[a-f0-9]{64}\.mp4$/.test(key.split('/').at(-1) || '')
-        || key.split('/').length !== 3 || isLocalRecordingStagingPath(key) || row.byteSize <= 0) throw new Error('Invalid recording source');
-      const filename = `${folder}/${String(index + 1).padStart(5, '0')}-${row.startedAt.toISOString().replaceAll(':', '-')}.mp4`;
-      entries.push({ path: filename, size: row.byteSize, modifiedAt: row.startedAt, open: async signal => {
-        if (!root) return openS3ObjectStream(storage, key, signal);
-        const resolved = await realpath(path.join(root, key));
-        if (!resolved.startsWith(`${root}${path.sep}`) || isLocalRecordingStagingPath(resolved)) throw new Error('Invalid recording path');
-        return createReadStream(/* turbopackIgnore: true */ resolved, { signal });
-      } });
-      media.push(segmentDto(row, filename));
-    }
-    manifest.push({ examNumber: track.candidate?.examNumber, candidate: name, member: track.memberName, channel: track.channel,
-      windowStart: track.windowStart, windowEnd: track.windowEnd,
-      timeline: recordingPlaybackParts(media, track.windowStart, track.windowEnd).map(part => ({
-        start: new Date(part.start).toISOString(), end: new Date(part.end).toISOString(),
-        ...(part.segment ? { file: part.segment.objectPath, offsetSeconds: (part.start - Date.parse(part.segment.startedAt)) / 1000 } : { file: null, note: '无录制画面' }),
-      })),
-    });
+  const headers = new Headers({ 'cache-control': 'private, no-store', 'content-type': 'video/mp4', 'accept-ranges': 'bytes', 'x-content-type-options': 'nosniff' });
+  if (filename) headers.set('content-disposition', attachmentDisposition(filename));
+  // The track URL is stable across versions. Its underlying object is immutable.
+  const etag = '"' + createHash('sha256').update(key).digest('base64url') + '"';
+  headers.set('etag', etag);
+  if (request.headers.get('if-none-match')?.split(',').some(value => value.trim().replace(/^W\//, '') === etag || value.trim() === '*')) {
+    return new Response(null, { status: 304, headers });
   }
-  if (!entries.length) return [];
-  const manifestFile = Buffer.from(JSON.stringify(manifest, null, 2));
-  return [{ path: '录像时间线.json', size: manifestFile.length, modifiedAt: new Date(), open: async () => Readable.from([manifestFile]) }, ...entries];
+  if (request.headers.has('if-range') && request.headers.get('if-range') !== etag) {
+    const next = new Headers(request.headers); next.delete('range');
+    request = new Request(request, { headers: next });
+  }
+  if (storage.provider === 'S3') {
+    let release: (() => void) | undefined;
+    try {
+      const response = await s3MediaResponse(storage, key, request, headers, cleanup => { release = cleanup; });
+      if (!response.ok) return response;
+      const size = response.status === 206 ? response.headers.get('content-range')?.split('/').at(-1) : response.headers.get('content-length');
+      if (Number(size) !== file.byteSize) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error('Recording object is incomplete');
+      }
+      if (!response.body) return response;
+      const held = holdAttachment(response, request.signal, release!, 90_000, 'idle');
+      release = undefined;
+      return held;
+    } catch (error) {
+      if (storageStatus(error) !== 404) throw error;
+      // Older recordings may still exist in the local store after a storage migration.
+    } finally { release?.(); }
+  }
+  const handle = await openLocalRecording(storage.localUploadDir, key, file.byteSize);
+  let ownedByStream = false;
+  try {
+    const raw = request.method === 'HEAD' ? null : request.headers.get('range');
+    const parsed = raw && rangeRequest(raw);
+    const range = parsed && byteRange(parsed, file.byteSize);
+    if (raw && !range) { headers.set('content-range', 'bytes */' + file.byteSize); return new Response(null, { status: 416, headers }); }
+    const { start, end } = range || { start: 0, end: file.byteSize - 1 };
+    if (range) headers.set('content-range', 'bytes ' + start + '-' + end + '/' + file.byteSize);
+    headers.set('content-length', String(end - start + 1));
+    if (request.method === 'HEAD') return new Response(null, { headers });
+    const body = nodeReadableBody(handle.createReadStream({ start, end, signal: request.signal }));
+    ownedByStream = true;
+    return new Response(body, { status: range ? 206 : 200, headers });
+  } finally { if (!ownedByStream) await handle.close(); }
+}
+
+export async function fullRecordingZipEntries(tracks: Track[]): Promise<StoredZipEntry[]> {
+  const storage = await getStorageSettings();
+  const names = new Set<string>();
+  return tracks.map(track => {
+    const key = recordingKey(track, true);
+    const folder = safePart([track.examNumber, track.candidateName].filter(Boolean).join('-'));
+    const filename = safePart([track.memberName, channels[track.channel] || track.channel].filter(Boolean).join('-'));
+    let filenameInZip = folder + '/' + filename + '.mp4';
+    for (let suffix = 2; names.has(filenameInZip.toLowerCase()); suffix++) filenameInZip = folder + '/' + filename + '-' + suffix + '.mp4';
+    names.add(filenameInZip.toLowerCase());
+    return { path: filenameInZip,
+      size: track.byteSize, modifiedAt: track.windowEnd, open: async signal => {
+        if (storage.provider === 'S3') return openS3ObjectStream(storage, key, signal);
+        const handle = await openLocalRecording(storage.localUploadDir, key, track.byteSize);
+        return handle.createReadStream({ signal });
+      } };
+  });
 }

@@ -29,6 +29,7 @@ interface RecordingCandidate {
   seatNo: string;
   recordingCount: number;
   fullRecordingCount: number;
+  hasFullRecordings: boolean;
   recordings: RecordingItem[];
 }
 
@@ -37,6 +38,7 @@ interface RecordingRoom {
   name: string;
   recordingCount: number;
   fullRecordingCount: number;
+  hasFullRecordings: boolean;
   candidates: RecordingCandidate[];
 }
 
@@ -48,6 +50,7 @@ interface RecordingExam {
   endAt: string;
   recordingCount: number;
   fullRecordingCount: number;
+  hasFullRecordings: boolean;
   fullRecordingNextExpiry: string | null;
   rooms: RecordingRoom[];
 }
@@ -68,7 +71,8 @@ type FullRecordingTrack = {
   channel: string;
   windowStart: string;
   windowEnd: string;
-  segments: RecordingSegment[];
+  ready: boolean;
+  videoUrl: string | null;
 };
 
 function fullRecordingUrl(examId: string, scope: { roomId?: string; candidateId?: string }) {
@@ -96,14 +100,39 @@ function FullRecordingTracks({ examId, candidateId }: { examId: string; candidat
     } finally { if (requestRef.current === request) requestRef.current = null; }
   }
   const selected = tracks?.find(track => track.id === selectedId);
+  const [previewId, setPreviewId] = useState('');
+  const showPreview = !!selected && !selected.ready && (!selected.videoUrl || previewId === selected.id);
+  const [preview, setPreview] = useState<{ id: string; segments: RecordingSegment[] } | null>(null);
+  useEffect(() => {
+    if (!selected || !showPreview) return;
+    const request = new AbortController();
+    const url = fullRecordingUrl(examId, { candidateId }) + '&trackId=' + encodeURIComponent(selected.id) + '&preview=1';
+    void api<FullRecordingTrack & { segments: RecordingSegment[] }>(url, { signal: request.signal }).then(data => {
+      if (request.signal.aborted) return;
+      if (data.ready) setTracks(current => current?.map(track => track.id === data.id ? data : track) || null);
+      else setPreview({ id: data.id, segments: data.segments });
+    }).catch(cause => { if (!request.signal.aborted) setError(cause instanceof Error ? cause.message : '录像预览加载失败'); });
+    return () => request.abort();
+  }, [examId, candidateId, selected, showPreview]);
   return <article className="card grid">
-    <div><b>完整录像</b> <button type="button" className="button secondary compact-button" onClick={() => void load()}>{tracks ? '刷新片段' : '加载录像列表'}</button></div>
+    <div><b>整场录像</b> <button type="button" className="button secondary compact-button" onClick={() => void load()}>{tracks ? '刷新录像' : '加载录像列表'}</button></div>
     {error ? <div role="alert">{error}</div> : null}
     {tracks ? <div className="management-actions">{tracks.map(track => <button key={track.id} className="button secondary compact-button" type="button"
-      aria-pressed={selectedId === track.id} onClick={() => setSelectedId(track.id)}>{channelNames[track.channel] || track.channel}{track.memberName ? ` · ${track.memberName}` : ''} · {new Date(track.windowStart).toLocaleString()}</button>)}</div> : null}
-    {tracks?.length === 0 ? <div className="muted">暂无可播放的完整录像</div> : null}
-    {selected ? <RecordingTimelinePlayer key={selected.id} segments={selected.segments} windowStart={selected.windowStart}
-      windowEnd={selected.windowEnd} label={channelNames[selected.channel] || selected.channel} /> : null}
+      aria-pressed={selectedId === track.id} onClick={() => setSelectedId(track.id)}>{channelNames[track.channel] || track.channel}{track.memberName ? ` · ${track.memberName}` : ''} · {track.ready ? '已归档' : '录制或归档中'}</button>)}</div> : null}
+    {tracks?.length === 0 ? <div className="muted">暂无整场录像</div> : null}
+    {selected?.videoUrl && !showPreview ? <>
+      <video key={selected.id} aria-label={channelNames[selected.channel] || selected.channel} controls playsInline preload="metadata" src={selected.videoUrl}
+        style={{ width: '100%', maxHeight: '65vh', background: '#000' }} />
+      {selected.ready && <div><a className="button secondary compact-button" download href={selected.videoUrl + '&download=1'}><Download size={16} />下载本路 MP4</a></div>}
+    </> : null}
+    {selected && !selected.ready ? <>
+      <p className="muted">{selected.videoUrl ? '新增画面正在归档，可播放上一版整场录像。' : '整场 MP4 正在录制或归档，可先预览已保存的画面。'}</p>
+      {selected.videoUrl && <div><button type="button" className="button secondary compact-button" onClick={() => setPreviewId(showPreview ? '' : selected.id)}>
+        {showPreview ? '播放上一版整场录像' : '预览新增画面'}
+      </button></div>}
+      {showPreview && preview?.id === selected.id && preview.segments.length ? <RecordingTimelinePlayer key={selected.id} segments={preview.segments} windowStart={selected.windowStart}
+        windowEnd={selected.windowEnd} label={channelNames[selected.channel] || selected.channel} /> : null}
+    </> : null}
   </article>;
 }
 
@@ -338,7 +367,7 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
     setExporting(true); setError(''); setMessage('');
     try {
       const url = fullRecordingUrl(examId, scope);
-      const { segmentCount } = await api<{ segmentCount: number }>(`${url}&download=check`, { signal: controller.signal });
+      const { trackCount, format } = await api<{ trackCount: number; format: string }>(`${url}&download=check`, { signal: controller.signal });
       if (controller.signal.aborted) return;
       const link = document.createElement('a');
       link.href = `${url}&download=1`;
@@ -346,7 +375,7 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
       link.hidden = true;
       document.body.appendChild(link);
       try { link.click(); } finally { link.remove(); }
-      setMessage(`已开始下载 ${segmentCount} 个完整录像片段，请在浏览器下载列表查看进度。`);
+      setMessage(`已开始下载 ${trackCount} 路整场录像（${format.toUpperCase()}），请在浏览器下载列表查看进度。`);
     } catch (cause) {
       if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '完整录像导出失败');
     } finally {
@@ -381,9 +410,9 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
     <div className="grid">
       <div className="topbar topbar-actions">
         <div className="management-actions">
-          {selectedExam && !selectedRoom && selectedExam.fullRecordingCount > 0 ? <button className="button secondary" disabled={exporting || deleting} onClick={() => void exportFullRecording()}><Download size={18} />导出本场完整录像</button> : null}
+          {selectedExam && !selectedRoom && selectedExam.hasFullRecordings ? <button className="button secondary" disabled={exporting || deleting} onClick={() => void exportFullRecording()}><Download size={18} />导出本场完整录像</button> : null}
           {selectedExam && !selectedRoom && selectedExam.recordingCount > 0 ? <button className="button secondary" disabled={exporting || deleting} onClick={() => void exportContexts(contextsForExam(selectedExam))}><Download size={18} />导出本场异常录像</button> : null}
-          {selectedCandidate && selectedCandidate.fullRecordingCount > 0 ? <button className="button secondary" disabled={exporting || deleting} onClick={() => void exportFullRecording({ candidateId: selectedCandidate.id })}><Download size={18} />导出考生完整录像</button> : null}
+          {selectedCandidate && selectedCandidate.hasFullRecordings ? <button className="button secondary" disabled={exporting || deleting} onClick={() => void exportFullRecording({ candidateId: selectedCandidate.id })}><Download size={18} />导出考生完整录像</button> : null}
           {selectedExam?.canDelete && selectedDeletionAlerts.length > 0 && <button className="button secondary" disabled={deleting || exporting} onClick={() => void removeRecordings({ alertIds: selectedDeletionAlerts.map(r => r.id) }, `所选 ${selectedDeletionAlerts.length} 条异常录像`)}>删除所选录像</button>}
           <button className="button" onClick={() => void exportEntries()} disabled={!selectedExportKeys.length || exporting || deleting}>
             <Download size={18} />
@@ -398,8 +427,8 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
         </div>
       </div>
       <p className="muted" style={{ margin: 0 }}>完整录像和异常录像保存 {RECORDING_RETENTION_DAYS} 天，到期自动清理。请在到期前导出需要留存的录像。</p>
-      {selectedExam?.fullRecordingNextExpiry ? <div className="muted">本场最早到期的完整录像片段 · {new Date(selectedExam.fullRecordingNextExpiry).toLocaleString()}</div> : null}
-      {selectedExam ? <div className="muted">{selectedExam.recordingCount} 条异常记录 · {selectedExam.mediaCount} 个视频片段 · {(selectedExam.bytes / 1024 ** 3).toFixed(2)} GiB</div> : null}
+      {selectedExam?.fullRecordingNextExpiry ? <div className="muted">本场最早到期的整场录像 · {new Date(selectedExam.fullRecordingNextExpiry).toLocaleString()}</div> : null}
+      {selectedExam ? <div className="muted">{selectedExam.recordingCount} 条异常记录 · {selectedExam.fullRecordingCount} 路已归档 · {selectedExam.mediaCount} 个存储片段 · {(selectedExam.bytes / 1024 ** 3).toFixed(2)} GiB</div> : null}
       {message && <div className="card" role="status">{message}</div>}
       <FileCleanupStatus kind="MEDIA" examId={examId} revision={revision} />
       {error ? <div className="card" style={{ color: 'var(--danger)' }}>{error}</div> : null}
@@ -408,7 +437,7 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
 
       {selectedExam && !selectedRoom ? (
         <section className="recording-list-grid">
-          {selectedExam.canDelete && <div className="card"><button className="button secondary" disabled={deleting || exporting || !selectedExam.mediaCount && !selectedExam.recordingCount} onClick={() => void removeRecordings({ examIds: [selectedExam.id] }, `“${selectedExam.name}”的全部录像`)}><Trash2 size={16} />删除本场全部录像</button><span className="muted"> 包含 {selectedExam.mediaCount} 个视频片段</span></div>}
+          {selectedExam.canDelete && <div className="card"><button className="button secondary" disabled={deleting || exporting || !selectedExam.hasFullRecordings && !selectedExam.mediaCount && !selectedExam.recordingCount} onClick={() => void removeRecordings({ examIds: [selectedExam.id] }, `“${selectedExam.name}”的全部录像`)}><Trash2 size={16} />删除本场全部录像</button><span className="muted"> 包含 {selectedExam.fullRecordingCount} 路已归档录像和 {selectedExam.mediaCount} 个存储片段</span></div>}
           {selectedExam.rooms.map((room) => (
             <article className="card recording-nav-card" key={room.id}>
               <label className="recording-select">
@@ -422,12 +451,12 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
               <button className="recording-card-main" onClick={() => pushSelection(room.id)}>
                 <strong>{room.name}</strong>
                 <span>{room.candidates.length} 个考号</span>
-                <b>{room.recordingCount} 条异常记录 · {room.fullRecordingCount} 个完整录像片段</b>
+                <b>{room.recordingCount} 条异常记录 · {room.fullRecordingCount} 路已归档录像{!room.fullRecordingCount && room.hasFullRecordings ? ' · 等待归档' : ''}</b>
               </button>
               <button className="button secondary compact-button" onClick={() => void exportContexts(contextsForRoom(selectedExam, room))} disabled={!room.recordingCount || exporting}>
                 导出考室异常录像
               </button>
-              {room.fullRecordingCount > 0 ? <button className="button secondary compact-button" type="button" onClick={() => void exportFullRecording({ roomId: room.id })} disabled={exporting || deleting}>导出考室完整录像</button> : null}
+              {room.hasFullRecordings ? <button className="button secondary compact-button" type="button" onClick={() => void exportFullRecording({ roomId: room.id })} disabled={exporting || deleting}>导出考室完整录像</button> : null}
             </article>
           ))}
           {!selectedExam.rooms.length ? <div className="card muted">该考试暂无录像</div> : null}
@@ -449,7 +478,7 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
               <button className="recording-card-main" onClick={() => pushSelection(selectedRoomId, candidate.id)}>
                 <strong>{displayCandidate(candidate)}</strong>
                 <span>考号：{candidate.examNumber} / 座位：{candidate.seatNo}</span>
-                <b>{candidate.recordingCount} 条异常记录 · {candidate.fullRecordingCount} 个完整录像片段</b>
+                <b>{candidate.recordingCount} 条异常记录 · {candidate.fullRecordingCount} 路已归档录像{!candidate.fullRecordingCount && candidate.hasFullRecordings ? ' · 等待归档' : ''}</b>
               </button>
               <button
                 className="button secondary compact-button"
@@ -458,7 +487,7 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
               >
                 导出考生异常录像
               </button>
-              {candidate.fullRecordingCount > 0 ? <button className="button secondary compact-button" type="button" onClick={() => void exportFullRecording({ candidateId: candidate.id })} disabled={exporting || deleting}>导出考生完整录像</button> : null}
+              {candidate.hasFullRecordings ? <button className="button secondary compact-button" type="button" onClick={() => void exportFullRecording({ candidateId: candidate.id })} disabled={exporting || deleting}>导出考生完整录像</button> : null}
             </article>
           ))}
           {!selectedRoom.candidates.length ? <div className="card muted">该考室暂无异常录像</div> : null}
@@ -467,7 +496,7 @@ export function RecordingsPageClient({ examId }: { examId: string }) {
 
       {selectedCandidate ? (
         <section className="recording-grid">
-          {selectedCandidate.fullRecordingCount > 0 ? <FullRecordingTracks key={selectedCandidate.id} examId={examId} candidateId={selectedCandidate.id} /> : null}
+          {selectedCandidate.hasFullRecordings ? <FullRecordingTracks key={selectedCandidate.id} examId={examId} candidateId={selectedCandidate.id} /> : null}
           {loadingCandidateId === selectedCandidate.id ? <div className="card muted">正在加载该考生的录像…</div> : null}
           {selectedCandidate.recordings.map((recording) => (
             <article className="card grid" key={recording.id}>

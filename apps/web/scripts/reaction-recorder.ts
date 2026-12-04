@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../src/lib/db';
-import { readNdjson } from '../src/lib/reaction-domain';
+import { eventHash, fetchReactionFeed, readNdjson } from '../src/lib/reaction-domain';
 import { requireNovaContestEventFeed } from '../src/lib/contest-live-event-feed';
 import { acceptReactionEvent } from '../src/lib/reaction-events';
 import { maintainReactionCache } from '../src/lib/reaction-retention';
@@ -15,28 +16,35 @@ import { refreshOrganizationCatalogIfDue } from '../src/lib/reaction-branding';
 import { processFileDeletions } from '../src/lib/file-deletion';
 
 const token=crypto.randomUUID();
-const feeds=new Map<string,AbortController>();
+type RunningFeed = { controller: AbortController; source: string; cutover: number | null; done?: Promise<void> };
+const feeds=new Map<string,RunningFeed>();
 const deleting=new Set<string>();
 const readyExams=new Set<string>();
 let stopped=false, mediaBusy=false;
 let mediaWake: ReturnType<typeof setTimeout> | undefined;
 const delay=(ms:number)=>new Promise(r=>setTimeout(r,ms));
 const jobError=(error:unknown,fallback:string)=>error instanceof Error && /^REACTION_(STORAGE_LIMIT|JOB_CANCELLED|STORAGE_ACCOUNTING_UNINITIALIZED|GENERATOR_[A-Z_0-9]+)$/.test(error.message)?error.message:fallback;
-async function feed(examId:string,controller:AbortController) {
+async function feed(examId:string,running:RunningFeed) {
+  const { controller } = running;
+  const wait = (ms: number) => sleep(ms, undefined, { signal: controller.signal }).catch(error => {
+    if (!controller.signal.aborted) throw error;
+  });
   let backoff=1000;
   let hydroState:HydroReactionPollState|undefined;
   let hydro=false;
   while(!controller.signal.aborted) {
     try {
       const exam=await prisma.exam.findUniqueOrThrow({where:{id:examId},include:{reactionConfig:true}});
+      controller.signal.throwIfAborted();
       if(!exam.reactionEnabled || !exam.reactionConfig || exam.reactionConfig.leaseToken!==token) break;
       hydro=exam.platform!=='NOVAJUDGE';
       if(hydro) {
         if(!exam.reactionConfig.initializedAt) {
-          exam.reactionConfig=await prisma.reactionConfig.update({where:{examId},data:{initializedAt:new Date()}});
+          exam.reactionConfig=await prisma.reactionConfig.update({where:{examId,leaseToken:token,initializedAt:null},data:{initializedAt:new Date()}});
+          running.cutover=exam.reactionConfig.initializedAt!.getTime();
         }
         if(reactionSource(exam)==='HYDRO_CONTEST') {
-          await prisma.reactionConfig.update({where:{examId},data:{feedStatus:'CONNECTING',lastError:null}});
+          await prisma.reactionConfig.update({where:{examId,leaseToken:token},data:{feedStatus:'CONNECTING',lastError:null}});
           await consumeHydroCcsFeed(exam,controller.signal,async()=>{
             await prisma.reactionConfig.updateMany({where:{examId,leaseToken:token},data:{feedStatus:'CONNECTED',lastError:null}});
             backoff=1000;
@@ -44,41 +52,50 @@ async function feed(examId:string,controller:AbortController) {
           continue;
         }
         if(!hydroState || hydroState.cutover!==+exam.reactionConfig.initializedAt!) {
-          await prisma.reactionConfig.update({where:{examId},data:{feedStatus:'CONNECTING',lastError:null}});
+          await prisma.reactionConfig.update({where:{examId,leaseToken:token},data:{feedStatus:'CONNECTING',lastError:null}});
           hydroState=await createHydroReactionPollState(exam);
         }
         await pollHydroReactions(exam,controller.signal,hydroState);
         await prisma.reactionConfig.updateMany({where:{examId,leaseToken:token},data:{feedStatus:'CONNECTED',lastError:null}});
         backoff=1000;
-        await delay(2000);
+        await wait(2000);
         continue;
       }
       const connection=await requireNovaContestEventFeed(exam);
       const base=`${connection.url}?runs=false`;
-      await prisma.reactionConfig.update({where:{examId},data:{feedStatus:'CONNECTING',lastError:null}});
+      await prisma.reactionConfig.update({where:{examId,leaseToken:token},data:{feedStatus:'CONNECTING',lastError:null}});
       {
         // A fresh complete baseline is required on every connection. Events
         // caught up across a disconnect cannot claim historical live ranks.
         await beginReactionRankingSnapshot(prisma,examId);
         const baselineAt=new Date();
-        const snapshot=await fetch(`${base}&stream=false`,{headers:connection.headers,redirect:'error',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(30000)])});
-        if(!snapshot.ok||!snapshot.body) throw new Error(`CCS_HTTP_${snapshot.status}`);
+        const snapshotSignal=AbortSignal.any([controller.signal,AbortSignal.timeout(30000)]);
+        const snapshot=await fetch(`${base}&stream=false`,{headers:connection.headers,redirect:'error',signal:snapshotSignal});
+        if(!snapshot.ok||!snapshot.body) {await snapshot.body?.cancel();throw new Error(`CCS_HTTP_${snapshot.status}`);}
         // Establish the cutover before applying the snapshot: a submission
         // created while the HTTP snapshot is being built is already live.
         // acceptReactionEvent ignores older source times and processes newer
         // ones atomically, so the stream replay cannot permanently swallow it.
-        if(!exam.reactionConfig.initializedAt) exam.reactionConfig=await prisma.reactionConfig.update({where:{examId},data:{initializedAt:baselineAt}});
+        if(!exam.reactionConfig.initializedAt) {
+          try {
+            exam.reactionConfig=await prisma.reactionConfig.update({where:{examId,leaseToken:token,initializedAt:null},data:{initializedAt:baselineAt}});
+            running.cutover=exam.reactionConfig.initializedAt!.getTime();
+          } catch(error) {await snapshot.body.cancel();throw error;}
+        }
         const rankingSnapshot:CcsEvent[]=[];
-        for await(const e of readNdjson(snapshot.body)) {
+        for await(const e of readNdjson(snapshot.body,snapshotSignal)) {
           await acceptReactionEvent(exam,e,new Date());
           if((rankingEventTypes as readonly string[]).includes(e.type)) rankingSnapshot.push(e);
         }
         await completeReactionRankingSnapshot(prisma,examId,rankingSnapshot);
       }
-      const response=await fetch(base,{headers:connection.headers,redirect:'error',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(120000)])});
-      if(!response.ok||!response.body) throw new Error(`CCS_HTTP_${response.status}`);
-      await prisma.reactionConfig.update({where:{examId},data:{feedStatus:'CONNECTED',lastError:null}});backoff=1000;
-      for await(const e of readNdjson(response.body)) {
+      const response=await fetchReactionFeed(base,{headers:connection.headers,redirect:'error',signal:controller.signal});
+      if(!response.ok||!response.body) {await response.body?.cancel();throw new Error(`CCS_HTTP_${response.status}`);}
+      try {
+        await prisma.reactionConfig.updateMany({where:{examId,leaseToken:token},data:{feedStatus:'CONNECTED',lastError:null}});
+      } catch(error) {await response.body.cancel();throw error;}
+      backoff=1000;
+      for await(const e of readNdjson(response.body,controller.signal,120_000)) {
         await acceptReactionEvent(exam,e,new Date());
       }
       if(!controller.signal.aborted) throw new Error('CCS_STREAM_CLOSED');
@@ -88,7 +105,7 @@ async function feed(examId:string,controller:AbortController) {
       // Never persist remote bodies/URLs/Authorization in diagnostics.
       const message=error instanceof Error && /^(CCS_HTTP_\d+|HYDRO_HTTP_\d+|REACTION_HYDRO_(CCS_)?CONFIGURATION)$/.test(error.message)?error.message:hydro?'HYDRO_DISCONNECTED_OR_INVALID_RECORD':'CCS_DISCONNECTED_OR_INVALID_EVENT';
       await prisma.reactionConfig.updateMany({where:{examId,leaseToken:token},data:{feedStatus:'RECONNECTING',lastError:message}});
-      await delay(backoff);backoff=Math.min(30000,backoff*2);
+      await wait(backoff);backoff=Math.min(30000,backoff*2);
     }
   }
 }
@@ -135,10 +152,19 @@ function scheduleMediaJob(waitMs = 0) {
 }
 async function tick() {
   const exams=await prisma.exam.findMany({where:{reactionConfig:{isNot:null}},include:{reactionConfig:true}});
+  const configured = new Set(exams.map(exam => exam.id));
+  for (const id of readyExams) if (!configured.has(id)) readyExams.delete(id);
+  for (const [id, running] of feeds) if (!configured.has(id)) running.controller.abort();
+  // This revision is shared by all Nova feeds. Reading only its timestamp
+  // avoids decrypting every credential for each lease refresh.
+  const novaRevision = exams.some(exam => exam.reactionEnabled && exam.platform === 'NOVAJUDGE')
+    ? (await prisma.systemSetting.findUnique({ where: { key: 'contest-event-feed:nova' }, select: { updatedAt: true } }))?.updatedAt.getTime()
+    : undefined;
   for(const exam of exams) {
     const c=exam.reactionConfig!;
+    const running=feeds.get(exam.id);
     const claimed=await prisma.reactionConfig.updateMany({where:{examId:exam.id,OR:[{leaseToken:token},{leaseUntil:null},{leaseUntil:{lt:new Date()}}]},data:{leaseToken:token,leaseUntil:new Date(Date.now()+60000)}});
-    if(!claimed.count) { readyExams.delete(exam.id); continue; }
+    if(!claimed.count) { running?.controller.abort(); readyExams.delete(exam.id); continue; }
     if(c.leaseToken!==token || !readyExams.has(exam.id)) {
       readyExams.delete(exam.id);
       // Resume interrupted jobs after a dead worker's lease expires.
@@ -147,8 +173,20 @@ async function tick() {
       await prisma.reaction.updateMany({where:{examId:exam.id,reservedBytes:{gt:0}},data:{reservedBytes:0n}});
     }
     readyExams.add(exam.id);
-    if(exam.reactionEnabled&&!feeds.has(exam.id)) {const controller=new AbortController();feeds.set(exam.id,controller);void feed(exam.id,controller).finally(()=>feeds.delete(exam.id));}
-    if(!exam.reactionEnabled) {feeds.get(exam.id)?.abort();await prisma.reactionConfig.update({where:{examId:exam.id},data:{feedStatus:'STOPPED'}});}
+    if(exam.reactionEnabled && !stopped) {
+      const source=eventHash([exam.platform,exam.platformBaseUrl,exam.platformContestId,
+        exam.platform === 'NOVAJUDGE' ? novaRevision : exam.hydroBrowserEventFeedApiKey]);
+      const cutover=c.initializedAt?.getTime() ?? null;
+      if (running) {
+        if (running.source !== source || running.cutover !== cutover) running.controller.abort();
+      } else {
+        const next: RunningFeed={controller:new AbortController(),source,cutover};
+        feeds.set(exam.id,next);
+        next.done=feed(exam.id,next).catch(() => console.error('[reaction] feed stopped; will retry'))
+          .finally(()=>{feeds.delete(exam.id);});
+      }
+    }
+    if(!exam.reactionEnabled) {running?.controller.abort();await prisma.reactionConfig.updateMany({where:{examId:exam.id,leaseToken:token,feedStatus:{not:'STOPPED'}},data:{feedStatus:'STOPPED'}});}
     await maintainReactionCache(exam.id, false);
     // A backlog of slow storage deletions must not hold up media jobs or leases.
     if (!deleting.has(exam.id)) {
@@ -159,7 +197,7 @@ async function tick() {
     }
   }
 }
-for(const signal of ['SIGINT','SIGTERM'] as const) process.on(signal,()=>{stopped=true;for(const c of feeds.values())c.abort();});
+for(const signal of ['SIGINT','SIGTERM'] as const) process.on(signal,()=>{stopped=true;for(const running of feeds.values())running.controller.abort();});
 console.log('[reaction] recorder started; single FFmpeg job; credentials stay server-side');
 scheduleMediaJob();
 let organizationSync: Promise<void> | undefined;
@@ -172,6 +210,7 @@ checkOrganizationCatalog();
 const catalogTimer = setInterval(checkOrganizationCatalog, 5 * 60_000);
 while(!stopped) {try{await tick();}catch{console.error('[reaction] maintenance unavailable; will retry');}await delay(2000);}
 clearInterval(catalogTimer);
+await Promise.all([...feeds.values()].map(running => running.done));
 await organizationSync;
 clearTimeout(mediaWake);
 while(mediaBusy) await delay(200);

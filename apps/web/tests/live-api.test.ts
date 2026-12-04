@@ -7,6 +7,9 @@ import { parseLiveStreamRequest, serveLiveStream } from '../src/lib/live-stream'
 import { POST as mediaAuth } from '../src/app/api/media/auth/route';
 import { prisma } from '../src/lib/db';
 import { copyHlsQuery, fetchHlsAsset } from '../src/lib/media-hls-proxy';
+import { admittedRelaySignal } from '../src/lib/live-relay-http';
+import { isRelayStreamOnline } from '../src/lib/live-relay-media';
+import { acquireLiveApiReadOffer } from '../src/lib/media-signaling-admission';
 
 function mediaRoom(requireCamera = true) {
   const now = Date.now();
@@ -70,10 +73,100 @@ test('all three WebRTC streams retain fresh key checks and scoped resources', as
     cameraRequired=false;assert.equal((await serveLiveStream(new Request(base),{...params,camera:'2'})).status,404);
     assert.equal((await serveLiveStream(new Request(base+'?resource=01234567-1234-1234-1234-123456789012',{method:'DELETE'}),params)).status,403);
     assert.equal((await serveLiveStream(new Request(base),{...params,stream:['apikey='+generateLiveApiKey()]})).status,401);
+
+    const disconnect = new AbortController(), closedPaths: string[] = [];
+    prisma.liveWebRtcConnection.create = (async ({ data }: any) => {
+      connections.set(data.id, data);
+      disconnect.abort();
+      return data;
+    }) as any;
+    const upstream = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (init?.method !== 'DELETE') return upstream(url, init);
+      closedPaths.push(new URL(String(url)).pathname);
+      return new Response(null, { status: 200 });
+    };
+    const aborted = await serveLiveStream(new Request(base, { method: 'POST', signal: disconnect.signal,
+      headers: { 'content-type': 'application/sdp' }, body: 'v=0\r\n' }), params);
+    assert.equal(aborted.status, 408);
+    assert.deepEqual(closedPaths, ['/live/session-a_DESKTOP_SCREEN/whep/01234567-1234-1234-1234-123456789012']);
+    assert.equal(connections.size, 0);
   }finally{prisma.liveApiKey.findUnique=originals.key;prisma.clientSession.findFirst=originals.session;prisma.clientSession.findUnique=originals.fresh;prisma.examRoom.findFirst=originals.room;prisma.$transaction=originals.transaction;prisma.$queryRaw=originals.query;prisma.liveWebRtcConnection.create=originals.create;prisma.liveWebRtcConnection.findUnique=originals.read;prisma.liveWebRtcConnection.deleteMany=originals.remove;globalThis.fetch=originals.fetch;}
 });
 
-test('MediaMTX accepts live credentials for enabled read connections, never publishing', async () => {
+test('a burst of relay offers leaves capacity to exchange ICE, verify access and disconnect', async () => {
+  const url = 'http://localhost/api/live-relay/stream/example';
+  let release!: () => void, entered = 0;
+  const deferred = new Promise<void>(resolve => { release = resolve; });
+  const pending = Array.from({ length: 5 }, () => admittedRelaySignal(new Request(url, { method: 'POST' }), async () => {
+    entered++;
+    await deferred;
+    return new Response(null, { status: 201 });
+  }));
+  try {
+    const replies = await Promise.all(['PATCH', 'GET', 'DELETE'].map(method =>
+      admittedRelaySignal(new Request(url, { method }), async () => new Response(null, { status: 204 }))));
+    assert.deepEqual(replies.map(response => response.status), [204, 204, 204]);
+    assert.equal(entered, 4);
+  } finally { release(); await Promise.all(pending); }
+  assert.equal(entered, 5);
+});
+
+test('an abandoned API viewer exits the offer queue before reaching the database', async () => {
+  const releases = await Promise.all(Array.from({ length: 4 }, () => acquireLiveApiReadOffer()));
+  const abort = new AbortController();
+  try {
+    const result = serveLiveStream(new Request('https://example.test/live', { method: 'POST', signal: abort.signal }),
+      { examCode: '2026101301', examNumber: '1001', camera: '1' });
+    abort.abort();
+    const response = await result;
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get('Retry-After'), '2');
+  } finally { releases.forEach(release => release()); }
+});
+
+test('viewers of one relay share one exact path lookup and detect a new source on retry', async () => {
+  const original = globalThis.fetch, enabled = process.env.LIVE_RELAY_ENABLED;
+  const originalSecret = process.env.SESSION_SECRET;
+  process.env.SESSION_SECRET ||= 'synthetic-test-secret';
+  process.env.LIVE_RELAY_ENABLED = '1';
+  let requests = 0, reply: Response;
+  globalThis.fetch = async url => {
+    requests++;
+    assert.equal(new URL(String(url)).pathname, '/v3/paths/get/relay/Stage_1');
+    return reply;
+  };
+  try {
+    reply = Response.json({ name: 'relay/Stage_1', available: true, ready: true, online: false });
+    const viewers = await Promise.all(Array.from({ length: 30 }, () => isRelayStreamOnline('Stage_1')));
+    assert.ok(viewers.every(value => !value));
+    assert.equal(requests, 1);
+    reply = Response.json({ name: 'relay/Stage_1', online: true });
+    assert.equal(await isRelayStreamOnline('Stage_1'), true);
+    reply = Response.json({ name: 'relay/Stage_1', ready: true });
+    assert.equal(await isRelayStreamOnline('Stage_1'), true);
+    reply = new Response(null, { status: 404 });
+    assert.equal(await isRelayStreamOnline('Stage_1'), false);
+    reply = new Response(null, { status: 503 });
+    await assert.rejects(isRelayStreamOnline('Stage_1'), { status: 503 });
+    await assert.rejects(isRelayStreamOnline('../live'), { status: 400 });
+    assert.equal(requests, 5);
+  } finally {
+    globalThis.fetch = original;
+    if (enabled === undefined) delete process.env.LIVE_RELAY_ENABLED;
+    else process.env.LIVE_RELAY_ENABLED = enabled;
+    if (originalSecret === undefined) delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET = originalSecret;
+  }
+});
+
+test('MediaMTX accepts live credentials for enabled read connections, never publishing', async t => {
+  const priorSecret = process.env.SESSION_SECRET;
+  process.env.SESSION_SECRET = crypto.randomUUID();
+  t.after(() => {
+    if (priorSecret === undefined) delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET = priorSecret;
+  });
   const originals={key:prisma.liveApiKey.findUnique,session:prisma.clientSession.findUnique,room:prisma.examRoom.findFirst};let enabled=true,status='IN_EXAM', room = mediaRoom();
   prisma.liveApiKey.findUnique=(async()=>({enabled}))as any;
   prisma.clientSession.findUnique=(async()=>({examId:'exam',candidateId:'candidate',status,revokedAt:null}))as any;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ccsContestTimeMs, coverage, finalVerdict, readNdjson, reactionTimelineFrames, type TimedSegment } from '../src/lib/reaction-domain';
+import { ccsContestTimeMs, coverage, fetchReactionFeed, finalVerdict, readNdjson, reactionTimelineFrames, type TimedSegment } from '../src/lib/reaction-domain';
 
 const epoch = Date.parse('2026-11-04T02:30:00.000Z');
 const at = (seconds: number) => new Date(epoch + seconds * 1000);
@@ -26,6 +26,57 @@ test('invalid JSON and unbounded lines fail instead of emitting fabricated event
   const consume = async (input: string) => { for await (const _event of readNdjson(stream([new TextEncoder().encode(input)]))) { /* drain */ } };
   await assert.rejects(consume('{broken}\n'), SyntaxError);
   await assert.rejects(consume(' '.repeat(8 * 1024 * 1024 + 1)), /exceeds limit/);
+});
+
+test('live NDJSON stays connected through heartbeats and slow event handling, but times out while waiting for bytes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const signal = new AbortController();
+  let input!: ReadableStreamDefaultController<Uint8Array>, cancelled = 0;
+  const body = new ReadableStream<Uint8Array>({ start(controller) { input = controller; }, cancel() { cancelled++; } });
+  const encoder = new TextEncoder();
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    init.signal!.addEventListener('abort', () => input.error(init.signal!.reason), { once: true });
+    return new Response(body);
+  });
+  const response = await fetchReactionFeed('https://example.test/feed', { signal: signal.signal });
+  const events = readNdjson(response.body!, signal.signal, 120_000);
+  const next = events.next();
+  for (let i = 0; i < 4; i++) {
+    t.mock.timers.tick(60_000);
+    input.enqueue(encoder.encode('\n'));
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  input.enqueue(encoder.encode('{"type":"submissions"}\n{"type":"judgements"}\n'));
+  assert.equal((await next).value.type, 'submissions');
+  t.mock.timers.tick(180_000);
+  assert.equal((await events.next()).value.type, 'judgements');
+  const silent = assert.rejects(events.next(), /read timed out/);
+  t.mock.timers.tick(120_000);
+  await silent;
+  assert.equal(cancelled, 1);
+  assert.equal(body.locked, false);
+});
+
+test('a slow handshake times out, and stopping a buffered feed immediately cancels its reader', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const source = new AbortController();
+  t.mock.method(globalThis, 'fetch', (_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
+    init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+  }));
+  const handshake = assert.rejects(fetchReactionFeed('https://example.test/feed', { signal: source.signal }), /connection timed out/);
+  t.mock.timers.tick(30_000);
+  await handshake;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode('{"type":"teams"}\n{"type":"problems"}\n')); },
+    cancel() { cancelled = true; },
+  });
+  const events = readNdjson(body, source.signal, 120_000);
+  assert.equal((await events.next()).value.type, 'teams');
+  source.abort(new Error('reconfigured'));
+  assert.ok(cancelled);
+  await assert.rejects(events.next(), /reconfigured/);
+  assert.equal(body.locked, false);
 });
 
 test('submission at 0 and judgement at 15 retain exactly -3 through +25 seconds', () => {

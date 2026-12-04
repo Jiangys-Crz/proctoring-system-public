@@ -8,7 +8,7 @@ import { acknowledgeCandidateAlerts, listCandidateAlerts, listMonitorAlertPeople
 type Context = { params: Promise<{ id: string }> };
 type Scope = Parameters<typeof listMonitorAlertPeople>[0];
 const id = z.string().min(1).max(191);
-const query = z.object({ candidateId: id.optional(), alertId: id.optional(), roomId: id.optional(), status: z.enum(['pending', 'all']).default('pending'),
+const query = z.object({ candidateId: id.optional(), alertId: id.optional(), roomId: id.optional(), view: z.enum(['segments', 'playback']).default('segments'), status: z.enum(['pending', 'all']).default('pending'),
   page: z.coerce.number().int().min(1).max(10_000_000).default(1), pageSize: z.coerce.number().int().min(1).max(50).default(25) });
 const batch = z.object({ candidateId: id, ids: z.array(id).min(1).max(100) });
 
@@ -30,10 +30,10 @@ export function GET(request: Request, context: Context) {
   return admittedMonitorRead(request, () => withScope(request, context, async scope => {
     const params = query.safeParse(Object.fromEntries(new URL(request.url).searchParams));
     if (!params.success) return fail('筛选或分页参数无效', 400);
-    const { roomId, candidateId, alertId, ...filters } = params.data;
+    const { roomId, candidateId, alertId, view, ...filters } = params.data;
     if (alertId) {
       if (!candidateId) return fail('请选择考生', 400);
-      const result = await monitorAlertDetail({ ...scope, roomId }, candidateId, alertId);
+      const result = await monitorAlertDetail({ ...scope, roomId }, candidateId, alertId, view);
       return result ? ok(result) : fail('异常记录不存在或无权查看', 404);
     }
     if (!candidateId) return ok(await listMonitorAlertPeople({ ...scope, roomId }, filters));

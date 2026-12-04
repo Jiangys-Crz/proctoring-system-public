@@ -53,6 +53,13 @@ export async function deleteRecordings(user: Pick<User, 'id' | 'role'>, input: z
     await tx.mediaSegment.updateMany({ where: wholeExam ? { examId: { in: examIds }, channel: { in: [...RECORDING_CHANNELS] }, deletedAt: null } : { id: { in: doomed.map(s => s.id) }, deletedAt: null }, data: { deletedAt: now } });
     if (wholeExam) await tx.exam.updateMany({ where: { id: { in: examIds }, recordingsDeletedAt: null }, data: { recordingsDeletedAt: now } });
     const pathExamIds = new Map<string, string>();
+    const archives = wholeExam ? await tx.fullRecordingArchive.findMany({
+      where: { examId: { in: examIds } }, select: { objectPath: true, examId: true },
+    }) : [];
+    if (archives.length) {
+      await tx.fullRecordingArchive.deleteMany({ where: { examId: { in: examIds } } });
+      for (const { objectPath, examId } of archives) { paths.add(objectPath); pathExamIds.set(objectPath, examId); }
+    }
     for (const alert of selected) {
       const key = objectKey(alert.evidencePath);
       if (key) pathExamIds.set(key, alert.examId);
@@ -76,6 +83,6 @@ export async function deleteRecordings(user: Pick<User, 'id' | 'role'>, input: z
       }));
       if (jobs.length) files += (await tx.fileDeletionJob.createMany({ data: jobs, skipDuplicates: true })).count;
     }
-    return { recordings: doomed.length, files, examIds };
+    return { recordings: doomed.length + archives.length, files, examIds };
   }, { timeout: 60_000, isolationLevel: 'ReadCommitted' });
 }

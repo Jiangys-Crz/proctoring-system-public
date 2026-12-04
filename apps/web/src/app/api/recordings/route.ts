@@ -130,7 +130,7 @@ export async function GET(request: Request) {
     const manageableExamIds = new Set(exams.filter(exam => user.role === 'SUPER_ADMIN' || exam.administrators.length).map(exam => exam.id));
     const candidateIds = exams.flatMap((exam) => exam.candidates.map((candidate) => candidate.id));
     const now = new Date();
-    const [countRows, mediaCounts, cleanupCounts] = await Promise.all([
+    const [countRows, mediaCounts, cleanupCounts, archives] = await Promise.all([
       candidateIds.length ? prisma.alert.groupBy({
         by: ['candidateId'], where: { candidateId: { in: candidateIds }, evidenceDeletedAt: null }, _count: { _all: true }
       }) : [],
@@ -141,21 +141,36 @@ export async function GET(request: Request) {
         _count: { _all: true }, _sum: { byteSize: true }, _min: { liveRecordingExpiresAt: true },
       }),
       manageableExamIds.size ? prisma.fileDeletionJob.groupBy({ by: ['examId'], where: { examId: { in: [...manageableExamIds] }, kind: 'MEDIA', completedAt: null }, _count: { _all: true, lastError: true } }) : [],
+      prisma.fullRecordingArchive.groupBy({
+        by: ['examId', 'candidateId'], where: { examId: { in: examIds }, candidate: candidateScope, exam: { recordingsDeletedAt: null }, expiresAt: { gt: now } },
+        _count: { _all: true }, _sum: { byteSize: true }, _min: { expiresAt: true },
+      }),
     ]);
     const counts = new Map(countRows.map((row) => [row.candidateId || '', row._count._all]));
     const mediaByExam = new Map<string, { count: number; bytes: number; fullCount: number; nextExpiry: Date | null }>();
     const fullByCandidate = new Map<string, number>();
+    const recordingCandidates = new Set<string>();
     for (const row of mediaCounts) {
       const summary = mediaByExam.get(row.examId) || { count: 0, bytes: 0, fullCount: 0, nextExpiry: null };
       summary.count += row._count._all;
       summary.bytes += row._sum.byteSize || 0;
       if (row.fullRecording && row.candidateId && row._min.liveRecordingExpiresAt) {
         const expires = row._min.liveRecordingExpiresAt;
-        summary.fullCount += row._count._all;
         if (!summary.nextExpiry || expires < summary.nextExpiry) summary.nextExpiry = expires;
-        fullByCandidate.set(`${row.examId}:${row.candidateId}`, row._count._all);
+        recordingCandidates.add(`${row.examId}:${row.candidateId}`);
       }
       mediaByExam.set(row.examId, summary);
+    }
+    for (const row of archives) {
+      const summary = mediaByExam.get(row.examId) || { count: 0, bytes: 0, fullCount: 0, nextExpiry: null };
+      summary.fullCount += row._count._all;
+      summary.bytes += Number(row._sum.byteSize || 0);
+      const expires = row._min.expiresAt;
+      if (expires && (!summary.nextExpiry || expires < summary.nextExpiry)) summary.nextExpiry = expires;
+      mediaByExam.set(row.examId, summary);
+      const candidateKey = `${row.examId}:${row.candidateId}`;
+      fullByCandidate.set(candidateKey, row._count._all);
+      recordingCandidates.add(candidateKey);
     }
     const cleanupByExam = new Map(cleanupCounts.map(row => [row.examId, row._count]));
     return ok(exams.map((exam) => {
@@ -177,18 +192,20 @@ export async function GET(request: Request) {
               seatNo: candidate.seatNo,
               recordingCount: counts.get(candidate.id) || 0,
               fullRecordingCount: fullCount(candidate.id),
+              hasFullRecordings: recordingCandidates.has(`${exam.id}:${candidate.id}`),
               recordings: []
             }];
           })
-          .filter((candidate) => candidate.recordingCount || candidate.fullRecordingCount);
+          .filter((candidate) => candidate.recordingCount || candidate.hasFullRecordings);
         return {
           id: room.id,
           name: room.name,
           recordingCount: candidates.reduce((total, candidate) => total + candidate.recordingCount, 0),
+          hasFullRecordings: candidates.some(candidate => candidate.hasFullRecordings),
           fullRecordingCount: candidates.reduce((total, candidate) => total + candidate.fullRecordingCount, 0),
           candidates
         };
-      }).filter((room) => room.recordingCount || room.fullRecordingCount);
+      }).filter((room) => room.recordingCount || room.hasFullRecordings);
       const unassignedCandidates = exam.candidates
         .filter((candidate) => !roomCandidateIds.has(candidate.id))
         .map((candidate) => ({
@@ -199,14 +216,16 @@ export async function GET(request: Request) {
           seatNo: candidate.seatNo,
           recordingCount: counts.get(candidate.id) || 0,
           fullRecordingCount: fullCount(candidate.id),
+          hasFullRecordings: recordingCandidates.has(`${exam.id}:${candidate.id}`),
           recordings: []
         }))
-        .filter((candidate) => candidate.recordingCount || candidate.fullRecordingCount);
+        .filter((candidate) => candidate.recordingCount || candidate.hasFullRecordings);
       if (unassignedCandidates.length) {
         rooms.push({
           id: '__unassigned',
           name: '未分配考室',
           recordingCount: unassignedCandidates.reduce((total, candidate) => total + candidate.recordingCount, 0),
+          hasFullRecordings: unassignedCandidates.some(candidate => candidate.hasFullRecordings),
           fullRecordingCount: unassignedCandidates.reduce((total, candidate) => total + candidate.fullRecordingCount, 0),
           candidates: unassignedCandidates
         });
@@ -220,13 +239,14 @@ export async function GET(request: Request) {
         mediaCount: media?.count || 0,
         bytes: media?.bytes || 0,
         fullRecordingCount: media?.fullCount || 0,
+        hasFullRecordings: rooms.some(room => room.hasFullRecordings),
         fullRecordingNextExpiry: media?.nextExpiry || null,
         cleanupPending: cleanupByExam.get(exam.id)?._all || 0,
         cleanupFailed: cleanupByExam.get(exam.id)?.lastError || 0,
         recordingCount: rooms.reduce((total, room) => total + room.recordingCount, 0),
         rooms
       };
-    }).filter((exam) => Boolean(examId) || exam.recordingCount > 0 || exam.mediaCount > 0 || exam.cleanupPending > 0));
+    }).filter((exam) => Boolean(examId) || exam.recordingCount > 0 || exam.mediaCount > 0 || exam.hasFullRecordings || exam.cleanupPending > 0));
   } catch (error) {
     if (error instanceof AuthError || error instanceof UploadSecurityError) return fail(error.message, error.status);
     return fail(toErrorMessage(error), 500);

@@ -53,37 +53,50 @@ interface EventPage { items: MonitorAlert[]; total: number }
 const peoplePageSize = 25;
 const eventPageSize = 20;
 
-function useAlertPage<T>(url: string | null, poll = false, revision = '') {
+function waitingForEvidence(data: { item: MonitorAlert }) { return !!data.item.evidence?.pending; }
+
+function useAlertPage<T>(url: string | null, poll: boolean | ((data: T) => boolean) = false, revision = '', enabled = true) {
   const [result, setResult] = useState<{ url: string; revision: string; data?: T; error?: string }>();
   const refreshRef = useRef<() => Promise<void>>(async () => {});
   useEffect(() => {
-    if (!url) return;
+    if (!url || !enabled) return;
     let controller: AbortController | null = null;
+    let timer: number | undefined;
+    let needsRead = true;
     const refresh = async () => {
-      controller?.abort();
+      if (controller || document.hidden) return;
+      window.clearTimeout(timer);
       const request = new AbortController();
       controller = request;
       try {
         const data = await api<T>(url, { signal: request.signal, cache: 'no-store' });
-        if (!request.signal.aborted) setResult({ url, revision, data });
+        if (!request.signal.aborted) {
+          needsRead = typeof poll === 'function' ? poll(data) : poll;
+          setResult({ url, revision, data });
+        }
       } catch (error) {
         if (!request.signal.aborted) setResult({ url, revision, error: error instanceof Error ? error.message : '异常记录加载失败' });
-      } finally { if (controller === request) controller = null; }
+      } finally {
+        controller = null;
+        if (!request.signal.aborted && poll && needsRead && !document.hidden) timer = window.setTimeout(refresh, 10_000);
+      }
+    };
+    const whenVisible = () => {
+      if (document.hidden) window.clearTimeout(timer);
+      else if (needsRead) void refresh();
     };
     refreshRef.current = refresh;
     void refresh();
-    const whenVisible = () => { if (!document.hidden && !controller) void refresh(); };
-    const timer = poll ? window.setInterval(whenVisible, 10_000) : undefined;
-    if (poll) document.addEventListener('visibilitychange', whenVisible);
+    document.addEventListener('visibilitychange', whenVisible);
     return () => {
       controller?.abort();
-      clearInterval(timer);
+      window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', whenVisible);
       refreshRef.current = async () => {};
     };
-  }, [url, poll, revision]);
-  const current = result?.url === url && result.revision === revision ? result : undefined;
-  return { data: current?.data, error: current?.error, refresh: () => refreshRef.current() };
+  }, [url, poll, revision, enabled]);
+  const current = result?.url === url ? result : undefined;
+  return { data: current?.data, error: current?.error, revision: current?.revision, refresh: () => refreshRef.current() };
 }
 
 function Pagination({ label, page, size, total, change }: {
@@ -98,11 +111,10 @@ function Pagination({ label, page, size, total, change }: {
   </nav>;
 }
 
-export function MonitorAlertPanel({ sidebar, examId, examName, onAcknowledged, focusCandidate, onClose }: {
+export function MonitorAlertPanel({ sidebar, examId, examName, focusCandidate, onClose }: {
   sidebar: boolean;
   examId: string;
   examName: string;
-  onAcknowledged: () => Promise<void>;
   focusCandidate: (id: string) => void;
   onClose: () => void;
 }) {
@@ -114,15 +126,18 @@ export function MonitorAlertPanel({ sidebar, examId, examName, onAcknowledged, f
   const [eventPage, setEventPage] = useState(1);
   const [selected, setDetail] = useState<MonitorAlert | null>(null);
   const [busy, setBusy] = useState(false);
+  const [reviewVersion, setReviewVersion] = useState(0);
   const saving = useRef(false);
   const [actionError, setActionError] = useState('');
   const endpoint = `/api/exams/${encodeURIComponent(examId)}/monitor-alerts`;
   const query = endpoint + '?status=' + (showAll ? 'all' : 'pending');
-  const people = useAlertPage<PeoplePage>(`${query}&page=${page}&pageSize=${peoplePageSize}`, true);
+  const people = useAlertPage<PeoplePage>(selected ? null : `${query}&page=${page}&pageSize=${peoplePageSize}`, true, String(reviewVersion));
   const expanded = people.data?.people.find(person => person.candidateId === expandedId);
+  const eventRevision = expanded ? [people.revision, expanded.latestAt, expanded.pendingCount, expanded.totalCount].join('/') : '';
   const events = useAlertPage<EventPage>(expanded ? `${query}&candidateId=${encodeURIComponent(expandedId)}&page=${eventPage}&pageSize=${eventPageSize}` : null,
-    false, expanded ? [expanded.latestAt, expanded.pendingCount, expanded.totalCount].join('/') : '');
-  const evidence = useAlertPage<{item: MonitorAlert}>(selected?.candidate ? `${endpoint}?candidateId=${encodeURIComponent(selected.candidate.id)}&alertId=${encodeURIComponent(selected.id)}` : null);
+    false, eventRevision, people.revision === String(reviewVersion));
+  const listUpdating = busy || people.revision !== String(reviewVersion) || events.revision !== eventRevision;
+  const evidence = useAlertPage<{item: MonitorAlert}>(selected?.candidate ? `${endpoint}?candidateId=${encodeURIComponent(selected.candidate.id)}&alertId=${encodeURIComponent(selected.id)}&view=playback` : null, waitingForEvidence);
   const detail = selected && (evidence.data ? { ...evidence.data.item, acknowledgedAt: selected.acknowledgedAt || evidence.data.item.acknowledgedAt } : selected);
   const groups = useMemo(() => groupMonitorAlerts(events.data?.items.filter(item => !item.acknowledgedAt) || []), [events.data]);
   const groupByFirst = new Map(groups.filter(group => group.alerts.length > 1).map(group => [group.id, group.alerts]));
@@ -146,7 +161,7 @@ export function MonitorAlertPanel({ sidebar, examId, examName, onAcknowledged, f
     try {
       const updated = await api<{ acknowledgedAt: string }>(endpoint, { method: 'POST', body: JSON.stringify({ candidateId, ids }) });
       setDetail(current => current && ids.includes(current.id) ? { ...current, acknowledgedAt: updated.acknowledgedAt } : current);
-      await Promise.all([people.refresh(), events.refresh(), onAcknowledged()]);
+      setReviewVersion(value => value + 1);
     } catch (error) { setActionError(error instanceof Error ? error.message : '处理失败，请重试'); }
     finally { saving.current = false; setBusy(false); }
   }
@@ -185,7 +200,7 @@ export function MonitorAlertPanel({ sidebar, examId, examName, onAcknowledged, f
       <div><h2 id="monitor-alert-title">异常处理</h2><p>{examName}</p></div>
       <button type="button" className="button secondary icon-button" title="关闭" aria-label="关闭异常处理" onClick={onClose}><X size={18} /></button>
     </header>
-    {error && <p role="alert" className={styles.error}>{error} {(!actionError || evidence.error) && <button type="button" onClick={() => void (detail ? evidence.refresh() : Promise.all([people.refresh(), events.refresh()]))}>重试</button>}</p>}
+    {error && <p role="alert" className={styles.error}>{error} {(!actionError || evidence.error) && <button type="button" onClick={() => void (detail ? evidence.refresh() : people.error ? people.refresh() : events.refresh())}>重试</button>}</p>}
     {detail ? <div className={styles.detail} key={detail.id}>
       <button ref={backButton} type="button" className="button secondary compact-button" onClick={back}><ArrowLeft size={15} />返回列表</button>
       <section className={styles.detailCard}>
@@ -231,7 +246,7 @@ export function MonitorAlertPanel({ sidebar, examId, examName, onAcknowledged, f
                 <div className={styles.recordTools}>
                   {sidebar ? <button type="button" onClick={() => focusCandidate(person.candidateId)}><Crosshair size={14} />定位考生</button>
                     : <Link onClick={onClose} href={`/dashboard/exams/${encodeURIComponent(examId)}/monitor?candidateId=${encodeURIComponent(person.candidateId)}`}><Crosshair size={14} />定位考生</Link>}
-                  {pendingIds.length > 1 && <button type="button" disabled={busy} onClick={() => void acknowledge(person.candidateId, pendingIds)}>处理本页待确认（{pendingIds.length}）</button>}
+                  {pendingIds.length > 1 && <button type="button" disabled={listUpdating} onClick={() => void acknowledge(person.candidateId, pendingIds)}>处理本页待确认（{pendingIds.length}）</button>}
                 </div>
                 {!events.data && !events.error && <p className={styles.meta} role="status">正在加载异常记录…</p>}
                 {events.data?.items.map(alert => {
@@ -244,8 +259,8 @@ export function MonitorAlertPanel({ sidebar, examId, examName, onAcknowledged, f
                       <button type="button" id={`inspect-alert-${alert.id}`} className={styles.view} onClick={() => {
                         setDetail(alert); focusCandidate(person.candidateId);
                       }}>{alert.evidence?.videoUrl || alert.evidencePath ? <Video size={14} /> : <Eye size={14} />}查看详情</button>
-                      {!alert.acknowledgedAt && <button type="button" disabled={busy} onClick={() => void acknowledge(person.candidateId, [alert.id])}>标记已处理</button>}
-                      {sameType && sameType.length < pendingIds.length && <button type="button" disabled={busy} onClick={() => void acknowledge(person.candidateId, sameType.map(item => item.id))}>处理本页同类（{sameType.length}）</button>}
+                      {!alert.acknowledgedAt && <button type="button" disabled={listUpdating} onClick={() => void acknowledge(person.candidateId, [alert.id])}>标记已处理</button>}
+                      {sameType && sameType.length < pendingIds.length && <button type="button" disabled={listUpdating} onClick={() => void acknowledge(person.candidateId, sameType.map(item => item.id))}>处理本页同类（{sameType.length}）</button>}
                     </div>
                   </article>;
                 })}

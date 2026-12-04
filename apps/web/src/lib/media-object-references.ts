@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import type { StorageSettings } from './settings';
-import { isLiveRecordingObjectPath } from './storage';
+import { isFullRecordingArchivePath, isLiveRecordingObjectPath } from './storage';
 
 const localPrefix = '/api/uploads/file/';
 const safeKey = /^(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+$/;
@@ -42,6 +42,9 @@ export async function referencedMediaObjects(db: Prisma.TransactionClient, keys:
   const found = new Set<string>();
   if (!aliases.size) return found;
   const forms = Prisma.join([...aliases.keys()]);
+  const archiveReferences = keys.some(isFullRecordingArchivePath) ? Prisma.sql`
+    UNION SELECT objectPath FROM FullRecordingArchive WHERE objectPath IN (${forms})
+  ` : Prisma.empty;
   const otherReferences = keys.every(isLiveRecordingObjectPath) ? Prisma.empty : Prisma.sql`
     UNION SELECT identityPhotoPath FROM LoginRequest WHERE identityPhotoPath IN (${forms})
     UNION SELECT roomVideoPath FROM LoginRequest WHERE roomVideoPath IN (${forms})
@@ -57,7 +60,7 @@ export async function referencedMediaObjects(db: Prisma.TransactionClient, keys:
     SELECT objectPath AS matchedPath FROM MediaSegment WHERE deletedAt IS NULL AND objectPath IN (${forms})
     UNION SELECT m.objectPath FROM ReactionSegment l JOIN MediaSegment m ON m.id = l.segmentId WHERE m.objectPath IN (${forms})
     UNION SELECT evidencePath FROM Alert WHERE evidenceDeletedAt IS NULL AND evidencePath IN (${forms})
-    ${otherReferences} ${qaReferences}
+    ${otherReferences} ${qaReferences} ${archiveReferences}
   `;
   for (const row of rows) {
     const key = aliases.get(row.matchedPath) ?? canonicalMediaObjectKey(row.matchedPath, settings);

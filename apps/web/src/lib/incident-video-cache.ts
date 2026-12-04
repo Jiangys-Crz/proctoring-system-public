@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { lstat, mkdir, readdir, realpath, rename, rm } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import { prisma } from './db';
 import { LOCAL_RECORDING_STAGING } from './storage';
@@ -34,13 +36,13 @@ export async function findIncidentFile(id: string, expires: number, key: string)
   return null;
 }
 
-export async function saveIncidentFile(id: string, expires: number, key: string, movie: { body: Blob; partial: boolean; retry: boolean }) {
+export async function saveIncidentFile(id: string, expires: number, key: string, movie: { filename: string; partial: boolean; retry: boolean }) {
   const dir = await directory(id);
   const temporary = path.join(dir, randomUUID() + '.tmp');
   const status = movie.retry ? 'retry' : movie.partial ? 'partial' : 'complete';
   const filename = path.join(dir, expires + '-' + key + '.' + status + '.mp4');
   try {
-    await writeFile(temporary, new Uint8Array(await movie.body.arrayBuffer()), { mode: 0o600, flag: 'wx' });
+    await pipeline(createReadStream(movie.filename), createWriteStream(temporary, { mode: 0o600, flags: 'wx' }));
     await rename(temporary, filename);
   } finally { await rm(temporary, { force: true }); }
   return { filename, partial: movie.partial };

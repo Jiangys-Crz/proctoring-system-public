@@ -80,7 +80,7 @@ export async function storedAlertEvidence(alerts: Alert[], owner?: { candidateId
   return new Map(alerts.map(alert => [alert.id, evidenceWindow(alert, alert.evidenceDeletedAt ? [] : findSegments(alert), now)]));
 }
 
-export async function evidenceForAlerts(alerts: Alert[]) {
+export async function evidenceForAlerts(alerts: Alert[], view: 'segments' | 'playback' = 'segments') {
   const windows = await storedAlertEvidence(alerts);
   const urls = new Map<string, Promise<string | null | undefined>>();
   const signed = (path: string) => {
@@ -99,7 +99,7 @@ export async function evidenceForAlerts(alerts: Alert[]) {
     const videoUrl = !expired && !evidence.pending && (evidence.segments.length || legacyFile)
       ? '/api/recordings/incidents/' + encodeURIComponent(alert.id) + '/video' : null;
     return [alert.id, { ...evidence, videoUrl, legacyFile,
-      segments: await Promise.all(evidence.segments.map(async segment => ({ ...segment, objectPath: await signed(segment.objectPath) || segment.objectPath })))
+      segments: view === 'playback' ? [] : await Promise.all(evidence.segments.map(async segment => ({ ...segment, objectPath: await signed(segment.objectPath) || segment.objectPath })))
     }] as const;
   })));
 }
