@@ -1,0 +1,23 @@
+.back {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 34px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  color: var(--nova-muted);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  text-decoration: none;
+}
+
+.back svg { flex: none; }
+.back:hover { color: var(--nova-blue-hover); background: var(--nova-blue-soft); }
+.back:focus-visible { outline: 2px solid var(--nova-blue); outline-offset: 2px; }
+@media (pointer: coarse) {
+  .back { min-height: 44px; }
+}

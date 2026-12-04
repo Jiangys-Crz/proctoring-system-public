@@ -84,7 +84,11 @@ try {
   assert.equal((await request('/api/recordings', owner, 'DELETE', { examIds: [exam.id] })).status, 200);
   assert.equal((await request('/api/settings/desktop-releases', admin, 'DELETE', { ids: [old.id] })).status, 200);
   assert.equal((await request(`/api/desktop/releases/files/${old.id}.exe`)).status, 404);
-  assert.equal((await request(`/api/desktop/releases/files/${active.id}.exe`)).status, 200);
+  const installer = await request(`/api/desktop/releases/files/${active.id}.exe`, null);
+  assert.equal(installer.status, 200);
+  // Installed Windows clients check this on the wire before reading the first byte.
+  assert.equal(installer.headers.get('content-length'), String(active.size));
+  assert.deepEqual(Buffer.from(await installer.arrayBuffer()), exe);
   console.log('PASS: real HTTP authorization and origin checks; batch active-release protection; admin downloads; owner/viewer recording scopes; full-only counts; deletion endpoints and revoked downloads; browser panels and controls; no client runtime errors.');
 } finally {
   await browser?.close();

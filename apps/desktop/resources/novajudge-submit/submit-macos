@@ -25,7 +25,7 @@ function getenv(name) {
 const home = getenv("HOME") || ObjC.unwrap($.NSHomeDirectory());
 const configPath = home + "/.novajudge-submit.json";
 const defaultsPath = getenv("NOVAJUDGE_SUBMIT_SCRIPT_DIR") + "/submit-defaults.json";
-const clientVersion = "2026.11.05.2";
+const clientVersion = "2026.12.04.1";
 
 function data(text) { return $(String(text)).dataUsingEncoding($.NSUTF8StringEncoding); }
 function decode(value) {
@@ -81,7 +81,7 @@ function defaultUrl(flags, config) {
   const defaults = readJson(defaultsPath, {});
   const installed = defaults.baseUrl || defaults.url;
   if (installed) return normalizeUrl(installed);
-  throw new Error("No server URL configured. Install submit from your intranet contest site's /cli page, or run submit login --url <server>.");
+  throw new Error("No server URL configured. Install submit from your contest site's /cli page, or run submit login --url <server>.");
 }
 function parse(args, allowed) {
   const flags = {}, rest = [];
@@ -351,7 +351,7 @@ function submit(args) {
 }
 function printAccessMessage(result) {
   if (result && result.data && ["CLI_DISABLED", "CLI_DEPLOYMENT_DISABLED"].indexOf(result.data.code) !== -1) {
-    return "Printing is not enabled for the current intranet contest. Contact the administrator.";
+    return "Printing is not enabled for the current contest. Contact the administrator.";
   }
   return "Printfile requires authorization from the monitoring client. Reconnect through the monitoring client to restore printing access.";
 }
@@ -491,7 +491,7 @@ function usage(printOnly) {
       "Always displays contest, filename, team, language and UTF-8 source size; never displays source code.\n" +
       "Without --yes or a final y/n, enter y or Y to send; n, Enter or EOF cancels.\n" +
       "A final y/n supplies the confirmation. Do not combine --yes with n.\n" +
-      "Requires a current monitoring-client login and an enabled intranet CLI contest.\n" +
+      "Requires a current monitoring-client login and a CLI-enabled contest.\n" +
       "If authorization expires, reconnect through the monitoring client. Browser pairing cannot print.\n" +
       "Accepted UTF-8 files: .cpp, .c, .cc, .cxx, .java, .py (C++, C, Java, Python).\n" +
       "Maximum source size: 120000 UTF-8 bytes and 100000 UTF-16 code units; an initial BOM is removed.\n" +

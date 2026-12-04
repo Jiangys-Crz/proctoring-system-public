@@ -21,7 +21,7 @@ export async function desktopDownload(request: Request, asset: { path: string; s
       'Content-Type': 'application/octet-stream', 'Accept-Ranges': 'bytes', ETag: etag,
       'Content-Disposition': `attachment; filename="${asset.name.replace(/[^\x20-\x7e]|["\\]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(asset.name)}`,
       'X-Content-Type-Options': 'nosniff',
-      'Cache-Control': privateDownload ? 'private, no-store' : 'public, max-age=31536000, immutable',
+      'Cache-Control': privateDownload ? 'private, no-store' : 'public, max-age=31536000, immutable, no-transform',
     });
     if (!privateDownload && request.headers.get('if-none-match')?.split(',').some(value => value.trim().replace(/^W\//, '') === etag || value.trim() === '*')) {
       return new Response(null, { status: 304, headers });
@@ -32,7 +32,7 @@ export async function desktopDownload(request: Request, asset: { path: string; s
     const range = request.method === 'HEAD' || ifRange && ifRange !== etag ? null : request.headers.get('range');
     if (range) {
       const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-      const invalid = () => new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${asset.size}`, 'Accept-Ranges': 'bytes' } });
+      const invalid = () => new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${asset.size}`, 'Content-Length': '0', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' } });
       if (!match || (!match[1] && !match[2])) return invalid();
       const first = match[1] ? Number(match[1]) : undefined;
       const last = match[2] ? Number(match[2]) : undefined;

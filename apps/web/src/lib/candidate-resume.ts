@@ -34,8 +34,16 @@ export async function resumeCandidateExam(candidateId: string, actor: Pick<User,
             data: { status: 'FINISHED', endedAt: now, lockdown: false, lockdownReason: null }
           });
         }
+        // A proctor can also grant late admission from the candidate's monitor card.
+        // Resolve the same queue item atomically so another reviewer cannot reject it later.
+        const lateReviews = startedAt ? { count: 0 } : await tx.loginRequest.updateMany({
+          where: { candidateId, lateAdmission: true, status: 'REQUESTING' },
+          data: { status: 'APPROVED', reviewMode: 'MANUAL', reviewedAt: now, reviewedById: actor.id,
+            reviewedByName: actor.realName || actor.username || actor.numberId || actor.id }
+        });
         const updated = await tx.candidate.update({ where: { id: candidateId }, data: {
           ...(candidate.status === 'FINISHED' ? { status: 'OFFLINE' } : {}),
+          ...(lateReviews.count && requiresRelogin && candidate.status === 'REQUESTING' ? { status: 'NOT_REQUESTED' } : {}),
           ...(startedAt ? { startedAt } : { lateStartAllowedAt: candidate.lateStartAllowedAt || now })
         } });
         if (!await isPublicTestExam(candidate.examId, tx)) await tx.alert.create({ data: {

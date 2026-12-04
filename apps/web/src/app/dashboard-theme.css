@@ -427,3 +427,5 @@ input.settings-switch[role="switch"]:disabled { opacity: .55; cursor: default; }
   .problem-detail-layout { grid-template-columns: minmax(0, 1fr); grid-template-areas: "statement" "actions"; }
   .problem-detail-layout .problem-action-column { position: static; }
 }
+
+.problem-bank-back { margin-bottom: 12px; }

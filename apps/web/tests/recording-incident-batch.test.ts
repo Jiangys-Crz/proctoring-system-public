@@ -29,7 +29,7 @@ function reader(rows: Row[]) {
   return { db, calls, returned };
 }
 
-test('batched incident reads retain channel, session and strict 30 second boundaries in both modes', async () => {
+test('batched incident reads retain channel, session and strict 10 second boundaries in both modes', async () => {
   const segments = [
     segment('camera', 'a', 'DESKTOP_CAMERA', 2000, 3000),
     segment('nested', 'a', 'DESKTOP_SCREEN', 5000, 10_000),
@@ -41,11 +41,11 @@ test('batched incident reads retain channel, session and strict 30 second bounda
     segment('unfinished', 'a', 'DESKTOP_SCREEN', 5000, null),
   ];
   const rows = [
-    alert('exact-start', 'a', -30_000), alert('inside', 'a', -29_999), alert('screen', 'a', 9000),
+    alert('exact-start', 'a', -10_000), alert('inside', 'a', -9_999), alert('screen', 'a', 9000),
     alert('camera-alert', 'a', 2500, 'CAMERA_CAPTURE_LOST'), alert('mobile_alert_test', 'a', 12_000),
     alert('legacy-mobile', 'a', 12_500, 'SCREEN_SWITCH', '离开第二机位页面'),
-    alert('offline', 'a', 13_000, 'SECOND_CAMERA_OFFLINE'), alert('after-nested', 'a', 105_000),
-    alert('exact-end', 'a', 110_000), alert('separate-alert', 'a', 420_000),
+    alert('offline', 'a', 13_000, 'SECOND_CAMERA_OFFLINE'), alert('after-nested', 'a', 89_999),
+    alert('exact-end', 'a', 90_000), alert('separate-alert', 'a', 420_000),
     alert('other', 'b', 705_000), alert('wrong-session', 'b', 9000), alert('in-gap', 'a', 200_000),
     { ...alert('deleted', 'a', 9000), evidenceDeletedAt: date(20_000) },
   ];
@@ -56,7 +56,7 @@ test('batched incident reads retain channel, session and strict 30 second bounda
     for (const clip of segments) {
       const expected = rows.filter(row => !row.evidenceDeletedAt && clip.endedAt && clip.sessionId === row.sessionId
         && evidenceChannel(row.type, row) === clip.channel
-        && +clip.startedAt - 30_000 < +row.createdAt && +row.createdAt < +clip.endedAt + 30_000).map(row => row.id);
+        && +clip.startedAt - 10_000 < +row.createdAt && +row.createdAt < +clip.endedAt + 10_000).map(row => row.id);
       const actual = matches.get(clip.id) ?? [];
       if (mode === 'first' && expected.length) {
         assert.equal(actual.length, 1);
@@ -74,7 +74,7 @@ test('500 adjacent recordings share a single indexed time range', async () => {
   const { db, calls } = reader([alert('incident', 'session', 100_000)]);
   const matches = await incidentAlertsForSegments(db, segments, 'first');
   assert.deepEqual(calls.map(ranges => ranges.length), [1]);
-  assert.equal(matches.size, 16);
+  assert.deepEqual([...matches.keys()], ['22', '23', '24', '25', '26', '27']);
   assert.deepEqual(matches.get('25'), ['incident']);
 });
 

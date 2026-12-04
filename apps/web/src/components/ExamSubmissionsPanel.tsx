@@ -1,6 +1,6 @@
 'use client';
 
-import { formatScore } from '@cwnupaa/proctor-shared';
+import { formatContestDateTime as dateTime, formatScore } from '@cwnupaa/proctor-shared';
 import { useEffect, useRef, useState } from 'react';
 import { Ban, Flag, LoaderCircle, RotateCcw } from 'lucide-react';
 import { api } from './api';
@@ -16,14 +16,6 @@ type Submission = {
 
 type Cursor = { before: string; beforeId: string };
 type Page = { rows: Submission[]; next: Cursor | null };
-
-function dateTime(value: string) {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  const datePart = [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(part => String(part).padStart(2, '0')).join('-');
-  const timePart = [date.getHours(), date.getMinutes(), date.getSeconds()].map(part => String(part).padStart(2, '0')).join(':');
-  return `${datePart} ${timePart}`;
-}
 
 function resultText(submission: Submission) {
   if ([0, 20, 21, 22].includes(submission.status)) return submission.statusText || '等待评测';

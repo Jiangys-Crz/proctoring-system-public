@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { ArrowRight, CalendarDays, ChevronDown, Clock3, LoaderCircle, PencilLine, Plus, RefreshCw, Search, Users, Video } from 'lucide-react';
 import { api } from './api';
+import { useDashboardListState } from './useDashboardListState';
 import styles from './ExamsPageClient.module.css';
 import { compareExamStart } from '@/lib/exam-list-order';
 
@@ -18,6 +19,7 @@ const ruleLabels = { GPLT: 'GPLT', XCPC: 'XCPC', LANQIAO: 'LANQIAO', ACM: 'XCPC'
 const platformLabels = { HYDRO: '本平台答题', NOVAJUDGE: 'NovaJudge', HYDRO_BROWSER: 'HydroOJ 浏览器' };
 const statusLabels = { upcoming: '未开始', ongoing: '进行中', ended: '已结束' };
 type ExamStatus = keyof typeof statusLabels;
+const defaultFilters = { query: '', rule: '', platform: '', status: '' };
 
 function examStatus(exam: ExamSummary, now: number): ExamStatus {
   if (+new Date(exam.endAt) <= now) return 'ended';
@@ -28,12 +30,12 @@ function durationLabel(minutes: number) {
   const hours = Math.floor(minutes / 60), rest = minutes % 60;
   return [hours ? `${hours} 小时` : '', rest ? `${rest} 分钟` : ''].filter(Boolean).join(' ') || '0 分钟';
 }
-export function ExamsPageClient({ role }: { role: 'ADMIN' | 'SUPER_ADMIN' }) {
+export function ExamsPageClient({ role, userId }: { role: 'ADMIN' | 'SUPER_ADMIN'; userId: string }) {
   const [exams, setExams] = useState<ExamSummary[]>([]);
-  const [query, setQuery] = useState('');
-  const [rule, setRule] = useState('');
-  const [platform, setPlatform] = useState('');
-  const [status, setStatus] = useState<ExamStatus | ''>('');
+  const [{ query, rule, platform, status }, setFilters] = useDashboardListState('dashboard:exams:' + userId, defaultFilters);
+  function setFilter(name: keyof typeof defaultFilters, value: string) {
+    setFilters(current => ({ ...current, [name]: value }));
+  }
   const [now, setNow] = useState(() => Date.now());
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -53,29 +55,28 @@ export function ExamsPageClient({ role }: { role: 'ADMIN' | 'SUPER_ADMIN' }) {
   ).sort((a, b) => compareExamStart(a, b, now));
 
   const filtered = Boolean(keyword || rule || platform || status);
-  function clearFilters() { setQuery(''); setRule(''); setPlatform(''); setStatus(''); }
 
   return <div className={'management-page ' + styles.page}>
     <div className={'card management-toolbar ' + styles.toolbar}>
       <div className="exam-list-filters">
-        <select aria-label="考试赛制" value={rule} onChange={event => setRule(event.target.value)}>
+        <select aria-label="考试赛制" value={rule} onChange={event => setFilter('rule', event.target.value)}>
           <option value="">全部赛制</option>
           {NATIVE_CONTEST_RULES.map(value => <option key={value}>{value}</option>)}
         </select>
-        <select aria-label="考试平台" value={platform} onChange={event => setPlatform(event.target.value)}>
+        <select aria-label="考试平台" value={platform} onChange={event => setFilter('platform', event.target.value)}>
           <option value="">全部平台</option>
           {Object.entries(platformLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
       </div>
       <div className="exam-status-filters" role="group" aria-label="考试状态">
-        <button type="button" aria-pressed={status === ''} onClick={() => setStatus('')}>全部</button>
+        <button type="button" aria-pressed={status === ''} onClick={() => setFilter('status', '')}>全部</button>
         {(Object.keys(statusLabels) as ExamStatus[]).map(value => (
-          <button type="button" key={value} aria-pressed={status === value} onClick={() => setStatus(value)}>{statusLabels[value]}</button>
+          <button type="button" key={value} aria-pressed={status === value} onClick={() => setFilter('status', value)}>{statusLabels[value]}</button>
         ))}
       </div>
       <div className="management-search">
         <Search size={17} aria-hidden="true" />
-        <input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索名称或考试编号" aria-label="搜索考试名称或编号" />
+        <input type="search" value={query} onChange={event => setFilter('query', event.target.value)} placeholder="搜索名称或考试编号" aria-label="搜索考试名称或编号" />
       </div>
       <div className="management-actions">
         <button className="button secondary" disabled={loading} onClick={() => void load()}><RefreshCw size={16} className={loading ? 'spin' : ''} />{loading ? '刷新中' : '刷新'}</button>
@@ -86,7 +87,7 @@ export function ExamsPageClient({ role }: { role: 'ADMIN' | 'SUPER_ADMIN' }) {
     <div className={styles.list} aria-label="考试列表" role="region" aria-busy={loading}>
       <div className={styles.resultHeader}>
         <span>{filtered ? '筛选结果' : '全部考试'}<strong>{loading && !exams.length ? '…' : visibleExams.length}</strong></span>
-        {filtered && <button type="button" onClick={clearFilters}>清除筛选</button>}
+        {filtered && <button type="button" onClick={() => setFilters(defaultFilters)}>清除筛选</button>}
       </div>
       {visibleExams.map(exam => {
         const currentStatus = examStatus(exam, now);
@@ -94,7 +95,7 @@ export function ExamsPageClient({ role }: { role: 'ADMIN' | 'SUPER_ADMIN' }) {
         return <article className={styles.row} key={exam.id}>
           <div className={styles.identity}>
             <div className={styles.titleLine}>
-              <h2><Link prefetch={false} href={exam.canManage ? href : href + '/status'}>{exam.name}<ArrowRight size={15} aria-hidden="true" /></Link></h2>
+              <h2><Link prefetch={false} href={exam.canManage ? href : href + '/status?from=exam-list'}>{exam.name}<ArrowRight size={15} aria-hidden="true" /></Link></h2>
               <span className="management-badge" data-status={currentStatus}>{statusLabels[currentStatus]}</span>
             </div>
             <div className={styles.meta}><span>#{exam.examCode}</span><span>{ruleLabels[exam.contestRule]}</span><span>{platformLabels[exam.platform]}</span></div>
@@ -106,15 +107,15 @@ export function ExamsPageClient({ role }: { role: 'ADMIN' | 'SUPER_ADMIN' }) {
           <div className={styles.actions}>
             <details name="exam-list-actions">
               <summary><Video size={15} aria-hidden="true" />考试监考<ChevronDown size={13} aria-hidden="true" /></summary>
-              <Link prefetch={false} href={href + '/status'}>考生状态</Link>
-              <Link prefetch={false} href={href + '/monitor'}>视频监考</Link>
-              <Link prefetch={false} href={href + '/login'}>登录请求</Link>
+              <Link prefetch={false} href={href + '/status?from=exam-list'}>考生状态</Link>
+              <Link prefetch={false} href={href + '/monitor?from=exam-list'}>视频监考</Link>
+              <Link prefetch={false} href={href + '/login?from=exam-list'}>登录请求</Link>
             </details>
             {exam.canManage && <details name="exam-list-actions">
               <summary><PencilLine size={15} aria-hidden="true" />考试管理<ChevronDown size={13} aria-hidden="true" /></summary>
-              <Link prefetch={false} href={href + '/settings'}>编辑考试</Link>
-              <Link prefetch={false} href={href + '/settings/rooms'}>考室管理</Link>
-              <Link prefetch={false} href={href + '/settings/candidates'}>考生管理</Link>
+              <Link prefetch={false} href={href + '/settings?from=exam-list'}>编辑考试</Link>
+              <Link prefetch={false} href={href + '/settings/rooms?from=exam-list'}>考室管理</Link>
+              <Link prefetch={false} href={href + '/settings/candidates?from=exam-list'}>考生管理</Link>
             </details>}
           </div>
         </article>;

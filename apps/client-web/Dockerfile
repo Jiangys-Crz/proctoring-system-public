@@ -16,7 +16,6 @@ COPY apps/client-web/package.json apps/client-web/package.json
 COPY apps/web/package.json apps/web/package.json
 COPY apps/desktop/package.json apps/desktop/package.json
 COPY packages/shared/package.json packages/shared/package.json
-COPY hydro-plugin/cwnupaa-proctor-auth/package.json hydro-plugin/cwnupaa-proctor-auth/package.json
 
 RUN --mount=type=cache,id=proctor-client-pnpm,target=/pnpm/store,sharing=locked \
     PNPM_MAX_WORKERS=1 NODE_OPTIONS="--max-old-space-size=512" \

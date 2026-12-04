@@ -4,8 +4,10 @@ import { chmod, mkdir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { net, session, type DownloadItem } from 'electron';
 import { CancellationToken, type NsisUpdater } from 'electron-updater';
+import type { ElectronHttpExecutor } from 'electron-updater/out/electronHttpExecutor';
 import { validateUpdateFile, type UpdateFile } from './client-updater';
 
+const maxInstallerBytes = 1024 ** 3;
 const installerTimeoutMs = 15 * 60_000;
 const installerIdleTimeoutMs = 90_000;
 class UpdateTransportError extends Error {}
@@ -26,11 +28,20 @@ export function readUpdateManifest(url: string, timeoutMs = 15_000): Promise<any
     request.end();
   });
 }
-export async function matchesUpdateFile(filename: string, file: Pick<UpdateFile, 'size' | 'sha512'>) {
+function transferPercent(bytes: number, hint?: number) {
+  return typeof hint === 'number' && Number.isFinite(hint) && hint > 0 ? Math.min(99, bytes / hint * 100) : 0;
+}
+
+export async function matchesUpdateFile(filename: string, file: Pick<UpdateFile, 'sha512'>) {
   const info = await stat(filename).catch(() => null);
-  if (!info?.isFile() || info.size !== file.size) return false;
+  if (!info?.isFile() || info.size > maxInstallerBytes) return false;
   const digest = createHash('sha512');
-  for await (const chunk of createReadStream(filename)) digest.update(chunk);
+  let bytes = 0;
+  for await (const chunk of createReadStream(filename)) {
+    bytes += chunk.length;
+    if (bytes > maxInstallerBytes) return false;
+    digest.update(chunk);
+  }
   return digest.digest('base64') === file.sha512;
 }
 async function downloadMacAttempt(url: string, filename: string, file: UpdateFile, progress: (percent: number) => void, direct: boolean) {
@@ -53,18 +64,17 @@ async function downloadMacAttempt(url: string, filename: string, file: UpdateFil
       const received = (_event: Electron.Event, candidate: DownloadItem) => {
         if (complete) { _event.preventDefault(); candidate.cancel(); return; }
         item = candidate;
-        const size = item.getTotalBytes();
-        if (item.getURLChain().some(value => value !== url) || size > 0 && size !== file.size) {
-          finish(new Error('更新地址或文件大小已变化，请重新检查更新')); return;
+        if (item.getURLChain().some(value => value !== url)) {
+          finish(new Error('更新地址已变化，请重新检查更新')); return;
         }
         item.setSavePath(temporary);
         item.on('updated', (_event, state) => {
           if (complete) return;
           const bytes = candidate.getReceivedBytes();
-          if (bytes > file.size || candidate.getTotalBytes() > file.size) { finish(new Error('更新文件超出声明大小')); return; }
+          if (bytes > maxInstallerBytes) { finish(new Error('安装包超过 1 GiB 下载上限')); return; }
           if (bytes > receivedBytes) { receivedBytes = bytes; idle.refresh(); }
           if (state === 'interrupted') finish(new UpdateTransportError('下载连接中断，请重试'));
-          else progress(Math.min(99, bytes / file.size * 100));
+          else progress(transferPercent(bytes, file.size ?? candidate.getTotalBytes()));
         });
         item.once('done', (_event, state) => finish(state === 'completed' ? undefined : new UpdateTransportError('下载未完成，请重试')));
       };
@@ -108,13 +118,10 @@ export async function downloadWindowsInstaller(updater: NsisUpdater, file: Updat
   // installer may be requested during transfer, regardless of proxy behavior.
   network.webRequest.onBeforeRequest((details, callback) => callback({ cancel: details.url !== url }));
   network.webRequest.onHeadersReceived((details, callback) => {
-    const length = Object.entries(details.responseHeaders || {}).find(([name]) => name.toLowerCase() === 'content-length')?.[1];
     if (details.statusCode !== 200) {
       const message = `安装包下载失败（HTTP ${details.statusCode}）`;
       const retryable = [408, 429, 502, 503, 504].includes(details.statusCode);
       responseError = retryable ? new UpdateTransportError(message) : new Error(message);
-    } else if (length?.length !== 1 || length[0] !== String(file.size)) {
-      responseError = new Error('服务器返回的安装包大小与发布信息不一致，请重新检查更新');
     }
     callback({ cancel: Boolean(responseError) });
   });
@@ -123,17 +130,43 @@ export async function downloadWindowsInstaller(updater: NsisUpdater, file: Updat
     const cancellation = new CancellationToken();
     const timeout = setTimeout(() => cancellation.cancel(), installerTimeoutMs);
     const idle = setTimeout(() => cancellation.cancel(), installerIdleTimeoutMs);
-    const received = () => idle.refresh();
-    updater.on('download-progress', received);
-    try { return await updater.downloadUpdate(cancellation); }
-    catch (error) {
+    // electron-updater emits no progress events for chunked bodies. Observe
+    // the same response that it pipes through its digest and signature checks.
+    const executor = (updater as NsisUpdater & { httpExecutor: Pick<ElectronHttpExecutor, 'createRequest'> }).httpExecutor;
+    const createRequest = executor.createRequest;
+    executor.createRequest = function (options, callback) {
+      return createRequest.call(this, options, (response: Electron.IncomingMessage) => {
+        callback(response);
+        if (response.statusCode !== 200) return;
+        let bytes = 0, lastPercent = -1;
+        const hint = file.size ?? Number(response.headers['content-length']);
+        response.on('data', (chunk: Buffer) => {
+          if (cancellation.cancelled) return;
+          bytes += chunk.length;
+          if (bytes > maxInstallerBytes) {
+            responseError = new Error('安装包超过 1 GiB 下载上限');
+            cancellation.cancel();
+            return;
+          }
+          idle.refresh();
+          const percent = Math.floor(transferPercent(bytes, hint));
+          if (percent !== lastPercent) { lastPercent = percent; progress(percent); }
+        });
+        response.once('end', () => clearTimeout(idle));
+      });
+    };
+    try {
+      const paths = await updater.downloadUpdate(cancellation);
+      if (responseError) throw responseError;
+      return paths;
+    } catch (error) {
       if (responseError) throw responseError;
       if (cancellation.cancelled) throw new UpdateTransportError('安装包下载超时，请重试');
       throw error;
     } finally {
       clearTimeout(timeout);
       clearTimeout(idle);
-      updater.removeListener('download-progress', received);
+      executor.createRequest = createRequest;
       cancellation.dispose();
     }
   }
@@ -152,7 +185,7 @@ export async function downloadWindowsInstaller(updater: NsisUpdater, file: Updat
     const [installer] = installerPaths;
     if (installerPaths.length !== 1 || !await matchesUpdateFile(installer, file)) {
       if (installer) await rm(installer, { force: true });
-      throw new Error('安装包大小或校验值不一致，请重新下载');
+      throw new Error('安装包 SHA-512 校验失败，请重新下载');
     }
   } finally {
     network.webRequest.onHeadersReceived(null);

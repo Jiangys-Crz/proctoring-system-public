@@ -73,9 +73,13 @@ function exactOrigin(value: string) {
   return url.origin;
 }
 
+export function isSubmitReleaseChannel(channel?: string) {
+  return channel === 'public' || channel === 'intranet';
+}
+
 export function submitContextAllows(context: SubmitContext, login: SubmitLogin) {
   try {
-    return ['darwin', 'win32'].includes(context.platform) && context.releaseChannel === 'intranet'
+    return ['darwin', 'win32'].includes(context.platform) && isSubmitReleaseChannel(context.releaseChannel)
       && exactOrigin(login.backendOrigin) === context.selectedBackendOrigin
       && context.backendOrigin === login.backendOrigin
       && context.scope?.origin === exactOrigin(login.scope.origin)
@@ -204,7 +208,7 @@ export class NovaJudgeSubmit {
   initialize() {
     this.initialized ||= (async () => {
       if (!['darwin', 'win32'].includes(this.dependencies.context().platform)) return;
-      // Also clear our stale intranet token when this launch selected public.
+      // A fresh launch must discard the previous process’s exam authorization.
       // Ordinary browser/CLI configurations are never touched here.
       const previous = this.store.readOwned();
       if (previous) {
@@ -230,7 +234,7 @@ export class NovaJudgeSubmit {
   }
   refreshEligibility() {
     const current = this.dependencies.context();
-    if (!['darwin', 'win32'].includes(current.platform) || current.releaseChannel !== 'intranet' || current.selectedBackendOrigin !== current.backendOrigin
+    if (!['darwin', 'win32'].includes(current.platform) || !isSubmitReleaseChannel(current.releaseChannel) || !current.selectedBackendOrigin || current.selectedBackendOrigin !== current.backendOrigin
       || (this.owned && (current.scope?.origin !== this.owned.baseUrl || Number(current.scope.contestId) !== this.owned.contest.id))) void this.reset();
   }
   connect(login: SubmitLogin) {

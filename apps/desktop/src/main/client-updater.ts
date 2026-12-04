@@ -3,13 +3,12 @@ import https from 'node:https';
 import type { ClientUpdateStatus } from '../shared/types';
 
 type Target = 'mac-arm64' | 'mac-x64' | 'windows';
-export interface UpdateFile { url: string; sha512: string; size: number }
-interface NativeFile { url: string; sha512: string; size?: number }
+export interface UpdateFile { url: string; sha512: string; size?: number }
 interface Release { channel: string; target: Target; version: string; installationMode: 'manual'; notes: string; update: UpdateFile; feedUrl: string }
 interface NativeUpdater {
   autoDownload: boolean; autoInstallOnAppQuit: boolean; allowDowngrade: boolean; disableDifferentialDownload: boolean;
   on(name: string, listener: (...args: any[]) => void): unknown;
-  checkForUpdates(): Promise<null | { updateInfo: { version: string; files: NativeFile[]; packages?: unknown }; isUpdateAvailable: boolean }>;
+  checkForUpdates(): Promise<null | { updateInfo: { version: string; files: UpdateFile[]; packages?: unknown }; isUpdateAvailable: boolean }>;
   downloadInstaller?(file: UpdateFile, progress: (percent: number) => void): Promise<void>;
   downloadUpdate(): Promise<unknown>; quitAndInstall(silent?: boolean, restart?: boolean): void;
 }
@@ -35,11 +34,11 @@ export function updaterTarget(platform: string, arch: string): Target | null {
   return platform === 'win32' && ['x64', 'ia32', 'arm64'].includes(arch) ? 'windows' : null;
 }
 const versionPattern = /^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/;
-export function validateUpdateFile(file: NativeFile, origin: string, extension: string): asserts file is UpdateFile {
+export function validateUpdateFile(file: UpdateFile, origin: string, extension: string) {
   const url = new URL(file?.url, origin);
   if (url.origin !== origin || url.search || url.hash || url.username || url.password
     || !new RegExp(`^/api/desktop/releases/files/[a-f0-9-]{36}\\.${extension}$`).test(url.pathname)
-    || !/^[A-Za-z0-9+/]{86}==$/.test(file?.sha512 || '') || !Number.isSafeInteger(file?.size) || (file.size || 0) < 512 || (file.size || 0) > 1024 ** 3) throw new Error('更新包地址或校验信息无效');
+    || !/^[A-Za-z0-9+/]{86}==$/.test(file?.sha512 || '')) throw new Error('更新包地址或校验信息无效');
 }
 function readManifest(url: string, timeoutMs = 15_000): Promise<any> {
   return new Promise((resolve, reject) => {
@@ -85,7 +84,7 @@ export class ClientUpdater {
     try {
       if (!this.dependencies.packaged) {
         // Development skips release downloads, but still selects the configured
-        // backend identity used by login and intranet-only submit authorization.
+        // backend identity used by login and NovaJudge submit authorization.
         const origin = trustedUpdateOrigin(this.dependencies.origin, false);
         this.set({ phase: 'current', required: false, serverOrigin: origin,
           releaseChannel: this.dependencies.channel, message: `开发运行 · v${this.dependencies.version}` });
@@ -153,14 +152,14 @@ export class ClientUpdater {
           this.set({ phase: 'error', required: true, message: '更新下载或签名校验失败，请重新检查；如持续失败，请联系管理员' });
         }
       });
-      if (first) updater.on('download-progress', (progress: { percent: number }) => {
+      if (first && !updater.downloadInstaller) updater.on('download-progress', (progress: { percent: number }) => {
           if (this.updater === updater) this.set({ phase: 'downloading', percent: Math.max(0, Math.min(100, progress.percent || 0)), message: '正在下载最新版，完成后将打开安装向导…' });
       });
       const result = await updater.checkForUpdates();
       if (!result || !result.isUpdateAvailable || result.updateInfo.version !== release.version || result.updateInfo.packages || result.updateInfo.files.length !== 1) throw new Error('版本已变化，请重新检查更新');
       const file = result.updateInfo.files[0];
       validateUpdateFile(file, origin, 'exe');
-      if (new URL(file.url, origin).href !== new URL(release.update.url, origin).href || file.sha512 !== release.update.sha512 || file.size !== release.update.size) throw new Error('更新信息已变化，请重新检查更新');
+      if (new URL(file.url, origin).href !== new URL(release.update.url, origin).href || file.sha512 !== release.update.sha512) throw new Error('更新信息已变化，请重新检查更新');
       this.set({ phase: 'downloading', required: true, percent: 0, message: '正在下载最新版，完成后将打开安装向导…' });
       if (updater.downloadInstaller) await updater.downloadInstaller(file, percent => this.set({ percent }));
       else await updater.downloadUpdate();

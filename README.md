@@ -8,7 +8,7 @@
 首次部署请先阅读 [开源版本配置说明](OPEN_SOURCE.md)。文档和客户端中的 `example.org`、`example.test` 及局域网 IP 均为示例；请替换为自己的服务地址、密钥、AppID 和签名配置。仓库不提供现成的公网服务或安装包。
 
 
-从不含 Reaction 的旧版升级，请按下方 [Reaction 完整升级流程](#novajudge-reaction-自动录像与-ccs-授权) 完成数据库迁移、生成器安装和独立 Recorder 部署。NovaJudge 的 CCS 凭据在服务端环境配置；Hydro 原生 Reaction 使用独立 `hydro-ccs-api` 的未封榜读取密钥，见 [独立 CCS 接入](docs/hydro-ccs.md)。Hydro **直播** CCS 账号在 Hydro 系统设置中填写，ICPC Live 可以直接连接，无需 CDS。完整步骤和配置模板见 [Hydro XCPC 直播与 Reaction 使用部署说明](docs/hydro-live-deployment.md)。
+从不含 Reaction 的旧版升级，请按下方 [Reaction 完整升级流程](#novajudge-reaction-自动录像与-ccs-授权) 完成数据库迁移、生成器安装和独立 Recorder 部署。NovaJudge 的 CCS 凭据在「系统设置 → NovaJudge Event Feed 凭据」中配置，同站点的直播、大屏和 Reaction 共用。Hydro 原生 Reaction 使用独立 `hydro-ccs-api` 的未封榜读取密钥，见 [独立 CCS 接入](docs/hydro-ccs.md)。Hydro **直播** CCS 账号在 Hydro 系统设置中填写，ICPC Live 可以直接连接，无需 CDS。完整步骤和配置模板见 [Hydro XCPC 直播与 Reaction 使用部署说明](docs/hydro-live-deployment.md)。
 
 ### 考试方式与文档入口
 
@@ -90,7 +90,7 @@ NovaJudge 当前导出的 `submit_time` 没有时区，发布页的「NovaJudge 
 
 #### 升级与操作顺序
 
-1. 用 `hydrooj addon list` 确认 Hydro **实际启用的插件目录**。监考插件升级至 **0.4.1**，原生 Reaction 另安装独立 **`hydro-ccs-api 1.x`**，配置比赛清单和独立未封榜读取密钥。迁移顺序与以后只更新 CCS 的方法见 [独立 CCS 接入](docs/hydro-ccs.md)。仅更新监考 Web 不会更新 Hydro 插件。
+1. 用 `hydrooj addon list` 确认 Hydro **实际启用的插件目录**。安装使用自动登录及比赛访问控制的 **cwnupaa-proctor-auth**。带源码的外榜推送和兼容直播数据读取由 **cwnupaa-proctor-contest-data** 提供。原生 Reaction 另安装独立 **`hydro-ccs-api 1.x`**，配置比赛清单和独立未封榜读取密钥。迁移顺序与以后只更新 CCS 的方法见 [独立 CCS 接入](docs/hydro-ccs.md)。仅更新监考 Web 不会更新 Hydro 插件。
 2. 更新监考 Web 与 Recorder 的代码、依赖，执行 `pnpm db:generate`、`pnpm build:web`，按原部署方式重启 Web。已有 Reaction 和外榜表的部署，本次不新增 MySQL 结构；旧版缺表时按下方迁移流程处理，不能重置数据库。
 3. 选手机器更新监考客户端。本次修复了 Hydro 资源加载、点击题目新窗口和后退回到登录页的问题，发布时执行 `pnpm build:desktop` / `pnpm dist:desktop:win` 并安装包含这些修复的客户端；无需给 Hydro 页面另打临时兼容补丁。
 4. 为 Web 和 Recorder 配置相同的数据库和存储。HydroOJ 浏览器考试在本场「HydroOJ 接入」填写 EventFeed 密钥，其他 Hydro 原生比赛可按[独立 CCS 接入](docs/hydro-ccs.md)配置服务端授权。按[生成器部署说明](docs/reaction-generator.md)准备 Python、FFmpeg/FFprobe 和字体。在 **`apps/web` 工作目录**常驻运行 `node --env-file=.env --import tsx scripts/reaction-recorder.ts`；只启动 Web 不会处理录像队列。Docker 须显式注入配置、增加 Recorder 服务并共享存储，见下方 [Docker 说明](#5-docker-部署需要补齐的内容)。
@@ -164,10 +164,10 @@ Windows 可从仓库根目录运行现有安装脚本；若系统有多个 Pytho
 **宿主机直接运行的配置入口是 `apps/web/.env`。** 新部署尚无此文件时才从 [模板](apps/web/.env.example) 创建；已有文件只补充或修改对应键，保留数据库、存储和其他配置。下例假设 Linux 仓库位于 `/srv/proctoring-system`，生成器采用上一步的安装目录：
 
 ```dotenv
-# 必填：NovaJudge CCS 事件接口
-REACTION_CCS_ORIGIN="https://judge.example.org"
-REACTION_CCS_USERNAME="your_novajudge_super_admin"
-REACTION_CCS_PASSWORD="CHANGE_ME_TO_THAT_ACCOUNT_PASSWORD"
+# 可选：同源系统凭据缺省时使用以下服务端默认值
+# REACTION_CCS_ORIGIN="https://judge.example.org"
+# REACTION_CCS_USERNAME="your_novajudge_super_admin"
+# REACTION_CCS_PASSWORD="CHANGE_ME_TO_THAT_ACCOUNT_PASSWORD"
 
 # 生成视频必填：实际存在的生成器目录和虚拟环境 Python
 REACTION_GENERATOR_ROOT="/opt/reaction-runtime/reactions-generator"
@@ -192,9 +192,9 @@ Windows 的生成器目录和 Python 使用安装脚本输出的值，路径可�
 
 Python 生成器自身也通过 `PATH` 调用 `ffmpeg` 和 `ffprobe`，因此除上述路径设置外，Recorder 的运行环境中必须能直接找到这两个命令。队名/学校名含中文时，常规字体和粗体都需要中文覆盖。
 
-CCS 使用 **NovaJudge 全局 `SUPER_ADMIN` 账号的用户名和密码**，由 Recorder 通过服务端 HTTP Basic 读取 Event Feed。监考后台管理员账号、比赛内账号、外榜或直播 API Key、浏览器登录状态都不能代替它。凭据保留在服务器，不能提交到 Git、放进 `NEXT_PUBLIC_*` 或发送给浏览器；后台**没有 CCS 账号密码输入框**。
+在「系统设置 → NovaJudge Event Feed 凭据」保存站点根地址和 **NovaJudge 全局超级管理员账号、密码**。Recorder 和 Web 使用同一数据库及相同的 `SESSION_SECRET`。同源比赛共用这组凭据，Recorder 在连接时通过 HTTP Basic 读取 Event Feed。
 
-`REACTION_CCS_ORIGIN` 必须与该考试 NovaJudge 平台地址的 origin 完全一致（协议、主机、非默认端口；不带 `/api`、路径或末尾 `/`）。同一 origin 的多场比赛默认复用这三项，无需逐比赛授予 CCS 权限。可选 `REACTION_CCS_CREDENTIALS` 按**监考考试内部 `Exam.id`** 配置完整的 `origin/username/password`，命中时优先于三项默认值；它不是10位考试编号，也不是 NovaJudge 比赛ID。
+没有匹配站点的系统凭据时，Web 和 Recorder 使用环境配置。`REACTION_CCS_ORIGIN` 必须与该考试 NovaJudge 平台地址的 origin 完全一致（协议、主机、非默认端口；不带 `/api`、路径或末尾 `/`）。同一 origin 的多场比赛默认复用这三项，无需逐比赛授予 CCS 权限。可选 `REACTION_CCS_CREDENTIALS` 按**监考考试内部 `Exam.id`** 配置完整的 `origin/username/password`，命中时优先于三项默认值；它不是10位考试编号，也不是 NovaJudge 比赛ID。
 
 只有 `localhost`、`127.0.0.1`、`[::1]` 允许 HTTP，其他地址（包括内网 IP 和 Docker 服务名）要求有效 HTTPS。`localhost` 与 `127.0.0.1` 不互换；容器内的回环地址指容器自身。私有域名需让 Web 和 Recorder 都能解析并信任对应 CA，不关闭证书校验。逐考试覆盖的完整规则见 [CCS 授权配置说明](docs/reaction-ccs-auth.md)。
 
@@ -219,7 +219,7 @@ node --env-file=.env --import tsx scripts/reaction-recorder.ts
 
 由 AI 或部署者按该服务器现有 Compose / Caddy 覆盖文件实施以下内容：
 
-1. 将 CCS 配置通过 `environment` 或 `env_file` 显式传入 Web 和 Recorder；生成器及字体路径配置传入 Recorder。Compose 根 `.env` 默认只参与变量替换，宿主机 `apps/web/.env` 也不会自动进入容器。`environment` 的同名键优先于 `env_file`。
+1. 让 Web 和 Recorder 使用相同的数据库及 `SESSION_SECRET`。采用环境变量提供 CCS 凭据时，通过 `environment` 或 `env_file` 显式传入两个服务。生成器及字体路径配置传入 Recorder。Compose 根 `.env` 默认只参与变量替换，宿主机 `apps/web/.env` 也不会自动进入容器。`environment` 的同名键优先于 `env_file`。
 2. 为 Recorder 构建包含匹配版本的项目代码、Node/pnpm 依赖、Prisma Client、Python 3.12+、固定版本官方生成器、FFmpeg/FFprobe 与中文字体的镜像。Python 虚拟环境应在目标镜像中创建，不能直接搬用 Windows 或其他系统的虚拟环境。所有配置路径必须在运行容器内存在。
 3. 新增独立 Recorder 服务，工作目录为 `/app/apps/web`（按镜像实际目录调整），启动命令为 `node --import tsx scripts/reaction-recorder.ts`，配置重启策略。此命令读取容器已注入的环境；只有确实挂载了环境文件时才使用 `--env-file`。
 4. Recorder 接入原数据库网络，使用原来的 `DATABASE_URL` 和存储配置；本地存储挂载 **Web 正在使用的同一个上传卷**，并使用相同容器内路径和可读写的运行身份。沿用现有 Compose 项目名和覆盖文件，防止误建另一套数据库/上传卷。使用 S3 时两者须访问同一 bucket、配置及凭据。
@@ -530,7 +530,7 @@ docker compose -f docker-compose.caddy.yml logs --tail=100 web
 
 ## HydroOJ 插件部署
 
-将 [监考插件](hydro-plugin/cwnupaa-proctor-auth/README.md) 安装到 Hydro 实际启用的插件目录并重启 Hydro。在 Hydro「系统设置 → 考试监考平台」配置 API-Key，在监考后台对应浏览器考试中填入该 Key。题库与评测由监考平台直接提供。
+将 [监考插件](hydro-plugin/cwnupaa-proctor-auth/README.md) 安装到 Hydro 实际启用的插件目录并重启 Hydro。在 Hydro「系统设置 → 考试监考平台」配置 API-Key，在监考后台对应浏览器考试中填入该 Key。监考平台使用自己的题库和判题节点。Hydro 浏览器考试如需外榜推送，同时启用比赛数据插件 `cwnupaa-proctor-contest-data`。
 
 ## 域名变更后如何更新各端
 
@@ -817,13 +817,14 @@ Chromium seccomp 配置来自 [Playwright 官方容器配置](https://github.com
 - 考室支持单个创建/更新、批量 CSV 导入和删除；导入时如果填写了不存在的考号会直接拒绝，避免正式监考时静默漏分配。
 - 考试监考页支持全部考生、指定考室、未分配考生筛选；考试设置页会显示未分配考生数量和名单，用于正式数据核对。
 - 「登录请求」显示待审核和已处理记录。自动通过会标明通过方式，人工处理会显示审核人和处理时间。
-- 登录请求会拒绝超过最晚开始时间的考生、缺少必需身份材料的请求、以及同一考生已有未结束会话的重复登录。
+- 固定时间考试开考超过 15 分钟后，尚未开始考试的考生登录时会在「登录请求」中留下迟到申请。弹性考试按本场设置的最晚开始时间判断。监考选择「继续考试」后，考生可重新登录，并按考室要求提交材料；选择「拒绝」后，该考生再次登录会看到拒绝结果。考试结束后停止入场。
+- 常规登录仍会核验考室要求的身份材料，并检查同一考生是否已有未结束的会话。
 - 考试管理员可在「编辑考试」底部删除考试。点击「删除考试」后，依次确认删除意图和数据范围。考试随记录一并删除，后台清理相关存储文件，失败的清理会自动重试。
 - 本地 uploads 和对象存储返回的历史录像、身份照片、环境视频、语音消息都会在 API 层转换为可播放 URL。
 
 ### 录像保存与空间占用
 
-考试设置提供「保存完整考试录像」和「保存异常前后各 30 秒录像」，两项默认关闭。MediaMTX 直接把收到的直播流封装为约 10 秒的 fMP4 分片。只启用异常录像时，服务端临时缓存各机位的分片，告警发生后保留对应机位前后各 30 秒的画面。Reaction 从桌面屏幕与前置摄像头的同一直播流读取分片。断流期间的画面缺失，回放按原时间轴显示黑屏。公开系统测试不留存监考录像。
+考试设置提供「保存完整考试录像」和「保存异常前后各 10 秒录像」，两项默认关闭。MediaMTX 直接把收到的直播流封装为约 10 秒的 fMP4 分片。只启用异常录像时，服务端临时缓存各机位的分片，每条异常记录按发生时刻取对应机位前后各 10 秒，回放和下载共用一份 20 秒的 MP4。Reaction 从桌面屏幕与前置摄像头的同一直播流读取分片。断流期间的画面缺失，回放按原时间轴显示黑屏。公开系统测试不留存监考录像。
 
 整场录像和异常录像从分片结束起保留 15 天，由后台自动清理。Reaction 裁剪视频及合成产物默认保留 15 天，可在该考试的 Reaction 设置调整。临时缓存仍按各自的短窗口循环。可在保留期内回放和导出，完整录像支持按考试、考室或考生导出原始 MP4 和时间轴清单。登录审核所需的身份照片和环境视频按独立策略管理。
 

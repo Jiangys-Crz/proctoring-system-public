@@ -5,6 +5,7 @@
   const pending = new Map();
   let id = 0;
   let url = 'about:blank';
+  let title = '';
   let canGoForward = false;
   let ready = false;
   let placeholder;
@@ -30,10 +31,11 @@
     if (data.event === 'attached') { ready = true; return; }
     if (data.isMainFrame !== false && (data.event === 'did-navigate' || data.event === 'did-navigate-in-page')) {
       url = data.url;
+      title = data.title || '';
       canGoForward = data.canGoForward;
     }
     const event = new Event(data.event, { cancelable: true });
-    Object.assign(event, { url: data.url, errorCode: data.errorCode, isMainFrame: data.isMainFrame });
+    Object.assign(event, { url: data.url, title: data.title, errorCode: data.errorCode, isMainFrame: data.isMainFrame });
     placeholder.dispatchEvent(event);
   });
 
@@ -49,6 +51,7 @@
       src: { get: () => url, set: value => send('load', String(value), {}) },
       loadURL: { value: (target, options) => command('load', target, options || {}) },
       getURL: { value: () => url },
+      getTitle: { value: () => title },
       getWebContentsId: { value: () => ready ? 1 : 0 },
       canGoForward: { value: () => canGoForward },
       goForward: { value: () => send('forward') },

@@ -1,5 +1,6 @@
 'use client';
 
+import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { LoaderCircle, Send } from 'lucide-react';
@@ -12,6 +13,7 @@ type Problem = { id: string; pid: string; title: string; config: Record<string, 
 type RecordData = { id: string };
 
 export function ProblemSubmitPageClient({ problemId, examId }: { problemId: string; examId?: string }) {
+  const router = useRouter();
   const [problem, setProblem] = useState<Problem | null>(null); const [lang, setLang] = useState(''); const [code, setCode] = useState(''); const [error, setError] = useState(''); const [loading, setLoading] = useState(true); const [submitting, setSubmitting] = useState(false);
   const [answerFile, setAnswerFile] = useState<File>();
   const [confirm, setConfirm] = useState<{ lang: string; code: string; file?: File } | null>(null);
@@ -31,7 +33,7 @@ export function ProblemSubmitPageClient({ problemId, examId }: { problemId: stri
         body.set('lang', '_');
       } else body = JSON.stringify({ lang: confirm.lang, code: confirm.code });
       const record = await api<RecordData>(`/api/problems/${problemId}`, { method: 'POST', body });
-      window.location.assign(`/dashboard/problems/${problemId}/records/${record.id}${contextQuery}`);
+      router.push(`/dashboard/problems/${problemId}/records/${record.id}${contextQuery}`);
     } catch (e) {
       setError(e instanceof Error ? e.message : '提交失败');
       setSubmitting(false);

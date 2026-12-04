@@ -1,5 +1,4 @@
 import type { CcsEvent } from './reaction-domain';
-import { hydroReactionConnection } from './reaction-source';
 
 export type HydroReactionRecord = {
   id: string;
@@ -10,7 +9,6 @@ export type HydroReactionRecord = {
   createdAt: string;
   judgeAt: string | null;
 };
-export type HydroReactionPage = { contestId: string; records: HydroReactionRecord[]; nextAfter: string | null };
 
 // Hydro's running states (20+) must never end the capture window. A cancelled
 // submission (9) is terminal; ignored records (30) are handled as deletions.
@@ -26,33 +24,4 @@ export function hydroReactionEvents(record: HydroReactionRecord): CcsEvent[] {
     { type: 'submissions', data: { id: record.id, team_id: record.username, problem_id: record.problemId, time: record.createdAt } },
     { type: 'judgements', data: { id: `hydro-${record.id}`, submission_id: record.id, judgement_type_id: hydroReactionVerdict(record.status), end_time: record.judgeAt } },
   ];
-}
-
-export async function fetchHydroReactionPage(
-  exam: { platform: string; platformBaseUrl: string; platformContestId: string; hydroBrowserApiKey?: string | null },
-  connection: { baseUrl: string; apiKey: string },
-  since: Date, after: string | null, signal: AbortSignal,
-): Promise<HydroReactionPage> {
-  const { base, apiKey } = hydroReactionConnection(exam, connection);
-  const response = await fetch(`${base}/api/proctor/reaction-contest/${encodeURIComponent(exam.platformContestId)}`, {
-    method: 'POST', headers: { 'content-type': 'application/json', 'x-proctor-api-key': apiKey },
-    body: JSON.stringify({ since: since.toISOString(), after }), cache: 'no-store', redirect: 'error',
-    signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-  });
-  if (!response.ok) { await response.body?.cancel(); throw new Error(`HYDRO_HTTP_${response.status}`); }
-  const result = await response.json();
-  const data = result?.data;
-  if (!result?.ok || data?.contestId !== exam.platformContestId.toLowerCase() || !Array.isArray(data.records) || data.records.length > 200
-    || !(data.nextAfter === null || (typeof data.nextAfter === 'string' && /^[a-f\d]{24}$/.test(data.nextAfter) && (!after || data.nextAfter > after)))) {
-    throw new Error('REACTION_HYDRO_INVALID_RECORD');
-  }
-  let previousId = after || '';
-  for (const row of data.records) {
-    if (!row || !/^[a-f\d]{24}$/.test(row.id) || typeof row.username !== 'string' || !row.username || typeof row.problemId !== 'string'
-      || typeof row.problemLabel !== 'string' || !Number.isInteger(row.status) || typeof row.createdAt !== 'string' || !Number.isFinite(Date.parse(row.createdAt))
-      || row.id <= previousId || !(row.judgeAt === null || (typeof row.judgeAt === 'string' && Number.isFinite(Date.parse(row.judgeAt))))) throw new Error('REACTION_HYDRO_INVALID_RECORD');
-    previousId = row.id;
-  }
-  if (data.nextAfter !== null && (!data.records.length || data.nextAfter !== previousId)) throw new Error('REACTION_HYDRO_INVALID_RECORD');
-  return data;
 }

@@ -289,14 +289,7 @@ HttpResponse Exchange(const HttpUrl& url, std::string_view method, const Json& h
     CheckNetwork(WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                      WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX) != FALSE, timeoutMs);
     if (status >= 300 && status < 400) throw NetworkFailure("请求不允许重定向");
-    if (expectDownload) {
-        if (status != 200) throw NetworkFailure("安装包下载失败（HTTP " + std::to_string(status) + "）");
-        DWORD length = 0, lengthSize = sizeof(length);
-        if (WinHttpQueryHeaders(request.value, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-                WINHTTP_HEADER_NAME_BY_INDEX, &length, &lengthSize, WINHTTP_NO_HEADER_INDEX) && length != maxBytes) {
-            throw NetworkFailure("服务器返回的下载大小与发布信息不一致，请重新检查更新");
-        }
-    }
+    if (expectDownload && status != 200) throw NetworkFailure("安装包下载失败（HTTP " + std::to_string(status) + "）");
     DWORD headerSize = 0;
     std::string contentType;
     if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX,
@@ -315,7 +308,7 @@ HttpResponse Exchange(const HttpUrl& url, std::string_view method, const Json& h
         const DWORD bytes = state->bytes;
         if (bytes == 0) break;
         received += bytes;
-        if (received > maxBytes) throw NetworkFailure(expectDownload ? "更新文件超出声明大小" : "服务器响应过大，请联系监考老师");
+        if (received > maxBytes) throw NetworkFailure(expectDownload ? "更新包超过下载上限" : "服务器响应过大，请联系监考老师");
         receive(std::string_view(state->chunk.data(), bytes));
     }
     return { status, {}, std::move(contentType) };

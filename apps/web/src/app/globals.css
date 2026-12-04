@@ -837,6 +837,20 @@ textarea {
   min-height: 34px;
 }
 
+.request-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.request-history-row { grid-template-columns: minmax(0, 1fr) auto; }
+.request-row-late .request-row-main span { white-space: normal; }
+
+@media (max-width: 640px) {
+  .request-row-late { grid-template-columns: auto minmax(0, 1fr); }
+  .request-row-late .request-review-actions { grid-column: 2; }
+}
+
 .blink-dot {
   position: absolute;
   right: 8px;

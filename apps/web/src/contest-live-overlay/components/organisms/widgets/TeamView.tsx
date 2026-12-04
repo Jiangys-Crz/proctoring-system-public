@@ -17,7 +17,7 @@ import TimeLine, {
 } from "../holder/TimeLine";
 import { ContestantViewCorner } from "../../molecules/info/ContestantViewCorner";
 import { ContestantViewLine } from "../../molecules/info/ContestantViewLine";
-import { LocationRectangle } from "../../../utils/location-rectangle";
+import { pvpTeamViewTracks, type LocationRectangle } from "../../../utils/location-rectangle";
 
 const slideIn = keyframes`
     from {
@@ -218,31 +218,42 @@ const SingleContent = ({
 type PVPWrapperProps = { $isTop: boolean };
 
 const PVPGrid = styled.div<
-    { $primaryY: number; $secondaryY: number } & PVPWrapperProps
+    { $tracks: ReturnType<typeof pvpTeamViewTracks> } & PVPWrapperProps
 >`
     width: 100%;
     height: 100%;
     display: grid;
-    grid-template-columns: ${(props) =>
-            (props.$primaryY / c.PVP_ASPECT_RATIO_HEIGHT) *
-            c.PVP_ASPECT_RATIO_WIDTH}px ${(props) =>
-            (props.$secondaryY / c.PVP_ASPECT_RATIO_HEIGHT) *
-            c.PVP_ASPECT_RATIO_WIDTH}px;
-    grid-template-rows: ${(props) =>
-        props.$isTop
-            ? `${props.$secondaryY}px 1fr ${c.PVP_TABLE_ROW_HEIGHT * c.PVP_TABLE_ROW_HEIGHT_MULTIPLIER}px ${c.PVP_TABLE_ROW_HEIGHT * c.PVP_TABLE_ROW_HEIGHT_OFFSET_MULTIPLIER}px`
-            : `${c.PVP_TABLE_ROW_HEIGHT * c.PVP_TABLE_ROW_HEIGHT_OFFSET_MULTIPLIER}px ${c.PVP_TABLE_ROW_HEIGHT * c.PVP_TABLE_ROW_HEIGHT_MULTIPLIER}px 1fr ${props.$secondaryY}px`};
+    grid-template-columns: ${props => props.$tracks.primaryWidth}px minmax(0, 1fr);
+    grid-template-rows: ${({ $tracks, $isTop }) => {
+        const rows = [`${$tracks.secondaryHeight}px`, "minmax(0, 1fr)", `${$tracks.statusHeight}px`, `${$tracks.offsetHeight}px`];
+        return ($isTop ? rows : rows.reverse()).join(" ");
+    }};
     z-index: 1;
     border-radius: ${c.GLOBAL_BORDER_RADIUS};
     overflow: hidden;
 `;
 
-const PVPPrimaryMediaWrapper = styled.div<PVPWrapperProps>`
+const PVPMediaCell = styled.div`
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+
+    > div, > div > video, > div > img {
+        width: 100%;
+        height: 100%;
+    }
+    video, img {
+        display: block;
+        object-fit: contain;
+    }
+`;
+
+const PVPPrimaryMediaWrapper = styled(PVPMediaCell)<PVPWrapperProps>`
     grid-column: 1 / 2;
     grid-row: ${(props) => (props.$isTop ? "1 / 4" : "2 / 5")};
 `;
 
-const PVPSecondaryMediaWrapper = styled.div<PVPWrapperProps>`
+const PVPSecondaryMediaWrapper = styled(PVPMediaCell)<PVPWrapperProps>`
     grid-column: 2;
     grid-row: ${(props) => (props.$isTop ? "1 / 2" : "4 / 5")};
 `;
@@ -251,6 +262,7 @@ const PVPTaskStatusWrapper = styled.div<PVPWrapperProps>`
     position: absolute;
     width: 100%;
     height: ${c.PVP_TABLE_ROW_HEIGHT * 3 + "px"};
+    max-height: 50%;
     top: ${(props) => (props.$isTop ? "auto" : 0)};
     bottom: ${(props) => (!props.$isTop ? "auto" : 0)};
     z-index: 2;
@@ -299,20 +311,14 @@ const PVPContent = ({
     position,
 }: CommonContentProps) => {
     const isTop = position === TeamViewPosition.PVP_TOP;
-    const primaryY = location.sizeY - 0.5 * c.PVP_TABLE_ROW_HEIGHT;
-    const secondaryY =
-        ((location.sizeX -
-            ((location.sizeY - 0.5 * c.PVP_TABLE_ROW_HEIGHT) / 9) * 16) /
-            16) *
-        9;
+    const tracks = pvpTeamViewTracks(location, c, showTimeLine);
     const hasPrimary = (primary?.length ?? 0) > 0;
     const hasSecondary = (secondary?.length ?? 0) > 0;
     const hasAchievement = (achievement?.length ?? 0) > 0;
     return (
         <>
             <PVPGrid
-                $primaryY={primaryY}
-                $secondaryY={secondaryY}
+                $tracks={tracks}
                 $isTop={isTop}
             >
                 {hasPrimary && (
@@ -350,7 +356,7 @@ const PVPContent = ({
                     <ContestantViewLine
                         teamId={teamId}
                         isTop={isTop}
-                        tasksContainerY={(secondaryY / 9) * 16}
+                        tasksContainerY={tracks.secondaryWidth}
                     />
                 </PVPTaskStatusWrapper>
             )}

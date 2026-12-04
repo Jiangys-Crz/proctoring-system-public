@@ -2,9 +2,8 @@ import type { Exam, Prisma, ReactionConfig } from '@prisma/client';
 import { prisma } from './db';
 import { eventHash } from './reaction-domain';
 import { acceptReactionEvent } from './reaction-events';
-import { fetchHydroReactionPage, hydroReactionEvents, type HydroReactionRecord } from './reaction-hydro';
+import { hydroReactionEvents, type HydroReactionRecord } from './reaction-hydro';
 import { reactionSource } from './reaction-source';
-import { getHydroSettings } from './settings';
 
 type ConfiguredExam = Exam & { reactionConfig: ReactionConfig | null };
 export type HydroReactionPollState = { cutover: number; hashes: Map<string, string>; known: Set<string> };
@@ -33,14 +32,11 @@ function problemLabel(order: number) {
  * metadata only; unchanged rows do not acquire an exam lock or write events.
  * Only a complete successful scan may declare a submission deleted. */
 export async function pollHydroReactions(exam: ConfiguredExam, signal: AbortSignal, state: HydroReactionPollState) {
-  if (+exam.reactionConfig!.initializedAt! !== state.cutover) throw new Error('REACTION_SOURCE_CHANGED');
+  if (reactionSource(exam) !== 'LOCAL_HYDRO' || +exam.reactionConfig!.initializedAt! !== state.cutover) throw new Error('REACTION_SOURCE_CHANGED');
   const seen = new Set<string>();
   const problemHashes = new Map<string, string>();
   const accept = async (row: HydroReactionRecord) => {
     signal.throwIfAborted();
-    // Mongo ObjectIds have one-second precision; the endpoint rounds down its
-    // lower bound, while this exact cutover suppresses pre-enable submissions.
-    if (Date.parse(row.createdAt) < state.cutover) return;
     seen.add(row.id);
     const hash = eventHash(row);
     if (state.hashes.get(row.id) === hash) return;
@@ -55,28 +51,18 @@ export async function pollHydroReactions(exam: ConfiguredExam, signal: AbortSign
     state.known.add(row.id);
   };
   let after: string | null = null;
-  if (reactionSource(exam) === 'HYDRO_CONTEST') {
-    const connection = await getHydroSettings();
-    do {
-      signal.throwIfAborted();
-      const page = await fetchHydroReactionPage(exam, connection, new Date(state.cutover), after, signal);
-      for (const row of page.records) await accept(row);
-      after = page.nextAfter;
-    } while (after);
-  } else {
-    do {
-      signal.throwIfAborted();
-      const rows: Prisma.ContestSubmissionGetPayload<{ select: typeof localSelect }>[] = await prisma.contestSubmission.findMany({
-        where: { examId: exam.id, createdAt: { gte: new Date(state.cutover) }, isHistoricalCopy: false, ...(after ? { id: { gt: after } } : {}) },
-        orderBy: { id: 'asc' }, take: 200,
-        select: localSelect,
-      });
-      for (const row of rows) await accept({ id: row.id, username: row.candidateExamNumber || row.candidate.examNumber,
-        problemId: row.problemId, problemLabel: row.problem.label || problemLabel(row.problem.order), status: row.status,
-        createdAt: row.createdAt.toISOString(), judgeAt: row.judgeAt?.toISOString() || null });
-      after = rows.length === 200 ? rows[rows.length - 1].id : null;
-    } while (after);
-  }
+  do {
+    signal.throwIfAborted();
+    const rows: Prisma.ContestSubmissionGetPayload<{ select: typeof localSelect }>[] = await prisma.contestSubmission.findMany({
+      where: { examId: exam.id, createdAt: { gte: new Date(state.cutover) }, isHistoricalCopy: false, ...(after ? { id: { gt: after } } : {}) },
+      orderBy: { id: 'asc' }, take: 200,
+      select: localSelect,
+    });
+    for (const row of rows) await accept({ id: row.id, username: row.candidateExamNumber || row.candidate.examNumber,
+      problemId: row.problemId, problemLabel: row.problem.label || problemLabel(row.problem.order), status: row.status,
+      createdAt: row.createdAt.toISOString(), judgeAt: row.judgeAt?.toISOString() || null });
+    after = rows.length === 200 ? rows[rows.length - 1].id : null;
+  } while (after);
   for (const id of state.known) {
     if (seen.has(id)) continue;
     signal.throwIfAborted();

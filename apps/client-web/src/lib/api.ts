@@ -1,7 +1,10 @@
+import { ServerClock } from '@cwnupaa/proctor-shared';
+
 export interface ApiEnvelope<T> {
   ok: boolean;
   data: T;
   message?: string;
+  serverNow?: string;
 }
 
 export function normalizeApiBase(value: string) {
@@ -125,20 +128,12 @@ export function absoluteMediaUrl(apiBase: string, value: string) {
   return `${normalizeApiBase(apiBase)}${value.startsWith('/') ? '' : '/'}${value}`;
 }
 
-export class ClientApi {
-  private serverClock?: { serverAt: number; observedAt: number; lastRead: number };
-
-  now() {
-    const clock = this.serverClock;
-    if (!clock) return Date.now();
-    clock.lastRead = Math.max(clock.lastRead, clock.serverAt + Math.max(0, performance.now() - clock.observedAt));
-    return clock.lastRead;
-  }
-
+export class ClientApi extends ServerClock {
   constructor(
     public base: string,
     public token = ''
   ) {
+    super();
     this.base = normalizeApiBase(base);
   }
 
@@ -172,13 +167,8 @@ export class ClientApi {
       const body = (await response.json().catch(() => null)) as ApiEnvelope<T> | null;
       if (!response.ok || !body?.ok) throw new ClientApiError(body?.message || `请求失败（${response.status}）`, response.status);
       const data = body.data;
-      if (data && typeof data === 'object' && 'serverNow' in data && typeof data.serverNow === 'string') {
-        const serverAt = Date.parse(data.serverNow);
-        const previous = this.serverClock;
-        if (Number.isFinite(serverAt) && (!previous || serverAt > previous.serverAt)) {
-          this.serverClock = { serverAt, observedAt: performance.now(), lastRead: previous?.lastRead ?? serverAt };
-        }
-      }
+      if (data && typeof data === 'object' && 'serverNow' in data) this.synchronizeClock(data.serverNow);
+      this.synchronizeClock(body.serverNow);
       return data;
     } finally {
       clearTimeout(timeout);

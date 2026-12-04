@@ -1,3 +1,4 @@
+import { reviewLateAdmission } from '@/lib/late-admission';
 import { effectiveEnd } from '@/lib/contest-rules';
 import { withSessionWrite, SessionWriteQueueError } from '@/lib/session-write';
 import { z } from 'zod';
@@ -24,11 +25,15 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     const { id } = await context.params;
     const input = await parseBody(request, ReviewSchema);
     const loginRequest = await prisma.loginRequest.findUnique({
-      where: { id }, select: { candidateId: true, examId: true, status: true },
+      where: { id }, select: { candidateId: true, examId: true, status: true, lateAdmission: true },
     });
     if (!loginRequest) return fail('登录请求不存在', 404);
     if (!(await canAccessCandidate(user, loginRequest.candidateId))) return fail('无权审核该考生', 403);
     if (loginRequest.status !== 'REQUESTING') return fail('登录请求已处理或客户端会话已注销，请重新登录', 409);
+
+    if (loginRequest.lateAdmission) {
+      return ok(await reviewLateAdmission(id, loginRequest.candidateId, input.approved, input.reason, user.id, reviewedByName));
+    }
 
     const boundSession = await prisma.clientSession.findFirst({ where: { loginRequestId: id },
       orderBy: { createdAt: 'desc' }, select: { id: true, isHistoricalCopy: true } });

@@ -38,7 +38,7 @@ export async function GET(request: Request) {
       const rows = await prisma.loginRequest.findMany({
         where: { ...where, ...(cursor ? { OR: [{ createdAt: { lt: cursor.createdAt } }, { createdAt: cursor.createdAt, id: { lt: cursor.id } }] } : {}) },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: pageSize + 1,
-        select: { id: true, status: true, createdAt: true, reviewedAt: true, reviewMode: true, reviewedByName: true,
+        select: { id: true, status: true, lateAdmission: true, createdAt: true, reviewedAt: true, reviewMode: true, reviewedByName: true,
           reviewedById: true, memberName: true, rejectReason: true,
           candidate: { select: { id: true, name: true, teamName: true, examNumber: true } },
           reviewedBy: { select: { realName: true, nickname: true, username: true, numberId: true } },

@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { contestLiveViewerUnchanged } from '../src/lib/contest-live-access';
+import { contestLiveBroadcast } from '../src/lib/contest-live-broadcast';
+import type { ContestLiveData } from '../src/lib/contest-live-contract';
 import { revokeInvalidContestLiveSchedule } from '../src/lib/contest-live-config';
 import { contestLiveSourceUnchanged, readContestLiveData } from '../src/lib/contest-live-data';
 import { allowContestLiveMediaSession, authorizeContestLiveMediaToken, canUseContestLiveMedia, pruneContestLiveRosterConnections } from '../src/lib/contest-live-media';
 import { defaultContestLiveSettings, mergeContestLiveSettings, readContestLiveConfig } from '../src/lib/contest-live-settings';
 import { prisma } from '../src/lib/db';
+import { monitorLiveStatus } from '../src/lib/monitor-live-status';
 import {
   assertContestLiveTarget, createContestLiveMediaToken, signContestLiveTarget, verifyContestLiveMediaToken,
   matchesContestDisplayHistoryLogo, signContestDisplayHistoryLogo,
@@ -13,6 +16,49 @@ import {
 
 const freezeAt = '2026-11-17T09:00:00.000Z';
 const timing = { startAt: new Date('2026-11-17T08:00:00Z'), endAt: new Date('2026-11-17T10:00:00Z') };
+
+test('two-team media keeps ready channels across member sessions for preview and signed viewers', async t => {
+  const teams = ['A', 'B'].map(id => ({ id, account: id, accounts: [id], candidateIds: [id + '1', id + '2'],
+    name: id, organization: '', group: '', members: [], isOutOfContest: false }));
+  const data: ContestLiveData = {
+    exam: { id: 'exam', name: 'fixture', source: 'nova', startAt: timing.startAt.toISOString(), endAt: timing.endAt.toISOString(),
+      beforeStart: false, frozen: false, freezeAt, scoring: 'icpc' },
+    teams, standings: [], problems: [], submissions: [], timeline: [], statistics: [], updatedAt: null, sourceError: null,
+  };
+  const sessions = teams.flatMap(team => team.candidateIds.map(candidateId => ({ id: candidateId, candidateId, status: 'IN_EXAM' })));
+  const findSessions = prisma.clientSession.findMany;
+  const findPhotos = prisma.contestLivePhoto.findMany;
+  t.after(() => { prisma.clientSession.findMany = findSessions; prisma.contestLivePhoto.findMany = findPhotos; });
+  prisma.clientSession.findMany = (async () => sessions) as never;
+  prisma.contestLivePhoto.findMany = (async () => []) as never;
+  t.mock.method(monitorLiveStatus, 'readyChannels', async () => ({ available: true, bySession: new Map([
+    ['A1', ['DESKTOP_SCREEN']], ['A2', ['DESKTOP_CAMERA']],
+    ['B1', ['DESKTOP_CAMERA']], ['B2', ['DESKTOP_SCREEN', 'DESKTOP_CAMERA']],
+  ]) }));
+  const settings = mergeContestLiveSettings(defaultContestLiveSettings, {
+    teamMode: 'pvp', selectedTeamIds: ['A', 'B'], mediaMode: 'both', freeze: { at: freezeAt },
+  });
+  for (const grant of [
+    { manage: true, access: null, key: null }, { manage: false, access: 'obs-grant', key: 'obs-key' },
+  ] as const) {
+    const response = await contestLiveBroadcast(data, { settings, mediaAllowed: true, obsKeyActive: true, ...grant });
+    for (const team of response.contest.teams) {
+      for (const [channel, media] of [['DESKTOP_SCREEN', team.media.screenUrl], ['DESKTOP_CAMERA', team.media.cameraUrl]] as const) {
+        assert.ok(media, `${team.id} ${channel} has a ready publisher`);
+        const url = new URL(media, 'https://example.test');
+        const session = team.id === 'B' ? 'B2' : channel === 'DESKTOP_SCREEN' ? 'A1' : 'A2';
+        assert.equal(url.pathname, grant.manage ? '/api/media/whep' : '/api/exams/exam/contest-live/whep');
+        assert.equal(url.searchParams.get('sessionId'), session);
+        assert.equal(url.searchParams.get('channel'), channel);
+        if (!grant.manage) {
+          assert.equal(url.searchParams.get('teamId'), team.id);
+          assert.equal(url.searchParams.get('key'), 'obs-key');
+          assertContestLiveTarget(url.searchParams.get('target')!, 'exam', team.id, session, channel, 'obs-grant');
+        }
+      }
+    }
+  }
+});
 
 test('viewing permissions require a configured freeze, current scene, channel and grant', () => {
   const obsKeyHash = 'fixture-key-hash';

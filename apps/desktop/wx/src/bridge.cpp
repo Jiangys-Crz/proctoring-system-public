@@ -166,10 +166,15 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl> {
         if (!stopping) publish({ { "channel", channel }, { "value", value } });
     }
 
+    static bool SubmitBackendMatches(const Json& status, const std::string& examBackend) {
+        const auto channel = Text(status, "releaseChannel");
+        return (channel == "public" || channel == "intranet") && !examBackend.empty() &&
+               Text(status, "serverOrigin") == examBackend;
+    }
+
     void PublishUpdate(const Json& patch) {
         Post([patch](Impl& bridge) {
-            if (!bridge.submitBackend.empty() &&
-                (Text(patch, "releaseChannel") != "intranet" || Text(patch, "serverOrigin") != bridge.submitBackend))
+            if (!bridge.submitBackend.empty() && !SubmitBackendMatches(patch, bridge.submitBackend))
                 bridge.ResetSubmit();
             bridge.Push("client-update:status", patch);
         });
@@ -177,8 +182,7 @@ struct Bridge::Impl : std::enable_shared_from_this<Bridge::Impl> {
 
     void ConnectSubmit(NovaJudgeLogin login) {
         const auto state = updater.Status();
-        if (Text(state, "releaseChannel") != "intranet" || login.backendOrigin.empty() ||
-            Text(state, "serverOrigin") != login.backendOrigin) {
+        if (!SubmitBackendMatches(state, login.backendOrigin)) {
             ResetSubmit();
             return;
         }

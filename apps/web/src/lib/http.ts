@@ -19,8 +19,11 @@ function withCors(init?: ResponseInit) {
   };
 }
 
-export function ok<T>(data: T, init?: ResponseInit) {
-  return NextResponse.json({ ok: true, data: stripCredentialHashes(data) }, withCors(init));
+export function ok<T>(data: T, { includeServerTime, ...init }: ResponseInit & { includeServerTime?: boolean } = {}) {
+  return NextResponse.json({
+    ok: true, data: stripCredentialHashes(data),
+    ...(includeServerTime ? { serverNow: new Date().toISOString() } : {})
+  }, withCors(init));
 }
 
 export function fail(message: string, status = 400, details?: unknown) {

@@ -2,6 +2,7 @@
 
 import { formatScore, NATIVE_SUBMISSION_LANGUAGES } from '@cwnupaa/proctor-shared';
 
+import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { memo, useEffect, useMemo, useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
@@ -56,6 +57,7 @@ function normalizeHtmlImages(html: string, problemId: string) { return sanitizeS
 const HydroMarkdownContent = memo(function HydroMarkdownContent({ content, problemId }: { content: string; problemId: string }) { const parsed = parseHydroSamples(content); const chunks = parsed.markdown.split(/(\[\[HYDRO_SAMPLE_[^\]]+\]\])/g); return <>{chunks.map((chunk, index) => { const token = chunk.match(/^\[\[HYDRO_SAMPLE_(.+)\]\]$/); if (!token) return chunk ? <div className="hydro-markdown" key={index}><ReactMarkdown urlTransform={(url, key, node) => markdownUrlTransform(url, key, node, problemId)} components={{ code: MarkdownCode, img: ({ src, alt }: any) => <img src={String(src || '')} alt={alt || ''} loading="lazy" /> }} remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeStatementUnderline, rehypeKatex]}>{chunk}</ReactMarkdown></div> : null; const sample = parsed.samples[token[1]] || {}; return <div className="hydro-sample" key={index}><div className="hydro-sample-title">样例 {token[1]}</div><div className="hydro-sample-grid">{sample.input !== undefined ? <div><span>输入</span><CodePreview code={sample.input} language="text" copyable /></div> : null}{sample.output !== undefined ? <div><span>输出</span><CodePreview code={sample.output} language="text" copyable /></div> : null}</div></div>; })}</>; });
 
 export function ProblemDetailPageClient({ problemId, canManage = false, examId }: { problemId: string; canManage?: boolean; examId?: string }) {
+  const router = useRouter();
   const [problem, setProblem] = useState<Problem | null>(null); const [record, setRecord] = useState<RecordData | null>(null); const [answers, setAnswers] = useState<Record<string, string | string[]>>({}); const [error, setError] = useState(''); const [loading, setLoading] = useState(true); const [submitting, setSubmitting] = useState(false); const [showSubmit, setShowSubmit] = useState(false); const [rejudging, setRejudging] = useState(false); const [rejudgeMessage, setRejudgeMessage] = useState('');
   const bankActions = canManage || !examId;
   const contextQuery = examId ? `?examId=${encodeURIComponent(examId)}` : '';
@@ -105,7 +107,7 @@ export function ProblemDetailPageClient({ problemId, canManage = false, examId }
     setError('');
     try {
       const result = await api<RecordData>(`/api/problems/${problem.id}`, { method: 'POST', body: JSON.stringify({ lang: '_', code: yamlAnswer(answers) }) });
-      window.location.assign(`/dashboard/problems/${problem.id}/records/${result.id}${contextQuery}`);
+      router.push(`/dashboard/problems/${problem.id}/records/${result.id}${contextQuery}`);
     } catch (e) {
       setError(e instanceof Error ? e.message : '提交失败');
       setSubmitting(false);

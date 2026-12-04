@@ -6,19 +6,20 @@ import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { ArrowRight, Database, LoaderCircle, Plus, RefreshCw, Search, Upload, X } from 'lucide-react';
 import { api } from './api';
+import { useDashboardListState } from './useDashboardListState';
 import { problemTypeLabel } from '@cwnupaa/proctor-shared';
 
 const pageSize = 50;
+const defaultPosition = { query: '', cursors: [] as string[] };
 
 type Problem = { id: string; pid: string; title: string; config: Record<string, unknown>; tags: string[]; difficulty: number; score?: number };
 
-export function ProblemsPageClient() {
+export function ProblemsPageClient({ userId }: { userId: string }) {
   const [items, setItems] = useState<Problem[]>([]);
-  const [query, setQuery] = useState('');
+  const [{ query, cursors }, setPosition] = useDashboardListState('dashboard:problems:' + userId, defaultPosition);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
-  const [cursors, setCursors] = useState<string[]>([]);
   const [revision, setRevision] = useState(0);
   const before = cursors.at(-1);
 
@@ -47,7 +48,7 @@ export function ProblemsPageClient() {
   }, [before, query, revision]);
 
   const refresh = () => setRevision(value => value + 1);
-  const setSearch = (value: string) => { setQuery(value); setCursors([]); };
+  const setSearch = (value: string) => setPosition({ query: value, cursors: [] });
   const rows = items.slice(0, pageSize);
 
   return <div className="problems-page grid management-page">
@@ -91,10 +92,10 @@ export function ProblemsPageClient() {
         {loading && !items.length ? Array.from({ length: 5 }, (_, index) => <tr className="problem-skeleton-row" key={index}><td colSpan={7}><span /></td></tr>) : null}
       </tbody></table></div>
       {cursors.length || items.length > pageSize ? <div className="management-actions">
-        <button className="button secondary" disabled={loading || !cursors.length} onClick={() => setCursors(value => value.slice(0, -1))}>上一页</button>
+        <button className="button secondary" disabled={loading || !cursors.length} onClick={() => setPosition(current => ({ ...current, cursors: current.cursors.slice(0, -1) }))}>上一页</button>
         <button className="button secondary" disabled={loading || items.length <= pageSize} onClick={() => {
           const last = rows.at(-1);
-          if (last) setCursors(value => [...value, last.id]);
+          if (last) setPosition(current => ({ ...current, cursors: [...current.cursors, last.id] }));
         }}>下一页</button>
       </div> : null}
     </section>

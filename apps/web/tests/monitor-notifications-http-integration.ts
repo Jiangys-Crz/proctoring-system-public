@@ -21,14 +21,14 @@ try {
     platform: 'HYDRO', platformBaseUrl: 'https://judge.invalid', platformContestId: marker,
     contestType: 'INDIVIDUAL', contestRule: 'XCPC', rules: '', requireMiniProgram: false, requireFrontCamera: false,
   } }); examId = exam.id;
-  const candidate = await prisma.candidate.create({ data: { examId, examNumber: '001', seatNo: '001', name: '提醒测试考生', password: marker,
+  const candidate = await prisma.candidate.create({ data: { examId, examNumber: '001', seatNo: '001', name: '提醒测试考生', teamName: '共同队伍', password: marker,
     abnormal: true, status: 'ONLINE_ABNORMAL', startedAt: new Date(now - 500_000) } });
   const session = await prisma.clientSession.create({ data: { examId, candidateId: candidate.id, status: 'IN_EXAM',
-    startedAt: new Date(now - 500_000), lastDesktopSeenAt: new Date(now + 600_000) } });
+    approvedAt: new Date(now - 510_000), startedAt: new Date(now - 500_000), lastDesktopSeenAt: new Date(now + 600_000) } });
   const other = await prisma.candidate.create({ data: { examId, examNumber: '002', seatNo: '002', name: '另一个考生', password: marker,
     status: 'ONLINE_NORMAL', startedAt: new Date(now - 500_000) } });
   await prisma.clientSession.create({ data: { examId, candidateId: other.id, status: 'IN_EXAM',
-    startedAt: new Date(now - 500_000), lastDesktopSeenAt: new Date(now + 600_000) } });
+    approvedAt: new Date(now - 510_000), startedAt: new Date(now - 500_000), lastDesktopSeenAt: new Date(now + 600_000) } });
   const longAlert = '检测到禁止的进程：' + '非常长的进程名 '.repeat(80) + '完整详情末尾';
   const duplicates = Array.from({ length: 4 }, (_, index) => ({ id: `${marker}-${index}`, examId, candidateId: candidate.id, sessionId: session.id,
     type: 'PROCESS_POLICY' as const, message: '检测到禁止的进程', severity: 3, createdAt: new Date(now - 240_000 + index * 10_000) }));
@@ -36,6 +36,17 @@ try {
     { ...duplicates[0], id: `${marker}-severe`, severity: 5, message: longAlert, createdAt: new Date(now - 200_000) },
     ...Array.from({ length: 90 }, (_, index) => ({ ...duplicates[0], id: `${marker}-handled-${index}`, acknowledgedAt: new Date(now), createdAt: new Date(now - index * 1000) }))] });
 
+  const historyCandidates = Array.from({ length: 25 }, (_, index) => ({
+    id: `${marker}-history-${index}`, examId, examNumber: String(index + 3).padStart(3, '0'), seatNo: String(index + 3).padStart(3, '0'),
+    name: index === 1 ? null : index ? '历史考生 ' + index : candidate.name,
+    teamName: index === 1 ? '共享队伍账号' : index ? null : candidate.teamName, password: marker,
+  }));
+  await prisma.candidate.createMany({ data: historyCandidates });
+  await prisma.alert.createMany({ data: [
+    ...historyCandidates.map((person, index) => ({ ...duplicates[0], id: person.id + '-alert', candidateId: person.id, sessionId: null,
+      message: '独立的历史事件 ' + person.examNumber, createdAt: new Date(now - 100_000 - index), acknowledgedAt: new Date(now) })),
+    { ...duplicates[0], id: marker + '-unbound', candidateId: null, sessionId: null, message: '无归属告警，不应归入其他考生' },
+  ] });
   browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 1080 } });
   context.setDefaultTimeout(30_000);
@@ -80,23 +91,39 @@ try {
   let voiceReads = 0;
   page.on('request', request => { if (new URL(request.url()).pathname === '/api/voice') voiceReads++; });
   await page.goto(new URL(`/dashboard/exams/${examId}/status`, base).href, { waitUntil: 'domcontentloaded' });
+  let singleAlertReads = 0;
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith('/monitor-alerts') && url.searchParams.has('alertId')) singleAlertReads++;
+  });
   await page.getByRole('button', { name: /^异常提醒/ }).click();
   const panel = page.locator('.monitor-alert-panel');
-  await panel.getByText('同类异常 4 次', { exact: true }).waitFor();
-  assert.equal(await panel.locator('article').count(), 2, 'severity escalation stays separate from the collapsed burst');
-  assert.equal(await page.locator('.monitor-alert-count').textContent(), '2');
-  await panel.getByRole('button', { name: '展开其余 3 条', exact: true }).click();
-  assert.equal(await panel.locator('article').count(), 5, 'all original records remain inspectable');
-  await panel.getByRole('button', { name: '收起重复记录', exact: true }).click();
+  const alertTrigger = page.locator('button[aria-controls="exam-monitor-alerts"]').first();
+  const person = panel.getByRole('button', { name: /提醒测试考生.*001.*异常/ });
+  await person.waitFor();
+  assert.match(await person.innerText(), /共同队伍/);
+  assert.match(await person.innerText(), /异常 95 条/);
+  assert.match(await person.innerText(), /待确认 5/);
+  assert.equal(await panel.locator('article').count(), 0, 'the list initially shows just the person');
+  assert.match(await alertTrigger.textContent() || '', /异常提醒\s*1$/);
+  await person.click();
+  const cards = panel.locator('article');
+  await cards.nth(4).waitFor();
+  assert.equal(await cards.count(), 5, 'all five original records remain inspectable');
   assert.deepEqual(await panel.boundingBox(), { x: 0, y: 0, width: 1440, height: 1080 });
   assert(await panel.evaluate(el => el.matches(':modal')));
-  const cards = panel.locator('article');
-  const cardHeights = await cards.evaluateAll(elements => elements.map(el => el.getBoundingClientRect().height));
-  assert.equal(new Set(cardHeights).size, 1);
   const longCard = cards.filter({ hasText: '完整详情末尾' });
   const preview = longCard.locator('p');
   assert(await preview.evaluate(el => el.scrollHeight > el.clientHeight), 'long descriptions must be clamped');
-  await longCard.getByRole('button', { name: '查看详情' }).click();
+  assert.equal(singleAlertReads, 0, 'summary and event pages do not request any recordings');
+  const [detailResponse] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).searchParams.get('alertId') === marker + '-severe'),
+    longCard.getByRole('button', { name: '查看详情' }).click(),
+  ]);
+  assert.equal(detailResponse.status(), 200);
+  assert.equal(singleAlertReads, 1);
+  await panel.getByRole('heading', { name: '提醒测试考生 · 进程异常', exact: true }).waitFor();
+  await panel.getByText('001 · 共同队伍', { exact: true }).waitFor();
   assert.equal(await panel.locator('p').filter({ hasText: '完整详情末尾' }).innerText(), longAlert);
   await page.keyboard.press('Escape');
   await cards.first().waitFor();
@@ -107,35 +134,81 @@ try {
   assert.deepEqual(await panel.boundingBox(), { x: 0, y: 0, width: 390, height: 844 });
   assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth));
   await page.setViewportSize({ width: 1440, height: 1080 });
-  await page.screenshot({ path: '/tmp/proctor-monitor-notifications-qa.png', fullPage: true });
+  await panel.screenshot({ path: '/tmp/proctor-monitor-notifications-qa.png' });
 
   // A new alert arriving during a group acknowledgement is not part of the
   // reviewed snapshot and must remain pending.
+  await person.click();
   let injected = false;
-  await page.route('**/api/alerts/*/ack', async route => {
-    if (!injected) {
+  await page.route(`**/api/exams/${examId}/monitor-alerts`, async route => {
+    if (route.request().method() === 'POST' && !injected) {
       injected = true;
       await prisma.alert.create({ data: { ...duplicates[0], id: `${marker}-new-during-ack`, createdAt: new Date(now - 195_000) } });
     }
     await route.continue();
   });
-  await panel.getByRole('button', { name: '本组全部标记已处理', exact: true }).click();
-  await panel.getByRole('button', { name: '本组全部标记已处理', exact: true }).waitFor({ state: 'hidden' });
-  await page.waitForFunction(() => document.querySelector('.monitor-alert-count')?.textContent === '2');
+  await panel.getByRole('button', { name: '处理本页同类（4）', exact: true }).click();
+  await panel.getByRole('button', { name: '处理本页同类（4）', exact: true }).waitFor({ state: 'hidden' });
+  await panel.getByText('待确认 2', { exact: true }).waitFor();
+  assert.match(await alertTrigger.textContent() || '', /异常提醒\s*1$/);
   assert.equal((await prisma.alert.count({ where: { candidateId: candidate.id, acknowledgedAt: null } })), 2);
   assert.equal((await prisma.candidate.findUniqueOrThrow({ where: { id: candidate.id } })).abnormal, true, 'the separate severe alert still requires handling');
   await panel.getByRole('button', { name: '标记已处理', exact: true }).first().click();
-  await page.waitForFunction(() => document.querySelector('.monitor-alert-count')?.textContent === '1');
+  await panel.getByText('待确认 1', { exact: true }).waitFor();
   await panel.getByRole('button', { name: '标记已处理', exact: true }).click();
   await panel.getByText('暂无待处理异常提醒', { exact: true }).waitFor();
   assert.equal((await prisma.candidate.findUniqueOrThrow({ where: { id: candidate.id } })).abnormal, false);
-  assert.equal(await page.locator('.monitor-alert-count').count(), 0);
+  await page.waitForFunction(() => document.querySelector('button[aria-controls="exam-monitor-alerts"]')?.textContent?.trim() === '异常提醒');
   await panel.getByRole('button', { name: '全部', exact: true }).click();
-  assert.ok(await panel.locator('.handled').count() > 0, 'acknowledgement does not remove evidence/history');
+  const peoplePages = panel.getByRole('navigation', { name: '考生分页' });
+  await peoplePages.getByText('第 1 / 2 页').waitFor();
+  await panel.getByRole('button', { name: /共享队伍账号.*004.*异常/ }).waitFor();
+  const sameName = panel.getByRole('button', { name: /提醒测试考生.*003.*异常/ });
+  await sameName.click();
+  await panel.getByText('独立的历史事件 003', { exact: true }).waitFor();
+  assert.equal(await cards.count(), 1);
+  await person.click();
+  const eventPages = panel.getByRole('navigation', { name: '异常记录分页' });
+  await eventPages.getByText('第 1 / 5 页').waitFor();
+  assert.ok(await panel.locator('article.handled').count() > 0, 'processed events remain available');
+  await eventPages.getByRole('button', { name: '下一页' }).click();
+  await eventPages.getByText('第 2 / 5 页').waitFor();
+  await peoplePages.getByRole('button', { name: '下一页' }).click();
+  await peoplePages.getByText('第 2 / 2 页').waitFor();
+  assert.equal(await cards.count(), 0);
+  assert.equal(await panel.getByText('无归属告警，不应归入其他考生').count(), 0);
 
-  await panel.getByTitle('关闭', { exact: true }).click();
-  await page.getByRole('link', { name: '视频监考', exact: true }).click();
-  await page.waitForURL(`**/dashboard/exams/${examId}/monitor`);
+  // Verify the final page can shrink to zero in either dimension.
+  const pagingRows = [...historyCandidates, other].map((person, index) => ({
+    ...duplicates[0], id: marker + '-paging-' + index, candidateId: person.id, sessionId: null, createdAt: new Date(now - index * 1000)
+  }));
+  await prisma.alert.createMany({ data: [...pagingRows, ...Array.from({ length: 20 }, (_, index) => ({
+    ...pagingRows[0], id: marker + '-paging-detail-' + index, createdAt: new Date(now - 1 - index)
+  }))] });
+  await panel.getByRole('button', { name: '待处理', exact: true }).click();
+  await sameName.click();
+  await eventPages.getByRole('button', { name: '下一页' }).click();
+  await eventPages.getByText('第 2 / 2 页').waitFor();
+  await cards.getByRole('button', { name: '标记已处理' }).click();
+  await cards.nth(19).waitFor();
+  assert.equal(await eventPages.count(), 0);
+  await peoplePages.getByRole('button', { name: '下一页' }).click();
+  await peoplePages.getByText('第 2 / 2 页').waitFor();
+  await panel.getByRole('button', { name: /另一个考生.*002.*异常/ }).click();
+  await cards.getByRole('button', { name: '标记已处理' }).click();
+  await sameName.waitFor();
+  assert.equal(await peoplePages.count(), 0);
+  await sameName.click();
+  await panel.getByRole('button', { name: '处理本页待确认（20）' }).click();
+  await sameName.waitFor({ state: 'hidden' });
+  // Other monitor controls below keep their original two-candidate fixture.
+  await prisma.candidate.deleteMany({ where: { id: { in: historyCandidates.map(item => item.id) } } });
+
+  await panel.getByRole('button', { name: '全部', exact: true }).click();
+  await person.click();
+  await prisma.candidate.update({ where: { id: candidate.id }, data: { teamName: null } });
+  await panel.getByRole('link', { name: '定位考生' }).click();
+  await page.waitForURL(`**/dashboard/exams/${examId}/monitor?candidateId=${candidate.id}`);
   await page.locator('.monitor-head-actions').getByRole('button', { name: /^异常提醒/ }).click();
   await panel.waitFor({ state: 'visible' });
   const sidebar = await panel.boundingBox();
@@ -158,7 +231,7 @@ try {
   // Delay actual state responses past the two-second polling interval. A
   // slow server must see one outstanding read, never a growing request queue.
   let activeReads = 0, maxReads = 0, reads = 0;
-  await page.route(`**/api/exams/${examId}/state`, async route => {
+  await page.route(`**/api/exams/${examId}/state?alertSummary=1`, async route => {
     reads++; activeReads++; maxReads = Math.max(maxReads, activeReads);
     try {
       const response = await route.fetch();
@@ -177,7 +250,7 @@ try {
   await voice.getByText('正在呼叫电脑客户端…', { exact: true }).waitFor();
   assert.equal(await voice.locator('select').count(), 0, 'call recipient remains fixed while the monitor selection changes');
   await page.getByTitle('下一页', { exact: true }).click();
-  await page.locator('.candidate-feed > strong').getByText('另一个考生', { exact: true }).waitFor();
+  await page.locator('.candidate-feed > strong').filter({ hasText: /^另一个考生$/ }).waitFor();
   assert.equal(await voice.locator('.call-recipient > strong').textContent(), '提醒测试考生');
   await voice.getByRole('button', { name: '挂断', exact: true }).click();
   await page.waitForFunction(() => (window as any).__voiceTest.sends.length === 1);
@@ -206,7 +279,7 @@ try {
   await page.waitForFunction(previous => (window as any).__voiceTest.stops > previous, beforeLeaving);
   assert.equal((await voiceSends()).length, 3, 'leaving the monitor closes its last call');
   assert.equal(voiceReads, 0, 'real-time calls never upload or poll old voice-message clips');
-  console.log(JSON.stringify({ pendingRecords: 5, visibleGroups: 2, newAlertPreserved: injected, recoveredStatus: 'ONLINE_NORMAL', slowPollMaxInFlight: maxReads, voiceRecipientFixed: true, defaultVoiceTarget: 'DESKTOP', voiceClipsUploaded: 0 }));
+  console.log(JSON.stringify({ pendingRecords: 5, visiblePeople: 1, historyPeople: 26, newAlertPreserved: injected, recoveredStatus: 'ONLINE_NORMAL', slowPollMaxInFlight: maxReads, voiceRecipientFixed: true, defaultVoiceTarget: 'DESKTOP', voiceClipsUploaded: 0 }));
 } finally {
   await browser?.close();
   if (examId) await prisma.exam.delete({ where: { id: examId } });

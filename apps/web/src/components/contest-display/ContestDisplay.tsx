@@ -1,6 +1,7 @@
 'use client';
 
-import { memo, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { ServerClock } from '@cwnupaa/proctor-shared/server-clock';
 import { Maximize2, Minimize2 } from 'lucide-react';
 import type { ContestDisplayResponse, ContestDisplayScene, ContestDisplaySettings, ContestDisplayStepOptions, ContestDisplayTransition } from '@/lib/contest-display-contract';
 import { DisplayScene } from './DisplayScenes';
@@ -85,7 +86,7 @@ const DissolveMasks = memo(function DissolveMasks({ inId, outId, throughBlack, d
 function useDisplayFeed(examId: string, displayKey: string | undefined) {
   const [snapshot, setSnapshot] = useState<ContestDisplayResponse | null>(null);
   const [message, setMessage] = useState(WAITING);
-  const [clockOffset, setClockOffset] = useState(0);
+  const clock = useMemo(() => new ServerClock(), [examId, displayKey]);
 
   useEffect(() => {
     let streaming = false;
@@ -105,7 +106,7 @@ function useDisplayFeed(examId: string, displayKey: string | undefined) {
     function accept(data: ContestDisplayResponse) {
       if (!active || data.revision < latestRevision) return;
       latestRevision = data.revision;
-      setClockOffset(data.serverTime - Date.now());
+      clock.synchronizeClock(data.serverTime);
       setSnapshot(data);
       setMessage('');
     }
@@ -134,7 +135,7 @@ function useDisplayFeed(examId: string, displayKey: string | undefined) {
         if (streaming || !active) return;
         if (response.status === 304) {
           const serverTime = Number(response.headers.get('x-contest-server-time'));
-          if (Number.isSafeInteger(serverTime) && serverTime > 0) setClockOffset(serverTime - Date.now());
+          clock.synchronizeClock(serverTime);
           return;
         }
         const result = await response.json() as { data?: ContestDisplayResponse; message?: string };
@@ -169,7 +170,7 @@ function useDisplayFeed(examId: string, displayKey: string | undefined) {
         if (!active || update.revision < latestRevision) return;
         online();
         latestRevision = update.revision;
-        setClockOffset(update.serverTime - Date.now());
+        clock.synchronizeClock(update.serverTime);
         setSnapshot(current => {
           if (!current) return null;
           const previous = current.settings.freeze;
@@ -201,17 +202,18 @@ function useDisplayFeed(examId: string, displayKey: string | undefined) {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [examId, displayKey]);
+  }, [examId, displayKey, clock]);
 
-  return { snapshot, message, clockOffset };
+  return { snapshot, message, clock };
 }
 
 export function ContestDisplay({ examId, displayKey }: { examId: string; displayKey?: string }) {
-  const { snapshot, message, clockOffset } = useDisplayFeed(examId, displayKey);
+  const { snapshot, message, clock } = useDisplayFeed(examId, displayKey);
   const root = useRef<HTMLDivElement>(null);
-  const mountedAt = useRef(Date.now());
-  const [localNow, setNow] = useState(mountedAt.current);
-  const now = localNow + clockOffset;
+  const mountedAt = useRef(performance.now());
+  const [, setTick] = useState(0);
+  const now = clock.now();
+  const epochAtZero = now - performance.now();
   const [fullscreen, setFullscreen] = useState(false);
   const [canFullscreen, setCanFullscreen] = useState(false);
   const [fullscreenError, setFullscreenError] = useState('');
@@ -224,8 +226,8 @@ export function ContestDisplay({ examId, displayKey }: { examId: string; display
     function sync() {
       clearInterval(timer);
       if (!document.hidden) {
-        setNow(Date.now());
-        timer = setInterval(() => setNow(Date.now()), 100);
+        setTick(tick => tick + 1);
+        timer = setInterval(() => setTick(tick => tick + 1), 100);
       }
     }
     sync();
@@ -271,8 +273,8 @@ export function ContestDisplay({ examId, displayKey }: { examId: string; display
   }
 
   const { settings } = snapshot ?? {};
-  const startedAt = snapshot?.startedAt ? Date.parse(snapshot.startedAt) : mountedAt.current;
-  const elapsed = Math.max(0, now - (Number.isFinite(startedAt) ? startedAt : mountedAt.current));
+  const startedAt = snapshot?.startedAt ? Date.parse(snapshot.startedAt) : (mountedAt.current + epochAtZero);
+  const elapsed = Math.max(0, now - (Number.isFinite(startedAt) ? startedAt : mountedAt.current + epochAtZero));
   const position = settings ? playbackPosition(settings, elapsed) : null;
   const hidden = !!settings?.hidden;
   const frame = snapshot && position && !hidden ? {
@@ -310,12 +312,12 @@ export function ContestDisplay({ examId, displayKey }: { examId: string; display
       {animation && <div className={styles.scene} key={`outgoing:${animation.frame.key}`} aria-hidden="true" data-phase="out"
         data-theme={animation.frame.snapshot.settings.theme} data-transition={animation.transition}
         style={{ '--transition-seconds': `${animation.duration}ms`, clipPath: throughBlack ? `url("#${maskId}-out")` : undefined } as CSSProperties}>
-        <DisplayScene scene={animation.frame.scene} data={animation.frame.snapshot} now={now} elapsed={animation.frame.elapsed} />
+        <DisplayScene epochAtZero={epochAtZero} scene={animation.frame.scene} data={animation.frame.snapshot} now={now} elapsed={animation.frame.elapsed} />
       </div>}
       <div className={styles.scene} key={frame.key} data-phase={animation ? 'in' : undefined} data-theme={frame.snapshot.settings.theme}
         data-transition={animation?.transition} style={{ '--transition-seconds': `${animation?.duration ?? 0}ms`,
           clipPath: dissolve ? `url("#${maskId}-in")` : undefined } as CSSProperties}>
-        <DisplayScene scene={frame.scene} data={frame.snapshot} now={now} elapsed={frame.elapsed} />
+        <DisplayScene epochAtZero={epochAtZero} scene={frame.scene} data={frame.snapshot} now={now} elapsed={frame.elapsed} />
       </div>
       {animation && ['fadeBlack', 'fadeWhite', 'flash'].includes(animation.transition) &&
         <div className={styles.transitionWash} key={`wash:${frame.key}`} data-transition={animation.transition}

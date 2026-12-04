@@ -8,12 +8,13 @@ const contestId = '6af1ac04ca17daab5e44d1ec';
 const source = fs.readFileSync(require.resolve('../src/renderer/renderer.js'), 'utf8');
 
 function browser(baseUrl = 'http://127.0.0.1:8888') {
-  const state = { exam: { platform: 'HYDRO_BROWSER', platformBaseUrl: baseUrl, platformContestId: contestId } };
+  const state = { browserTabs: [], exam: { platform: 'HYDRO_BROWSER', platformBaseUrl: baseUrl, platformContestId: contestId } };
   const home = `${baseUrl}/contest/${contestId}`;
   const view = Object.assign(new EventTarget(), { dataset: {}, src: home, getURL() { return this.src; }, canGoForward: () => false });
-  const nodes = { ojView: view, browserUrl: {}, browserBackBtn: {}, browserForwardBtn: {} };
+  const nodes = { ojView: view, browserUrl: {}, browserBackBtn: {}, browserForwardBtn: {}, browserSavePdfBtn: { classList: { add() {} } } };
   const context = vm.createContext({ URL, URLSearchParams, state, $: id => nodes[id], window: { setTimeout: fn => fn() } });
   vm.runInContext(source.slice(source.indexOf('function isNovaJudgeExam()'), source.indexOf('\nasync function api(')), context);
+  vm.runInContext(source.slice(source.indexOf('function browserTabsAvailable()'), source.indexOf('function openBrowserTab(')), context);
   vm.runInContext(source.slice(source.indexOf('function contestParentUrl()'), source.indexOf('function startClock(')), context);
   return { context, nodes, home, scope: hydroBrowserScope(baseUrl, contestId) };
 }

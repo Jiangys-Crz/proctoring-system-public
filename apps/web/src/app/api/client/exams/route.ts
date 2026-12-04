@@ -32,9 +32,9 @@ export async function GET(request: Request) {
       take: 100
     });
     return ok(exams
-      .filter(exam => Boolean(examCode) || candidateStartDeadline(exam) >= now)
       .slice(0, 30)
-      .map(exam => ({ ...exam, isPublicTest: exam.id === testExamId, latestStartAt: candidateStartDeadline(exam), flexible: flexibleExam(exam) })));
+      .map(exam => ({ ...exam, isPublicTest: exam.id === testExamId, latestStartAt: candidateStartDeadline(exam), flexible: flexibleExam(exam) })),
+    { includeServerTime: true, headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     return fail(toErrorMessage(error), 500);
   }

@@ -7,7 +7,8 @@ import { createCandidateLoginRequest, loginRoomSelect } from '@/lib/candidate-lo
 import { readCredentialTicket, signCredentialTicket } from '@/lib/credential-login';
 import { matchCandidateCredentials } from '@/lib/candidate-verify';
 import { LoginFlowError, requireRoomLoginMethod } from '@/lib/room-login-policy';
-import { candidateLoginError, candidateStartDeadline } from '@/lib/contest-rules';
+import { requireLoginAdmission } from '@/lib/late-admission';
+import { candidateStartDeadline } from '@/lib/contest-rules';
 import { fail, ok, options, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 import { assertLoginIp, desktopRequestIp } from '@/lib/login-ip';
 import { UploadSecurityError } from '@/lib/upload-security';
@@ -36,10 +37,8 @@ async function ticketContext(value: string) {
   ]);
   if (!exam || !candidate || candidate.examId !== exam.id || !pairing || pairing.claimedAt || pairing.expiresAt <= new Date()) throw new LoginFlowError('第二机位登录已失效，请在电脑重新登录', 401);
   if (await isPublicTestExam(exam.id)) throw new LoginFlowError('请在浏览器填写测试账号，通过扫码或配对码登录', 403);
-  const now = new Date();
-  const timingError = candidateLoginError(exam, candidate.startedAt, now, false, candidate.lateStartAllowedAt);
-  if (timingError) throw new LoginFlowError(timingError, 403);
   requireRoomLoginMethod(room, 'CREDENTIALS');
+  await requireLoginAdmission(exam, candidate, ticket);
   return { ticket, exam, pairing, candidate, room: room! };
 }
 
@@ -74,8 +73,6 @@ async function handlePost(request: Request) {
     ]);
     requireRoomLoginMethod(room, 'CREDENTIALS');
     const now = new Date();
-    const timingError = candidateLoginError(exam, candidate.startedAt, now, false, candidate.lateStartAllowedAt);
-    if (timingError) throw new LoginFlowError(timingError, 403);
     if (!pairing) throw new LoginFlowError('登录配对已使用或过期，请重新提交登录');
     // Check the submitting desktop's IP here. The transaction separately
     // checks the IP captured when the pairing was created before binding it.
@@ -87,12 +84,15 @@ async function handlePost(request: Request) {
       });
       const existingSession = completed?.candidateId === candidate.id ? completed.clientSessions[0] : null;
       if (completed && completed.status !== 'REJECTED' && existingSession && !existingSession.revokedAt && existingSession.status !== 'FINISHED') {
+        await requireLoginAdmission(exam, candidate, member);
         await restrictHydroBrowserAccount(exam, candidate);
         return ok({ requiresSecondCamera: false, id: completed.id, sessionId: existingSession.id });
       }
     }
     if (pairing.expiresAt <= now || pairing.claimedAt) throw new LoginFlowError('登录配对已使用或过期，请重新提交登录');
     if (!pairing.screenOk) throw new LoginFlowError('请先完成电脑屏幕检测');
+    if (pairing.purpose !== 'INITIAL' || !pairing.pollTokenHash) throw new LoginFlowError('请使用电脑端新生成的登录二维码', 403);
+    await requireLoginAdmission(exam, candidate, member);
     if (room!.requireSecondCamera) {
       const credentialTicket = signCredentialTicket({
         purpose: 'desktop-login-materials', pairCode: pairing.pairCode, examId: exam.id, candidateId: candidate.id,

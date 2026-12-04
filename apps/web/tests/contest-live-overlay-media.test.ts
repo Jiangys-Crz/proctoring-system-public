@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { makeOverlaySnapshot } from '../src/contest-live-overlay/adapter';
 import { TeamViewPosition, Widget } from '../src/contest-live-overlay/api';
+import { defaultOverlayConfig } from '../src/contest-live-overlay/config';
+import { pvpTeamViewTracks } from '../src/contest-live-overlay/utils/location-rectangle';
 import { contestLiveSceneSchema } from '../src/lib/contest-live-presets';
 import {
   contestLiveSettingsPatchSchema, defaultContestLiveSettings, mergeContestLiveSettings, readContestLiveSettings, type ContestLiveResponse,
@@ -52,6 +54,21 @@ test('live media projects configured overlay widgets and honors visibility and s
   response.settings.titles = { ...response.settings.titles, svgVisible: false, videoVisible: false };
   assert.equal(makeOverlaySnapshot(response).widgets.some(item =>
     item.widget.type === Widget.Type.SvgWidget || item.widget.type === Widget.Type.VideoWidget), false);
+});
+
+test('PVP preserves its default dimensions and accommodates narrow or shallow camera layouts', () => {
+  const layout = (sizeX: number, sizeY: number) => pvpTeamViewTracks({ sizeX, sizeY }, defaultOverlayConfig, true);
+  const original = layout(1488, 508);
+  assert.ok(Math.abs(original.primaryWidth - 492 * 16 / 9) < 0.001);
+  assert.ok(Math.abs(original.secondaryHeight - 345) < 0.001);
+  assert.deepEqual([original.statusHeight, original.offsetHeight], [80, 16]);
+
+  for (const [width, height] of [[860, 508], [1488, 246], [320, 90]]) {
+    const { primaryWidth, secondaryWidth, secondaryHeight, statusHeight, offsetHeight } = layout(width, height);
+    assert.equal(primaryWidth + secondaryWidth, width);
+    assert.ok(primaryWidth >= secondaryWidth && secondaryWidth >= width / 3 - 0.001);
+    assert.ok(secondaryHeight > 0 && secondaryHeight + statusHeight + offsetHeight < height);
+  }
 });
 
 test('live team positions do not shift and only include selected, available media', () => {

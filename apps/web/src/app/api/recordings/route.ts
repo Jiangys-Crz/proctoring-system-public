@@ -55,7 +55,7 @@ async function candidateRecordings(candidate: CandidateRow, page: number, pageSi
     prisma.alert.findMany({
       where,
       select: {
-        id: true, sessionId: true, message: true, type: true, evidencePath: true,
+        id: true, examId: true, candidateId: true, sessionId: true, message: true, type: true, evidencePath: true,
         evidenceDeletedAt: true, createdAt: true, acknowledgedAt: true,
         session: { select: { memberName: true } }
       },

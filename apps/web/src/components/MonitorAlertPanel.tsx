@@ -1,9 +1,11 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Eye, Video, X } from 'lucide-react';
+import { ArrowLeft, ChevronDown, ChevronRight, Crosshair, Eye, Video, X } from 'lucide-react';
 import { AlertEvidencePlayer, type AlertEvidence } from './AlertEvidencePlayer';
 import { groupMonitorAlerts, type GroupableMonitorAlert } from './monitor-alerts';
+import { api } from './api';
+import Link from 'next/link';
 import styles from './MonitorAlertPanel.module.css';
 
 export interface MonitorAlert extends GroupableMonitorAlert {
@@ -30,32 +32,124 @@ function alertTypeText(type: string) {
   return labels[type] || type;
 }
 
-function candidateName(alert: MonitorAlert) {
-  return alert.candidate?.teamName || alert.candidate?.name || alert.candidate?.examNumber || '未绑定考生';
+function candidateName(candidate: MonitorAlert['candidate']) {
+  return candidate?.name || candidate?.teamName || candidate?.examNumber || '未绑定考生';
 }
 
-type AlertGroup = ReturnType<typeof groupMonitorAlerts<MonitorAlert>>[number];
+function candidateContext(candidate: MonitorAlert['candidate']) {
+  if (!candidate) return '';
+  return [candidate.examNumber, candidate.teamName].filter(value => value && value !== candidateName(candidate)).join(' · ');
+}
 
-export function MonitorAlertPanel({ sidebar, examName, alerts, pendingGroups, busy, error, acknowledge, focusCandidate, onClose }: {
+interface Person {
+  candidateId: string;
+  candidate: NonNullable<MonitorAlert['candidate']>;
+  pendingCount: number;
+  totalCount: number;
+  latestAt: string;
+}
+interface PeoplePage { people: Person[]; totalPeople: number }
+interface EventPage { items: MonitorAlert[]; total: number }
+const peoplePageSize = 25;
+const eventPageSize = 20;
+
+function useAlertPage<T>(url: string | null, poll = false, revision = '') {
+  const [result, setResult] = useState<{ url: string; revision: string; data?: T; error?: string }>();
+  const refreshRef = useRef<() => Promise<void>>(async () => {});
+  useEffect(() => {
+    if (!url) return;
+    let controller: AbortController | null = null;
+    const refresh = async () => {
+      controller?.abort();
+      const request = new AbortController();
+      controller = request;
+      try {
+        const data = await api<T>(url, { signal: request.signal, cache: 'no-store' });
+        if (!request.signal.aborted) setResult({ url, revision, data });
+      } catch (error) {
+        if (!request.signal.aborted) setResult({ url, revision, error: error instanceof Error ? error.message : '异常记录加载失败' });
+      } finally { if (controller === request) controller = null; }
+    };
+    refreshRef.current = refresh;
+    void refresh();
+    const whenVisible = () => { if (!document.hidden && !controller) void refresh(); };
+    const timer = poll ? window.setInterval(whenVisible, 10_000) : undefined;
+    if (poll) document.addEventListener('visibilitychange', whenVisible);
+    return () => {
+      controller?.abort();
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', whenVisible);
+      refreshRef.current = async () => {};
+    };
+  }, [url, poll, revision]);
+  const current = result?.url === url && result.revision === revision ? result : undefined;
+  return { data: current?.data, error: current?.error, refresh: () => refreshRef.current() };
+}
+
+function Pagination({ label, page, size, total, change }: {
+  label: string; page: number; size: number; total: number; change: (next: number) => void;
+}) {
+  const pages = Math.ceil(total / size);
+  if (pages < 2) return null;
+  return <nav className={styles.pager} aria-label={label}>
+    <button type="button" disabled={page <= 1} onClick={() => change(page - 1)}>上一页</button>
+    <span>第 {page} / {pages} 页</span>
+    <button type="button" disabled={page >= pages} onClick={() => change(page + 1)}>下一页</button>
+  </nav>;
+}
+
+export function MonitorAlertPanel({ sidebar, examId, examName, onAcknowledged, focusCandidate, onClose }: {
   sidebar: boolean;
+  examId: string;
   examName: string;
-  alerts: MonitorAlert[];
-  pendingGroups: AlertGroup[];
-  busy: boolean;
-  error: string;
-  acknowledge: (ids: string[]) => Promise<void>;
+  onAcknowledged: () => Promise<void>;
   focusCandidate: (id: string) => void;
   onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const backButton = useRef<HTMLButtonElement>(null);
   const [showAll, setShowAll] = useState(false);
-  const [expandedGroups, setExpandedGroups] = useState<string[]>([]);
-  const [detailId, setDetailId] = useState('');
-  const handled = useMemo(() => alerts.filter(alert => alert.acknowledgedAt), [alerts]);
-  const groups = useMemo(() => showAll ? [...pendingGroups, ...groupMonitorAlerts(handled)] : pendingGroups, [showAll, pendingGroups, handled]);
-  const detail = alerts.find(alert => alert.id === detailId);
-  const fallback = detail?.evidence?.segments[0]?.objectPath || detail?.evidencePath;
+  const [page, setPage] = useState(1);
+  const [expandedId, setExpandedId] = useState('');
+  const [eventPage, setEventPage] = useState(1);
+  const [selected, setDetail] = useState<MonitorAlert | null>(null);
+  const [busy, setBusy] = useState(false);
+  const saving = useRef(false);
+  const [actionError, setActionError] = useState('');
+  const endpoint = `/api/exams/${encodeURIComponent(examId)}/monitor-alerts`;
+  const query = endpoint + '?status=' + (showAll ? 'all' : 'pending');
+  const people = useAlertPage<PeoplePage>(`${query}&page=${page}&pageSize=${peoplePageSize}`, true);
+  const expanded = people.data?.people.find(person => person.candidateId === expandedId);
+  const events = useAlertPage<EventPage>(expanded ? `${query}&candidateId=${encodeURIComponent(expandedId)}&page=${eventPage}&pageSize=${eventPageSize}` : null,
+    false, expanded ? [expanded.latestAt, expanded.pendingCount, expanded.totalCount].join('/') : '');
+  const evidence = useAlertPage<{item: MonitorAlert}>(selected?.candidate ? `${endpoint}?candidateId=${encodeURIComponent(selected.candidate.id)}&alertId=${encodeURIComponent(selected.id)}` : null);
+  const detail = selected && (evidence.data ? { ...evidence.data.item, acknowledgedAt: selected.acknowledgedAt || evidence.data.item.acknowledgedAt } : selected);
+  const groups = useMemo(() => groupMonitorAlerts(events.data?.items.filter(item => !item.acknowledgedAt) || []), [events.data]);
+  const groupByFirst = new Map(groups.filter(group => group.alerts.length > 1).map(group => [group.id, group.alerts]));
+  const pendingIds = events.data?.items.filter(item => !item.acknowledgedAt).map(item => item.id) || [];
+  const fallback = detail?.evidencePath;
+  const error = actionError || (detail ? evidence.error : people.error || events.error);
+
+  useEffect(() => {
+    if (people.data) setPage(current => Math.min(current, Math.max(1, Math.ceil(people.data!.totalPeople / peoplePageSize))));
+  }, [people.data]);
+  useEffect(() => {
+    if (events.data) setEventPage(current => Math.min(current, Math.max(1, Math.ceil(events.data!.total / eventPageSize))));
+  }, [events.data]);
+  function changePage(next: number) {
+    setPage(next); setExpandedId(''); setEventPage(1); setActionError('');
+  }
+  function filter(all: boolean) { setShowAll(all); changePage(1); }
+  async function acknowledge(candidateId: string, ids: string[]) {
+    if (!ids.length || saving.current) return;
+    saving.current = true; setBusy(true); setActionError('');
+    try {
+      const updated = await api<{ acknowledgedAt: string }>(endpoint, { method: 'POST', body: JSON.stringify({ candidateId, ids }) });
+      setDetail(current => current && ids.includes(current.id) ? { ...current, acknowledgedAt: updated.acknowledgedAt } : current);
+      await Promise.all([people.refresh(), events.refresh(), onAcknowledged()]);
+    } catch (error) { setActionError(error instanceof Error ? error.message : '处理失败，请重试'); }
+    finally { saving.current = false; setBusy(false); }
+  }
 
   useEffect(() => {
     const element = dialog.current!;
@@ -68,12 +162,12 @@ export function MonitorAlertPanel({ sidebar, examName, alerts, pendingGroups, bu
     };
   }, [sidebar]);
 
-  useEffect(() => { if (detailId) backButton.current?.focus(); }, [detailId]);
+  useEffect(() => { if (detail?.id) backButton.current?.focus(); }, [detail?.id]);
 
   function back() {
-    setDetailId('');
+    setDetail(null);
     requestAnimationFrame(() => {
-      const target = document.getElementById(`inspect-alert-${detailId}`) || dialog.current?.querySelector<HTMLButtonElement>('button');
+      const target = document.getElementById(`inspect-alert-${detail?.id}`) || dialog.current?.querySelector<HTMLButtonElement>('button');
       target?.focus({ preventScroll: true });
     });
   }
@@ -91,59 +185,77 @@ export function MonitorAlertPanel({ sidebar, examName, alerts, pendingGroups, bu
       <div><h2 id="monitor-alert-title">异常处理</h2><p>{examName}</p></div>
       <button type="button" className="button secondary icon-button" title="关闭" aria-label="关闭异常处理" onClick={onClose}><X size={18} /></button>
     </header>
-    {error && <p role="alert" className={styles.error}>{error}</p>}
+    {error && <p role="alert" className={styles.error}>{error} {(!actionError || evidence.error) && <button type="button" onClick={() => void (detail ? evidence.refresh() : Promise.all([people.refresh(), events.refresh()]))}>重试</button>}</p>}
     {detail ? <div className={styles.detail} key={detail.id}>
       <button ref={backButton} type="button" className="button secondary compact-button" onClick={back}><ArrowLeft size={15} />返回列表</button>
       <section className={styles.detailCard}>
-        <h3>{candidateName(detail)} · {alertTypeText(detail.type)}</h3>
+        <h3>{candidateName(detail.candidate)} · {alertTypeText(detail.type)}</h3>
+        {candidateContext(detail.candidate) && <p className={styles.meta}>{candidateContext(detail.candidate)}</p>}
         <p className={styles.meta}>{new Date(detail.createdAt).toLocaleString()} · 等级 {detail.severity}/5</p>
         <p className={styles.fullText}>{detail.message || alertTypeText(detail.type)}</p>
         {detail.acknowledgedAt ? <p className={styles.meta}>已处理于 {new Date(detail.acknowledgedAt).toLocaleString()}</p> :
-          <button type="button" className="button" disabled={busy} onClick={() => void acknowledge([detail.id])}>标记已处理</button>}
+          <button type="button" className="button" disabled={busy} onClick={() => detail.candidate && void acknowledge(detail.candidate.id, [detail.id])}>标记已处理</button>}
       </section>
       <section className={styles.detailCard}><h3>异常录像</h3>
-        {fallback || detail.evidence ? <AlertEvidencePlayer evidence={detail.evidence} fallback={fallback} /> : <p className={styles.meta}>暂无录像</p>}
+        {!evidence.data ? <p className={styles.meta}>{evidence.error ? '无法读取录像' : '正在读取录像…'}</p> : fallback || detail.evidence ? <AlertEvidencePlayer evidence={detail.evidence} fallback={fallback} /> : <p className={styles.meta}>暂无录像</p>}
       </section>
     </div> : <>
       <div className={styles.toolbar}>
         <div className={styles.filter} aria-label="异常筛选">
-          <button type="button" aria-pressed={!showAll} onClick={() => setShowAll(false)}>待处理</button>
-          <button type="button" aria-pressed={showAll} onClick={() => setShowAll(true)}>全部</button>
+          <button type="button" aria-pressed={!showAll} onClick={() => filter(false)}>待处理</button>
+          <button type="button" aria-pressed={showAll} onClick={() => filter(true)}>全部</button>
         </div>
-        <p className={styles.meta}>待处理 {pendingGroups.length} 组（{alerts.length - handled.length} 条记录） · 已处理 {handled.length} 条</p>
+        {people.data && <p className={styles.meta}>{showAll ? '涉及' : '待处理'} {people.data.totalPeople} 人</p>}
       </div>
-      <p className={styles.hint}>最多显示 80 条。待处理优先，同一考生 15 分钟内的同类异常合并显示。</p>
-      <div className={styles.list}>
-        {groups.flatMap(group => {
-          const expanded = expandedGroups.includes(group.id);
-          return (expanded ? group.alerts : group.alerts.slice(0, 1)).map((alert, index) => {
-            const grouped = index === 0 && group.alerts.length > 1;
-            return <article className={`${styles.card} ${alert.acknowledgedAt ? 'handled' : ''}`} key={alert.id}>
-              <div className={styles.cardTitle}><strong title={candidateName(alert)}>{candidateName(alert)}</strong>
-                <span className={alert.acknowledgedAt ? styles.handled : styles.pending}>{alert.acknowledgedAt ? '已处理' : '待处理'}</span>
-              </div>
-              <span className={styles.meta}>{alertTypeText(alert.type)} · 等级 {alert.severity}/5</span>
-              <p className={styles.preview}>{alert.message || alertTypeText(alert.type)}</p>
-              <time className={styles.meta} dateTime={alert.createdAt}>{new Date(alert.createdAt).toLocaleString()}</time>
-              <div className={styles.group}>{grouped && <>
-                <span>同类异常 {group.alerts.length} 次</span>
-                <button type="button" aria-expanded={expanded} onClick={() => setExpandedGroups(ids => expanded ? ids.filter(id => id !== group.id) : [...ids, group.id])}>
-                  {expanded ? '收起重复记录' : `展开其余 ${group.alerts.length - 1} 条`}
-                </button>
-              </>}</div>
-              <footer className={styles.actions}>
-                <button type="button" id={`inspect-alert-${alert.id}`} className={styles.view} onClick={() => {
-                  setDetailId(alert.id);
-                  if (alert.candidate) focusCandidate(alert.candidate.id);
-                }}>{alert.evidence?.segments.length || alert.evidencePath ? <Video size={14} /> : <Eye size={14} />}查看详情</button>
-                {!alert.acknowledgedAt && <button type="button" disabled={busy} onClick={() => void acknowledge([alert.id])}>标记已处理</button>}
-                {grouped && !alert.acknowledgedAt && <button type="button" disabled={busy} aria-label="本组全部标记已处理" onClick={() => void acknowledge(group.alerts.map(item => item.id))}>处理整组</button>}
-              </footer>
-            </article>;
-          });
-        })}
-      </div>
-      {!groups.length && <p className={styles.empty}>{showAll ? '暂无异常提醒' : '暂无待处理异常提醒'}</p>}
+      {!people.data && !people.error && <p className={styles.empty} role="status">正在加载异常提醒…</p>}
+      {people.data && <>
+        {!people.data.totalPeople && <p className={styles.empty}>{showAll ? '暂无异常提醒' : '暂无待处理异常提醒'}</p>}
+        <div className={styles.list}>
+          {people.data.people.map(person => {
+            const candidate = person.candidate;
+            const name = candidateName(candidate);
+            const context = candidateContext(candidate);
+            const open = expandedId === person.candidateId;
+            const recordsId = 'monitor-alert-records-' + person.candidateId;
+            return <section className={styles.person} key={person.candidateId}>
+              <button type="button" className={styles.personRow} aria-expanded={open} aria-controls={open ? recordsId : undefined} onClick={() => {
+                setExpandedId(open ? '' : person.candidateId); setEventPage(1); setActionError('');
+              }}>
+                {open ? <ChevronDown size={17} /> : <ChevronRight size={17} />}
+                <span className={styles.identity}><strong>{name}</strong>{context && <small>{context}</small>}</span>
+                <span className={styles.counts}><span>异常 {person.totalCount} 条</span>
+                  <span className={person.pendingCount ? styles.pending : styles.handled}>待确认 {person.pendingCount}</span>
+                </span>
+              </button>
+              {open && <div id={recordsId} className={styles.records}>
+                <div className={styles.recordTools}>
+                  {sidebar ? <button type="button" onClick={() => focusCandidate(person.candidateId)}><Crosshair size={14} />定位考生</button>
+                    : <Link onClick={onClose} href={`/dashboard/exams/${encodeURIComponent(examId)}/monitor?candidateId=${encodeURIComponent(person.candidateId)}`}><Crosshair size={14} />定位考生</Link>}
+                  {pendingIds.length > 1 && <button type="button" disabled={busy} onClick={() => void acknowledge(person.candidateId, pendingIds)}>处理本页待确认（{pendingIds.length}）</button>}
+                </div>
+                {!events.data && !events.error && <p className={styles.meta} role="status">正在加载异常记录…</p>}
+                {events.data?.items.map(alert => {
+                  const sameType = groupByFirst.get(alert.id);
+                  return <article className={`${styles.card} ${alert.acknowledgedAt ? 'handled' : ''}`} key={alert.id}>
+                    <div className={styles.cardTitle}><strong>{alertTypeText(alert.type)}</strong><span className={alert.acknowledgedAt ? styles.handled : styles.pending}>{alert.acknowledgedAt ? '已处理' : '待处理'}</span></div>
+                    <span className={styles.meta}><time dateTime={alert.createdAt}>{new Date(alert.createdAt).toLocaleString()}</time> · 等级 {alert.severity}/5</span>
+                    <p className={styles.preview}>{alert.message || alertTypeText(alert.type)}</p>
+                    <div className={styles.actions}>
+                      <button type="button" id={`inspect-alert-${alert.id}`} className={styles.view} onClick={() => {
+                        setDetail(alert); focusCandidate(person.candidateId);
+                      }}>{alert.evidence?.videoUrl || alert.evidencePath ? <Video size={14} /> : <Eye size={14} />}查看详情</button>
+                      {!alert.acknowledgedAt && <button type="button" disabled={busy} onClick={() => void acknowledge(person.candidateId, [alert.id])}>标记已处理</button>}
+                      {sameType && sameType.length < pendingIds.length && <button type="button" disabled={busy} onClick={() => void acknowledge(person.candidateId, sameType.map(item => item.id))}>处理本页同类（{sameType.length}）</button>}
+                    </div>
+                  </article>;
+                })}
+                {events.data && <Pagination label="异常记录分页" page={eventPage} size={eventPageSize} total={events.data.total} change={setEventPage} />}
+              </div>}
+            </section>;
+          })}
+        </div>
+        <Pagination label="考生分页" page={page} size={peoplePageSize} total={people.data.totalPeople} change={changePage} />
+      </>}
     </>}
   </dialog>;
 }

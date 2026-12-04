@@ -20,7 +20,7 @@ Reaction 支持以下来源，默认关闭：
 5. 开赛前打开“考试详情 → Reaction 录像”，开启并保存，等待事件来源显示“已连接”。监考考号必须与实际提交者的 Hydro `uname` 完全一致；团队成员按本人用户名映射摄像头与屏幕，名次按所属原生队伍计算。不按姓名或显示名匹配。
 6. 使用监考客户端实际提交，检查“等待判题 → 录制判题后画面 → 完整保存/录像不完整”，再生成、预览和下载。缺失摄像头或屏幕时沿用 PARTIAL/MISSING 行为。
 
-原生 Recorder 使用 `GET [/d/域ID]/api/ccs/contests/:id/event-feed` 与独立 `x-ccs-api-key`，不发送选手 Cookie 或评测密钥。比赛允许清单同时约束 Basic 和 Recorder，必须包含当前域/比赛。旧 `POST /api/proctor/reaction-contest/:tid` 分页接口保留兼容，但新版 Recorder 不会静默回退。旧内置 CCS 游标保留，新接口使用单独游标；原片与已保存名次不变。
+原生 Recorder 使用 `GET [/d/域ID]/api/ccs/contests/:id/event-feed` 与独立 `x-ccs-api-key`，不发送选手 Cookie 或评测密钥。比赛允许清单同时约束 Basic 和 Recorder，必须包含当前域/比赛。当前监考插件已移除旧的 `reaction-contest` 分页接口。旧内置 CCS 游标保留，新接口使用单独游标；原片与已保存名次不变。
 
 ## 录制、名次与恢复
 
@@ -46,7 +46,7 @@ node --import tsx --test tests/reaction-hydro.test.ts tests/reaction-export.test
 在仓库根目录运行：
 
 ```powershell
-node --test hydro-plugin/cwnupaa-proctor-auth/tests/reaction.test.cjs hydro-plugin/cwnupaa-proctor-auth/tests/browser-contest.test.cjs
+node --test hydro-plugin/cwnupaa-proctor-auth/tests/browser-contest.test.cjs
 ```
 
 测试覆盖实际消费适配器与事件状态机、CCS 名次保存、迁移/续传去重、重判、关闭重开、团队成员映射、密钥隔离与浏览器保护共存。CCS 生产端的封榜、计分和 HTTP 流测试只在独立仓库运行 `npm run check`。使用隔离模型，不连接正式数据库；不代替真实 Hydro 判题、桌面实拍、视频合成和直播软件联合验收。

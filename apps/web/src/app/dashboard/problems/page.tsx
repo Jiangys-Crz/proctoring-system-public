@@ -6,5 +6,5 @@ export default async function ProblemsPage() {
   const user = await getCurrentUser();
   if (!user) redirect('/login');
   if (user.role !== 'SUPER_ADMIN') redirect('/dashboard/exams');
-  return <ProblemsPageClient />;
+  return <ProblemsPageClient userId={user.id} />;
 }

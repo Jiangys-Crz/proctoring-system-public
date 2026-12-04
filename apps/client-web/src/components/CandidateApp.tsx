@@ -4,6 +4,7 @@ import jsQR from 'jsqr';
 import { ROOM_VIDEO_MIN_SECONDS, ROOM_VIDEO_MAX_SECONDS } from '@cwnupaa/proctor-shared';
 import {
   AlertTriangle,
+  ArrowLeft,
   Camera,
   CameraIcon,
   Check,
@@ -157,7 +158,7 @@ function formatTime(value: string) {
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? value
-    : new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(date);
+    : new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(date);
 }
 
 function stopStream(stream: MediaStream | null) {
@@ -790,7 +791,9 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
       const client = new ClientApi(apiBase);
       const result = await client.request<Exam[]>('/api/client/exams');
       if (generation !== connectionGenerationRef.current || joiningPairRef.current) return;
-      setExams(current => [...result, ...current.filter(item => !result.some(exam => exam.id === item.id) && new Date(item.latestStartAt).getTime() >= Date.now())]);
+      const serverNow = client.now();
+      setExams(current => [...result, ...current.filter(item => !result.some(exam => exam.id === item.id)
+        && (!Number.isFinite(serverNow) || Date.parse(item.endAt) > serverNow))]);
       setServerState('connected');
       // Loading the login page must preserve the disconnect/scan instructions.
     } catch (cause) {
@@ -822,6 +825,21 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
 
   function updateForm(key: keyof CandidateForm, value: string) {
     setForm((current) => ({ ...current, [key]: value }));
+  }
+
+  function leaveCredentialLogin() {
+    setCredentialTicket('');
+    setTicketReady(false);
+    setForm({ ...EMPTY_FORM });
+    setPairCode('');
+    setTestPair(null);
+    setScannedLoginProof(null);
+    setRoomRequirements(null);
+    setIdentityPhoto(null);
+    setRoomVideo(null);
+    materialUploadRef.current = null;
+    setMessage('');
+    setStep('identity');
   }
 
   async function verifyIdentity() {
@@ -1538,7 +1556,11 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
         </header>
       ) : null}
 
-      {step === 'identity' && credentialTicket ? <section className="form-card"><h2>第二机位验证</h2><p>{message || '正在核对电脑端登录信息…'}</p></section> : null}
+      {step === 'identity' && credentialTicket ? <section className="form-card">
+        <h2>第二机位验证</h2>
+        <p>{message || '正在核对电脑端登录信息…'}</p>
+        {!busy ? <button className="login-reconnect-button" type="button" onClick={leaveCredentialLogin}><ArrowLeft size={17} aria-hidden="true" />返回考生登录</button> : null}
+      </section> : null}
       {step === 'identity' && !credentialTicket ? (
         <div className="page-shell">
           <aside className="intro-panel">
@@ -1556,7 +1578,7 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
             <label className="field full"><span>考试编号</span><input inputMode="numeric" maxLength={10} pattern="[0-9]{10}" list="candidate-exam-codes" value={form.examCode} onChange={event => setForm(current => ({ ...current, examCode: event.target.value.replace(/\D/g, '').slice(0, 10), examId: '' }))} placeholder="请输入 10 位考试编号" /><datalist id="candidate-exam-codes">{exams.map(exam => <option key={exam.id} value={exam.examCode}>{exam.name}</option>)}</datalist></label>
             {selectedExam ? (
               <div className="exam-summary">
-                <div><span>考试名称</span><strong>{selectedExam.name}</strong></div><div><span>考试时间</span><strong>{formatTime(selectedExam.startAt)} — {formatTime(selectedExam.endAt)}</strong></div>
+                <div><span>考试名称</span><strong>{selectedExam.name}</strong></div><div><span>考试时间（北京时间）</span><strong>{formatTime(selectedExam.startAt)} — {formatTime(selectedExam.endAt)}</strong></div>
                 <div><span>考试时长</span><strong>{selectedExam.durationMinutes} 分钟</strong></div>
                 <div><span>比赛类型</span><strong>{selectedExam.contestType === 'TEAM' ? `团队赛 · ${selectedExam.teamAccountMode === 'TEAM_ACCOUNT' ? '队伍账号' : '成员账号'}` : '个人赛'}</strong></div>
               </div>
@@ -1565,7 +1587,7 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
               <label className="field"><span>考号</span><input value={form.examNumber} onChange={(event) => updateForm('examNumber', event.target.value)} placeholder="请输入考号" autoComplete="username" /></label>
               <label className="field full"><span>登录密码</span><input type="password" value={form.password} onChange={(event) => updateForm('password', event.target.value)} placeholder="请输入登录密码" autoComplete="current-password" /></label>
             </div>
-            {message ? <div className="inline-message"><AlertTriangle size={17} />{message}</div> : null}
+            {message ? <div className="inline-message" role="status"><AlertTriangle size={17} aria-hidden="true" />{message}</div> : null}
             <button className="primary next-button" type="button" onClick={() => void verifyIdentity()} disabled={busy !== '' || serverState !== 'connected'}>
               {busy === 'verify' ? <LoaderCircle className="spin" /> : null}{busy === 'verify' || busy === 'reconnect' ? '正在核对' : '核对信息并继续'}<ChevronRight size={19} />
             </button>
@@ -1575,7 +1597,9 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
 
       {step === 'materials' ? (
         <div className="materials-shell">
-          {!credentialTicket ? <button className="login-reconnect-button" type="button" onClick={() => setStep('identity')}>修改登录信息</button> : null}
+          <button className="login-reconnect-button" type="button" disabled={busy !== ''} onClick={credentialTicket ? leaveCredentialLogin : () => setStep('identity')}>
+            <ArrowLeft size={17} aria-hidden="true" />{credentialTicket ? '返回考生登录' : '修改登录信息'}
+          </button>
           <div className="materials-title"><span className="eyebrow">IDENTITY MATERIALS</span><h1>提交登录材料</h1><p>完成身份照片和环境视频采集后登录。</p></div>
           <section className="confirm-strip">
             <div><span>考试</span><strong>{selectedExam?.name}</strong></div><div><span>姓名</span><strong>{form.name}</strong></div><div><span>考号</span><strong>{form.examNumber}</strong></div>
@@ -1598,7 +1622,7 @@ export default function CandidateApp({ configuredApiBase }: { configuredApiBase:
               {!credentialTicket ? <button className="secondary" type="button" onClick={() => setCaptureMode('qr')} disabled={busy !== ''}><QrCode size={18} />扫描二维码</button> : null}
             </article>
           </div>
-          {message ? <div className="inline-message centered"><AlertTriangle size={17} />{message}</div> : null}
+          {message ? <div className="inline-message centered" role="status"><AlertTriangle size={17} aria-hidden="true" />{message}</div> : null}
           <button className="primary submit-button" type="button" onClick={() => void submitLoginRequest()} disabled={busy !== ''}>
             {busy === 'submit' ? <LoaderCircle className="spin" /> : <Send size={19} />}{busy !== '' ? roomRequirements?.isPublicTest ? '正在登录…' : '正在上传并提交…' : roomRequirements?.isPublicTest ? '登录' : '提交登录请求'}
           </button>

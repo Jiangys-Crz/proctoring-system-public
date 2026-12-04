@@ -113,34 +113,48 @@
 
       <section class="exam hidden" id="examPanel">
         <header class="side examTopbar" aria-label="考试网页工具栏">
-          <div class="browserTools">
-            <button id="browserBackBtn" type="button" aria-label="返回上级" title="返回上级" disabled>←</button>
-            <button id="browserForwardBtn" type="button" aria-label="下一页" title="下一页" disabled>→</button>
-            <button id="browserRefreshBtn" type="button" aria-label="刷新页面" title="刷新页面">↻</button>
-            <button id="browserZoomInBtn" type="button" aria-label="放大页面" title="放大页面">＋</button>
-            <button id="browserZoomOutBtn" type="button" aria-label="缩小页面" title="缩小页面">−</button>
-            <span id="browserZoomPercent" class="browserZoomPercent">100%</span>
-            <button id="browserSavePdfBtn" class="hidden" type="button">保存 PDF</button>
-          </div>
-          <div id="browserUrl" class="browserUrl" title="考试页面地址">-</div>
           <nav id="examBrowserTabs" class="examBrowserTabs hidden" aria-label="考试浏览器标签页">
-            <div id="examBrowserTabList" class="examBrowserTabList" role="tablist"></div>
-            <button id="examBrowserNewTab" type="button" aria-label="新建标签页" title="新建标签页">＋</button>
-            <button id="examBrowserDuplicateTab" type="button" aria-label="复制当前标签页" title="复制当前标签页">⧉</button>
+            <div id="examBrowserTabList" class="examBrowserTabList" role="tablist" aria-label="已打开的网页"></div>
+            <button id="examBrowserNewTab" type="button" aria-label="新建标签页" title="新建标签页"><svg class="browserIcon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M10 4v12M4 10h12"/></svg></button>
+            <button id="examBrowserDuplicateTab" type="button" aria-label="复制当前标签页" title="复制当前标签页"><svg class="browserIcon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><rect x="6" y="6" width="11" height="11" rx="2"/><path d="M4 13H3V4a1 1 0 0 1 1-1h9v1"/></svg></button>
           </nav>
-          <div id="submitCliStatus" class="submitCliStatus hidden" role="status" aria-live="polite">
-            <span id="submitCliMessage"></span>
-            <button id="submitCliRetry" class="hidden" type="button">重新准备 submit</button>
-          </div>
-          <div class="examTopbarActions">
-            <div class="examClock">
-              <span id="timeLabel">开考倒计时</span>
-              <strong id="timeValue">--:--:--</strong>
+          <template id="examBrowserTabTemplate">
+            <div class="examBrowserTab" role="presentation">
+              <button class="examTabSelect" type="button" role="tab"><svg class="browserIcon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><circle cx="10" cy="10" r="7.5"/><ellipse cx="10" cy="10" rx="3.3" ry="7.5"/><path d="M3 10h14"/></svg><span class="examTabLabel"></span></button>
+              <button class="examTabClose" type="button"><svg class="browserIcon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="m6 6 8 8m0-8-8 8"/></svg></button>
             </div>
-            <span id="testStreamStatus" class="testStreamStatus hidden" aria-live="polite"></span>
-            <button id="testDisconnectBtn" class="hidden" type="button">断网重连测试</button>
-            <button id="startBtn" class="primary hidden">确认开始考试</button>
-            <button id="finishBtn" class="danger hidden">确认结束考试</button>
+          </template>
+          <div class="examToolbar">
+            <div class="browserTools" role="group" aria-label="网页导航">
+              <button id="browserBackBtn" type="button" aria-label="返回上级" title="返回上级" disabled><svg class="browserIcon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="m12 4-7 6 7 6M5 10h12"/></svg></button>
+              <button id="browserForwardBtn" type="button" aria-label="下一页" title="下一页" disabled><svg class="browserIcon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="m8 4 7 6-7 6m7-6H3"/></svg></button>
+              <button id="browserRefreshBtn" type="button" aria-label="刷新页面" title="刷新页面"><svg class="browserIcon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M16.5 7.5a7 7 0 1 0 .3 4M17 3v5h-5"/></svg></button>
+            </div>
+            <div class="browserAddressBar">
+              <span class="browserAddressIcon" aria-hidden="true"><svg class="browserIcon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M4 7h5m4 0h3M4 13h2m4 0h6"/><circle cx="11" cy="7" r="2"/><circle cx="8" cy="13" r="2"/></svg></span>
+              <span id="browserUrl" class="browserUrl" title="考试页面地址">-</span>
+            </div>
+            <div class="browserTools browserViewTools" role="group" aria-label="页面显示">
+              <button id="browserZoomOutBtn" type="button" aria-label="缩小页面" title="缩小页面"><svg class="browserIcon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M4 10h12"/></svg></button>
+              <span id="browserZoomPercent" class="browserZoomPercent">100%</span>
+              <button id="browserZoomInBtn" type="button" aria-label="放大页面" title="放大页面"><svg class="browserIcon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M10 4v12M4 10h12"/></svg></button>
+              <button id="browserSavePdfBtn" class="hidden" type="button">保存 PDF</button>
+            </div>
+            <div id="submitCliStatus" class="submitCliStatus hidden" role="status" aria-live="polite">
+              <span id="submitCliMessage"></span>
+              <button id="submitCliRetry" class="hidden" type="button">重新准备 submit</button>
+            </div>
+            <div class="examTopbarActions">
+              <div class="examClock">
+                <span id="timeLabel">开考倒计时</span>
+                <strong id="timeValue">--:--:--</strong>
+              </div>
+              <span id="testStreamStatus" class="testStreamStatus hidden" aria-live="polite"></span>
+              <button id="testDisconnectBtn" class="hidden" type="button">断网重连测试</button>
+              <button id="startBtn" class="primary hidden">确认开始考试</button>
+              <button id="platformReloginBtn" type="button" class="hidden" title="重新登录本场考试的答题平台">重新登录</button>
+              <button id="finishBtn" class="danger hidden">确认结束考试</button>
+            </div>
           </div>
           <strong id="examName" class="visuallyHidden">-</strong>
           <div class="rules visuallyHidden" id="rulesBox"></div>

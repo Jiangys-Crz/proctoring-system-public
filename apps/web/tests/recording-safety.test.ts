@@ -36,13 +36,13 @@ function segment(startSeconds: number, endSeconds: number | null, changes: Parti
   };
 }
 
-test('evidence spans exactly 30 seconds before and after an event across recorded segments', () => {
+test('evidence spans exactly 10 seconds before and after an event across recorded segments', () => {
   const records = [-40, -30, -20, -10, 0, 10, 20, 30].map((start) => segment(start, start + 10));
   const result = evidenceWindow(alert, records, eventTime);
-  assert.equal(result.windowStart.toISOString(), '2026-09-30T10:00:30.000Z');
-  assert.equal(result.windowEnd.toISOString(), '2026-09-30T10:01:30.000Z');
-  assert.equal(result.segments.length, 6);
-  assert.equal(result.availableSeconds, 60);
+  assert.equal(result.windowStart.toISOString(), '2026-09-30T10:00:50.000Z');
+  assert.equal(result.windowEnd.toISOString(), '2026-09-30T10:01:10.000Z');
+  assert.deepEqual(result.segments.map(segment => segment.id), ['segment-10', 'segment0']);
+  assert.equal(result.availableSeconds, 20);
   assert.equal(result.complete, true);
   assert.equal(result.pending, false);
 });
@@ -51,14 +51,14 @@ test('overlapping copies are counted only once and other sessions or channels ar
   const records = [segment(-20, 20), segment(-20, 20, { id: 'duplicate' }), segment(-20, 20, { id: 'other-session', sessionId: 'next-login', objectPath: 'other.webm' }), segment(-20, 20, { id: 'camera', channel: 'DESKTOP_CAMERA', objectPath: 'camera.webm' })];
   const result = evidenceWindow(alert, records);
   assert.equal(result.segments.length, 1);
-  assert.equal(result.availableSeconds, 40);
+  assert.equal(result.availableSeconds, 20);
 });
 
-test('an incomplete or untimed recording never claims a complete 60-second evidence window', () => {
+test('an incomplete or untimed recording never claims a complete 20-second evidence window', () => {
   const partial = evidenceWindow(alert, [segment(-20, 0)], eventTime);
   assert.equal(partial.complete, false);
   assert.equal(partial.pending, true);
-  assert.equal(partial.availableSeconds, 20);
+  assert.equal(partial.availableSeconds, 10);
   const legacy = evidenceWindow(alert, [-20, -10, 0, 10].map((time) => segment(time, null)), new Date(eventTime.getTime() + 31 * 60_000));
   assert.equal(legacy.complete, false);
   assert.equal(legacy.pending, false);

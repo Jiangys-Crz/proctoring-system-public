@@ -1,6 +1,7 @@
 'use client';
 
-import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
+import { DashboardBackLink } from './DashboardBackLink';
 import { useEffect, useState } from 'react';
 import { LoaderCircle } from 'lucide-react';
 import { api } from './api';
@@ -24,10 +25,14 @@ export function ExamCodeCheckDetailClient({ examId, pairId }: { examId: string; 
     document.getElementById(`cc-first-${match.startInFirst.line}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
     document.getElementById(`cc-second-${match.startInSecond.line}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
   }
+  const query = useSearchParams();
+  const jobId = data?.pair.jobId || query?.get('jobId');
+  const reportPath = '/dashboard/exams/' + encodeURIComponent(examId) + '/code-check';
   const timing = data?.timing;
   const timingText = timing?.earlier === 'first' ? `左侧先提交，右侧晚 ${timing.differenceText}。` : timing?.earlier === 'second' ? `右侧先提交，左侧晚 ${timing.differenceText}。` : timing?.earlier === 'same' ? '两份代码在同一秒提交，无法据此确定先后。' : '部分提交时间缺失，无法比较先后。';
   return <div className={`exam-workspace-page ${styles.page}`}>
     <main className={styles.detailMain} aria-label="代码对比详情">
+      <DashboardBackLink href={jobId ? reportPath + '?jobId=' + encodeURIComponent(jobId) : reportPath}>返回查重结果</DashboardBackLink>
       {error ? <div className={styles.error} role="alert">{error}</div> : null}
       {!data ? !error ? <div className={styles.empty}><LoaderCircle size={20} className="spin" /> 正在加载代码快照…</div> : null : <section className={styles.card}>
         <div className={styles.detailSummary}><span className={`${styles.badge} ${styles.largeBadge} ${styles[codeCheckSeverity(data.pair.similarity)]}`}>{codeCheckPercent(data.pair.similarity)}%</span><div><h2>{data.pair.problemTitle} · {codeCheckLanguageLabel(data.pair.language)}</h2><p>代码相似度 · 在 {data.pair.versions} 个提交版本配对中选取最相似的一组</p></div></div>

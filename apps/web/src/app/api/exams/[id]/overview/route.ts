@@ -31,7 +31,10 @@ async function loadOverview(request: Request, context: { params: Promise<{ id: s
       const exam = await prisma.exam.findUnique({ where: { id }, select: examFields });
       if (!exam) return fail('考试不存在', 404);
       const { _count, ...fields } = exam;
-      return ok({ exam: { ...fields, flexible: flexibleExam(exam), participantCount: _count.candidates, submissionCount: _count.submissions }, canManage: true });
+      return ok({
+        exam: { ...fields, flexible: flexibleExam(exam), participantCount: _count.candidates, submissionCount: _count.submissions },
+        canManage: true, serverNow: new Date().toISOString()
+      }, { headers: { 'Cache-Control': 'private, no-store' } });
     }
 
     const data = await prisma.$transaction(async tx => {
@@ -90,8 +93,9 @@ async function loadOverview(request: Request, context: { params: Promise<{ id: s
         submissionCount: exam._count.submissions
       },
       leaderboard,
-      canManage: true
-    });
+      canManage: true,
+      serverNow: new Date().toISOString()
+    }, { headers: { 'Cache-Control': 'private, no-store' } });
   } catch (error) {
     if (error instanceof AuthError) return fail(error.message, error.status);
     return fail(toErrorMessage(error), 500);

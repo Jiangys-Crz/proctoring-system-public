@@ -152,53 +152,40 @@ Json Diagnose(const HttpUrl& target, const std::atomic<bool>* stopping) {
     return results;
 }
 
-void DownloadVerified(const HttpUrl& target, std::uint64_t size, std::string_view sha512,
+void DownloadVerified(const HttpUrl& target, std::uint64_t sizeHint, std::string_view sha512,
                       const fs::path& destination, const std::function<void(double)>& progress,
                       const std::atomic<bool>& stopping) {
-#ifdef _WIN32
-    // Each transport starts a fresh temporary file and hash. Never append a
-    // second response to a partial download or change the selected backend.
-    const auto transports = HttpReadTransports(target);
-    for (std::size_t i = 0; i < 2; ++i) {
-        try {
-            std::ofstream file(destination, std::ios::binary | std::ios::trunc);
+    const auto attempt = [&](bool systemProxy) {
+        std::ofstream file(destination, std::ios::binary | std::ios::trunc);
+        if (!file) throw std::runtime_error("无法保存更新包");
+        Hasher hash(true);
+        std::uint64_t received = 0;
+        auto last = Clock::now() - 1s;
+        Exchange(target, "GET", Json::object(), {}, 15 * 60 * 1000, systemProxy, [&](std::string_view bytes) {
+            file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
             if (!file) throw std::runtime_error("无法保存更新包");
-            Hasher hash(true);
-            std::uint64_t received = 0;
-            auto last = Clock::now() - 1s;
-            Exchange(target, "GET", Json::object(), {}, 15 * 60 * 1000, transports[i] == Transport::SystemProxy,
-                [&](std::string_view bytes) {
-                    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-                    if (!file) throw std::runtime_error("无法保存更新包");
-                    hash.Add(bytes); received += bytes.size();
-                    if (Clock::now() - last >= 200ms) { last = Clock::now(); progress(std::min(99.0, static_cast<double>(received) * 100.0 / static_cast<double>(size))); }
-                }, static_cast<std::size_t>(size), &stopping, true);
-            file.close();
-            if (!file) throw std::runtime_error("无法保存已下载的安装包，请检查磁盘空间和写入权限");
-            if (received != size) throw NetworkFailure("安装包未下载完整，请重新下载");
-            if (Base64(hash.Finish()) != sha512)
-                throw NetworkFailure("下载内容与发布校验值不一致，请重新检查更新或联系监考老师");
-            return;
-        } catch (const NetworkFailure&) { if (stopping || i == 1) throw; progress(0); }
+            hash.Add(bytes);
+            received += bytes.size();
+            if (sizeHint && Clock::now() - last >= 200ms) {
+                last = Clock::now();
+                progress(std::min(99.0, static_cast<double>(received) * 100.0 / static_cast<double>(sizeHint)));
+            }
+        }, kMaxUpdateDownloadBytes, &stopping, true);
+        file.close();
+        if (!file) throw std::runtime_error("无法保存已下载的安装包，请检查磁盘空间和写入权限");
+        if (Base64(hash.Finish()) != sha512)
+            throw NetworkFailure("下载内容与发布校验值不一致，请重新检查更新或联系监考老师");
+    };
+#ifdef _WIN32
+    // A retry starts a fresh temporary file and hash.
+    const auto transports = HttpReadTransports(target);
+    try { attempt(transports[0] == Transport::SystemProxy); }
+    catch (const NetworkFailure&) {
+        if (stopping) throw;
+        progress(0);
+        attempt(transports[1] == Transport::SystemProxy);
     }
 #else
-    std::ofstream file(destination, std::ios::binary | std::ios::trunc);
-    if (!file) throw std::runtime_error("无法保存更新包");
-    Hasher hash(true);
-    std::uint64_t received = 0;
-    auto last = Clock::now() - 1s;
-    Exchange(target, "GET", Json::object(), {}, 15 * 60 * 1000, true, [&](std::string_view bytes) {
-        file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        if (!file) throw std::runtime_error("无法保存更新包");
-        hash.Add(bytes);
-        received += bytes.size();
-        if (Clock::now() - last >= 200ms) {
-            last = Clock::now();
-            progress(std::min(99.0, static_cast<double>(received) * 100.0 / static_cast<double>(size)));
-        }
-    }, static_cast<std::size_t>(size), &stopping, true);
-    file.close();
-    if (!file || received != size || Base64(hash.Finish()) != sha512)
-        throw std::runtime_error("安装包校验失败，请重新下载");
+    attempt(true);
 #endif
 }

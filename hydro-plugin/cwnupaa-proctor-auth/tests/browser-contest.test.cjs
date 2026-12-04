@@ -52,7 +52,7 @@ function hooksFor(hydro, authorize = () => {}) {
         on: (name, hook) => { hooks[name] = hook; },
         Route(name, path, route) { hooks.routes = { ...hooks.routes, [path]: route }; },
         logger: { error: assert.fail },
-    }, authorize, handler => handler.service === true);
+    }, authorize);
     return hooks;
 }
 
@@ -115,7 +115,6 @@ test('denials leave API, mutations, downloads, unbound users and the destination
         h => { h.args.tid = '691000000000000000000009'; },
         h => { h.user.hasPerm = (...permissions) => permissions.some(permission => permission === 1n); },
         h => { h.user.hasPerm = (...permissions) => permissions.some(permission => permission === 2n); },
-        h => { h.service = true; },
     ]) {
         const handler = new Handler();
         change(handler);
@@ -332,11 +331,6 @@ test('protected contests require the client for monitored accounts and keep ordi
     const anonymous = request(0, 'get', `/contest/${tid}`);
     await app.http(anonymous);
     assert.equal(anonymous.headers['Cache-Control'], undefined);
-    const service = request(7, 'post', `/api/proctor/board-contest/${tid}`);
-    service.service = true;
-    await app.http(service);
-    assert.equal(service.headers['Cache-Control'], undefined);
-
     const ordinarySocket = app.socket('/record-conn', undefined, { modify: connection => { connection.user._id = 8; } });
     await app.connect(ordinarySocket);
     assert.equal(ordinarySocket.closure, undefined);
@@ -363,16 +357,22 @@ test('a legacy browser binding remains restricted on a new SID without restricti
     assert.equal(manager.headers['Cache-Control'], 'no-store');
 });
 
-test('independent CCS service calls need no browser session and do not exempt restricted users', async () => {
+test('contest data and CCS services receive server requests while restricted browser users still need client proof', async () => {
     const app = leaseFixture();
-    const service = new Handler();
-    service.request.path = `/d/school/api/ccs/contests/${tid}/event-feed`;
-    service.request.headers = { 'x-ccs-api-key': 'a'.repeat(32) };
-    service.args = { domainId: 'school', contestId: tid };
-    service.user = { _id: 0 };
-    await app.http(service); // The independent handler authenticates its own API key.
-    service.user = { _id: 7 };
-    await assert.rejects(() => app.http(service), ForbiddenError);
+    for (const [method, path, key] of [
+        ['post', `/d/school/api/proctor/board-contest/${tid}`, 'x-proctor-api-key'],
+        ['get', `/d/school/api/ccs/contests/${tid}/event-feed`, 'x-ccs-api-key'],
+    ]) {
+        const service = new Handler();
+        service.request.method = method;
+        service.request.path = path;
+        service.request.headers = { [key]: 'a'.repeat(32) };
+        service.args = { domainId: 'school', tid };
+        service.user = { _id: 0 };
+        await app.http(service); // The independent handler authenticates its own server request.
+        service.user = { _id: 7 };
+        await assert.rejects(() => app.http(service), ForbiddenError);
+    }
 });
 
 test('lease issuance requires exact origin, live Hydro session and original binding proof', async () => {

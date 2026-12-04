@@ -3,11 +3,12 @@
 import { browserExamPlatformName, isBrowserExam, NATIVE_CONTEST_RULES, NATIVE_SUBMISSION_LANGUAGES, nativeExamLanguageFamily, type ExamPlatform } from '@cwnupaa/proctor-shared';
 import type { ReactionLogoMatchBy } from '@prisma/client';
 import { HydroBrowserFields } from './HydroBrowserFields';
-import Link from 'next/link';
+import { DashboardBackLink } from './DashboardBackLink';
+import { examWorkspaceParent } from './exam-workspace-parent';
 import { useRouter } from 'next/navigation';
 import { applyMarkdownShortcut, markdownShortcutHelp } from '@cwnupaa/proctor-shared/markdown-shortcuts';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, BookOpenText, CalendarDays, FileText, LoaderCircle, Save, Settings2, ShieldCheck, Trash2 } from 'lucide-react';
+import { BookOpenText, CalendarDays, FileText, LoaderCircle, Save, Settings2, ShieldCheck, Trash2 } from 'lucide-react';
 import styles from './ExamEditor.module.css';
 import { ExamSectionMenu, type ExamMenuGroup } from './ExamSectionMenu';
 import { MarkdownContent, MarkdownFormatButtons } from './MarkdownComposer';
@@ -36,7 +37,8 @@ type ExamData = {
   problems: Array<{ hydroProblemId: string; title: string }>;
   administrators: Array<{ user: { id: string; username: string | null; realName: string | null; numberId: string | null } }>;
 };
-export function ExamEditor({ examId }: { examId?: string }) {
+export function ExamEditor({ examId, from }: { examId?: string; from?: string }) {
+  const parent = examWorkspaceParent(examId || '', examId ? 'settings' : 'overview', true, from);
   const router = useRouter();
   const [examCode, setExamCode] = useState('');
   const [candidateRosterExists, setCandidateRosterExists] = useState(false);
@@ -240,9 +242,7 @@ export function ExamEditor({ examId }: { examId?: string }) {
   return <div className={styles.workspace}>
     <header className={styles.header}>
       <div className={styles.heading}>
-        <Link href={examId ? '/dashboard/exams/' + encodeURIComponent(examId) : '/dashboard/exams'} className={styles.back}>
-          <ArrowLeft size={16} aria-hidden="true" />{examId ? '考试概览' : '考试列表'}
-        </Link>
+        <DashboardBackLink href={parent.href}>{parent.label}</DashboardBackLink>
         <h1>{title}</h1>
       </div>
       <button className="button" type="submit" form="exam-editor-form" disabled={saving || savingReactionLogo || loading || loadFailed || deleting}>
@@ -322,7 +322,7 @@ export function ExamEditor({ examId }: { examId?: string }) {
             {reactionLogoNotice?.error ? <p role="alert" className="exam-editor-error">{reactionLogoNotice.text}</p>
               : <p role="status" className="muted">{savingReactionLogo ? '正在保存匹配方式…' : reactionLogoNotice?.text || '选择后自动保存'}</p>}
           </div> : null}
-          <label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.saveFullRecording} onChange={event => setForm({ ...form, saveFullRecording: event.target.checked })} /> 保存完整考试录像</label><label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.saveIncidentRecording} onChange={event => setForm({ ...form, saveIncidentRecording: event.target.checked })} /> 保存异常前后各 30 秒录像</label>
+          <label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.saveFullRecording} onChange={event => setForm({ ...form, saveFullRecording: event.target.checked })} /> 保存完整考试录像</label><label className="exam-checkbox"><input type="checkbox" role="switch" className="settings-switch" checked={form.saveIncidentRecording} onChange={event => setForm({ ...form, saveIncidentRecording: event.target.checked })} /> 保存异常前后各 10 秒录像</label>
           <div hidden={browser}><div>
             <span className="exam-field-label">提交语言限制</span>
             <div className="exam-language-options" role="group" aria-label="提交语言限制">

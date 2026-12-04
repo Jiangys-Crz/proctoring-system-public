@@ -1,7 +1,7 @@
 import { ccsContestTimeMs, ccsCredential, readNdjson } from './reaction-domain';
 import { examHydroCcsConnection, hydroCcsConnection } from './reaction-hydro-credentials';
 import { hydroBrowserTarget } from './hydro-browser';
-import { readContestFeedCredential } from './contest-event-feed-settings';
+import { readContestFeedCredential, type ContestFeedSettingsReader } from './contest-event-feed-settings';
 import type { LiveRun, LiveSnapshot } from './contest-live-scoring';
 
 type FeedExam = Parameters<typeof hydroCcsConnection>[0];
@@ -28,7 +28,7 @@ export function contestEventFeedConnection(exam: FeedExam, platform: Platform): 
   }
 }
 
-export async function configuredContestEventFeed(exam: FeedExam, platform: Platform): Promise<FeedConnection | null> {
+export async function configuredContestEventFeed(exam: FeedExam, platform: Platform, db?: ContestFeedSettingsReader): Promise<FeedConnection | null> {
   // HydroOJ browser exams keep the EventFeed key with the exam. The site and
   // contest ID always come from the exam; there is no separate origin field.
   if (platform === 'hydro') {
@@ -42,7 +42,7 @@ export async function configuredContestEventFeed(exam: FeedExam, platform: Platf
       headers: { 'x-ccs-api-key': connection.apiKey },
     };
   }
-  const credential = await readContestFeedCredential(platform);
+  const credential = await readContestFeedCredential(platform, db);
   const examOrigin = new URL(exam.platformBaseUrl).origin;
   if (credential?.origin === examOrigin) {
     if (credential.platform === 'hydro') {
@@ -60,6 +60,12 @@ export async function configuredContestEventFeed(exam: FeedExam, platform: Platf
     if (!(error instanceof ContestEventFeedError)) throw error;
     return null;
   }
+}
+
+export async function requireNovaContestEventFeed(exam: FeedExam, db?: ContestFeedSettingsReader) {
+  const connection = await configuredContestEventFeed(exam, 'nova', db);
+  if (!connection) throw new ContestEventFeedError('请配置与本场站点匹配的 NovaJudge CCS Event Feed 授权账号');
+  return connection;
 }
 
 const fields = {

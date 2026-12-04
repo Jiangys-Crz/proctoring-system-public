@@ -7,6 +7,11 @@
 
 namespace proctor {
 
+inline bool AllowedGuestProbe(std::string_view code) {
+    return code == R"js(Boolean(document.querySelector('input[name="password"]')))js"
+        || code == R"js(Boolean(document.querySelector('textarea,[contenteditable=true],[contenteditable=plaintext-only],.monaco-editor,.CodeMirror,.cm-editor,input[type=file],input[name^=answer]') || Array.from(document.querySelectorAll('form[action*=submit] input')).some(e => e.value !== e.defaultValue || e.checked !== e.defaultChecked)))js";
+}
+
 struct ContestResource {
     bool allowed = false;
     std::optional<HttpUrl> target;

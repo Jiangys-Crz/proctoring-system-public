@@ -5,7 +5,7 @@ import { LoginFlowError, requireRoomLoginMethod } from '@/lib/room-login-policy'
 import { isPublicTestExam } from '@/lib/public-test';
 import { prisma } from '@/lib/db';
 import { UploadSecurityError } from '@/lib/upload-security';
-import { candidateLoginError } from '@/lib/contest-rules';
+import { requireLoginAdmission } from '@/lib/late-admission';
 import { options, fail, ok, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
 
 const Input = z.object({
@@ -26,13 +26,12 @@ async function handlePost(request: Request) {
     if (!result.ok) return fail(result.error || '信息不匹配', 400);
     const { exam, subject } = result.loginContext;
     const publicTest = await isPublicTestExam(exam.id);
-    const timingError = candidateLoginError(exam, subject.startedAt, new Date(), publicTest, subject.lateStartAllowedAt);
-    if (timingError) throw new LoginFlowError(timingError, 403);
     const room = await prisma.examRoom.findFirst({
       where: { examId: exam.id, candidates: { some: { candidateId: subject.id } } },
       select: { requireSecondCamera: true, requireFrontCamera: true, loginMode: true },
     });
     requireRoomLoginMethod(room, 'SECOND_CAMERA_QR');
+    await requireLoginAdmission(exam, subject, result.memberIdentity ?? { memberName: result.candidate.name, memberStudentId: result.candidate.studentId }, publicTest);
     return ok({
       candidateId: result.candidate?.id,
       name: result.memberIdentity?.memberName || result.candidate?.name,

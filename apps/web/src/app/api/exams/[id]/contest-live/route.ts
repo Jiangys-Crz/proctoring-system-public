@@ -40,7 +40,7 @@ async function loadBroadcast(request: Request, { params }: Context) {
       const etag = `W/"${createHash('sha256').update(JSON.stringify({ ...broadcast,
         contest: { ...broadcast.contest, updatedAt: null },
       })).digest('base64url')}"`;
-      const headers = { ...contestLiveHeaders, etag };
+      const headers = { ...contestLiveHeaders, etag, 'x-contest-server-time': String(Date.now()) };
       if (contestEtagMatches(request, etag)) {
         return new Response(null, { status: 304, headers });
       }

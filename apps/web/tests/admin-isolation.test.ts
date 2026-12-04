@@ -263,14 +263,17 @@ test('only assigned managers can view the exam leaderboard and its data', async 
   await response.arrayBuffer();
 });
 
-test('historical overview queries only submissions inside the scoring window', async () => {
+test('historical overview queries only submissions inside the scoring window and reports current server time', async t => {
   const snapshot = new Date('2026-01-01T00:01:00Z');
+  const current = '2026-02-01T10:15:30.000Z';
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(current) });
   const history = (time: number) => new Request('http://localhost/api/exams/exam/overview?timePoint=' + time);
   const f = fixture(true, true);
   const route = f.load('app/api/exams/[id]/overview/route.ts');
   const response = await route.GET(history(+snapshot), context);
   assert.equal(response.status, 200);
-  await response.arrayBuffer();
+  assert.equal((await response.json()).data.serverNow, current);
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
   const window = f.queries.submissions.where.createdAt;
   assert.deepEqual(window.gte, new Date('2026-01-01T00:00:00Z'));
   assert.ok(window.lt > snapshot);
@@ -282,7 +285,9 @@ test('historical overview queries only submissions inside the scoring window', a
   assert.equal(early.queries.submissions, undefined);
 });
 
-test('the overview summary skips candidate rows, submissions and leaderboard calculation', async () => {
+test('the overview summary includes current server time and skips candidates, submissions and leaderboard calculation', async t => {
+  const current = '2026-02-01T10:15:30.000Z';
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(current) });
   const url = new Request('http://localhost/api/exams/exam/overview?view=summary');
   const proctor = fixture();
   assert.equal((await proctor.load('app/api/exams/[id]/overview/route.ts').GET(url, context)).status, 403);
@@ -290,6 +295,8 @@ test('the overview summary skips candidate rows, submissions and leaderboard cal
   const response = await f.load('app/api/exams/[id]/overview/route.ts').GET(url, context);
   assert.equal(response.status, 200);
   const { data } = await response.json();
+  assert.equal(data.serverNow, current);
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
   assert.equal(data.leaderboard, undefined);
   assert.equal(data.exam.participantCount, 1);
   assert.equal(f.queries.submissions, undefined);

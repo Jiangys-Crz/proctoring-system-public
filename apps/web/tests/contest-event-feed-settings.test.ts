@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ContestFeedSettingsSchema, contestFeedSettingsStatus, saveContestFeedSettings } from '../src/lib/contest-event-feed-settings';
-import { configuredContestEventFeed } from '../src/lib/contest-live-event-feed';
+import { configuredContestEventFeed, requireNovaContestEventFeed } from '../src/lib/contest-live-event-feed';
 import { prisma } from '../src/lib/db';
 
 test('stored CCS credentials are encrypted, omitted from settings responses and restricted to the configured contest origin', async t => {
@@ -26,6 +26,31 @@ test('stored CCS credentials are encrypted, omitted from settings responses and 
   await saveContestFeedSettings(ContestFeedSettingsSchema.parse({ platform: 'hydro', origin: 'https://hydro.example', apiKey: hydroKey }));
   assert.equal([...rows.values()].every(value => !value.includes(password) && !value.includes(hydroKey)), true);
   assert.deepEqual(await contestFeedSettingsStatus(), { nova: { origin: 'https://nova.example', username: 'ccs-user' } });
+  await t.test('Reaction and Live use the saved Nova account before an exact-origin environment override', async t => {
+    const exam = { id: 'nova-fixture', platform: 'NOVAJUDGE', platformBaseUrl: 'https://nova.example', platformContestId: '6' };
+    const previousOverrides = process.env.REACTION_CCS_CREDENTIALS;
+    t.after(() => {
+      if (previousOverrides === undefined) delete process.env.REACTION_CCS_CREDENTIALS;
+      else process.env.REACTION_CCS_CREDENTIALS = previousOverrides;
+    });
+    const override = { origin: exam.platformBaseUrl, username: 'env-user', password: 'env-password' };
+    const basic = (user: string, pass: string) => `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}`;
+    process.env.REACTION_CCS_CREDENTIALS = JSON.stringify({ [exam.id]: override });
+    const saved = await requireNovaContestEventFeed(exam);
+    assert.equal(saved.url, 'https://nova.example/api/ccs/contests/6/event-feed');
+    assert.equal(saved.headers.authorization, basic('ccs-user', password));
+    assert.deepEqual(await configuredContestEventFeed(exam, 'nova'), saved);
+
+    const other = { ...exam, platformBaseUrl: 'https://nova.example:8443' };
+    assert.equal(await configuredContestEventFeed(other, 'nova'), null);
+    await assert.rejects(requireNovaContestEventFeed(other), /NovaJudge CCS/);
+    process.env.REACTION_CCS_CREDENTIALS = JSON.stringify({ [exam.id]: { ...override, origin: other.platformBaseUrl } });
+    assert.equal((await requireNovaContestEventFeed(other)).headers.authorization, basic(override.username, override.password));
+
+    const internalHttp = { ...exam, platformBaseUrl: 'http://10.23.45.67:8080' };
+    process.env.REACTION_CCS_CREDENTIALS = JSON.stringify({ [exam.id]: { ...override, origin: internalHttp.platformBaseUrl } });
+    await assert.rejects(requireNovaContestEventFeed(internalHttp), /NovaJudge CCS/);
+  });
   const hydroExam = { id: 'fixture', platform: 'HYDRO_BROWSER', platformBaseUrl: 'https://hydro.example/d/acm', platformContestId: 'a'.repeat(24) };
   const configured = await configuredContestEventFeed(hydroExam, 'hydro');
   assert.equal(configured?.headers['x-ccs-api-key'], hydroKey);

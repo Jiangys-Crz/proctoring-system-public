@@ -6,6 +6,7 @@ import { ingestLiveRecordings, liveRecordingDirectory, liveRecordingMode } from 
 import { listLiveRecordingPaths, removeLiveRecordingPath, setLiveRecording } from './media-recording-control';
 import { withMediaSegmentWrite } from './media-segment-write';
 import { incidentAlertsForSegments } from './recording-policy';
+import { sweepIncidentFiles } from './incident-video-cache';
 import { expireRecordingSegments } from './recording-expiry-storage';
 import { expireReactionRecordings } from './reaction-retention';
 import type { LiveChannel } from './media-read-token';
@@ -148,5 +149,6 @@ export function startLiveRecordingWorker() {
     const deadline = Date.now() + 12_000;
     while (await expireLiveRecordings() === 500 && Date.now() < deadline) { /* drain full batches */ }
   }, 30_000, 'recording retention cleanup');
+  run(() => sweepIncidentFiles(), 15 * 60_000, 'incident video retention');
   run(() => expireReactionRecordings(), 30_000, 'Reaction retention cleanup');
 }

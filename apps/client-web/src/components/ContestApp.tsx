@@ -1,8 +1,9 @@
 'use client';
-import { formatScore, NATIVE_SUBMISSION_LANGUAGES, parseObjectiveContent, serializeObjectiveAnswers } from '@cwnupaa/proctor-shared';
+import { formatScore, NATIVE_SUBMISSION_LANGUAGES, parseObjectiveContent, serializeObjectiveAnswers, formatContestDateTime as formatDate } from '@cwnupaa/proctor-shared';
 
 import {
   AlertTriangle,
+  ArrowLeft,
   Bell,
   CalendarClock,
   Check,
@@ -83,6 +84,25 @@ function contestPath(route: ContestRoute) {
   if (route.page === 'submit') return `/contest/problems/${route.pid}/submit`;
   if (route.page === 'submissions') return route.submissionId ? `/contest/submissions/${encodeURIComponent(route.submissionId)}` : '/contest/submissions';
   return `/contest/${route.page}`;
+}
+
+function contestParent(route: ContestRoute): { route: ContestRoute; label: string } | null {
+  if (route.page === 'problem') return { route: { page: 'problems' }, label: '返回题目列表' };
+  if (route.page === 'problemSubmissions' && route.submissionId) {
+    return { route: { page: 'problemSubmissions', pid: route.pid }, label: '返回本题提交记录' };
+  }
+  if (route.page === 'submissions' && route.submissionId) {
+    return { route: { page: 'submissions' }, label: '返回提交记录' };
+  }
+  if (route.page === 'submit' || route.page === 'problemSubmissions') {
+    return { route: { page: 'problem', pid: route.pid }, label: '返回题目' };
+  }
+  return null;
+}
+
+function previousContestPath(sessionId: string): string | null {
+  const entry = window.history.state?.contestNavigation;
+  return entry && entry.sessionId === sessionId && entry.to === window.location.pathname ? entry.from : null;
 }
 
 interface ContestProblem {
@@ -171,8 +191,14 @@ interface ContestData {
   session: { status: string; startedAt?: string | null; latestStartAt?: string | null; effectiveEndAt?: string | null; canSubmit?: boolean; canViewSubmissions?: boolean; lockdown?: boolean; lockdownReason?: string | null };
 }
 
-function LeaderboardTables({ leaderboard, contest, problems, onRefresh, refreshing = false, onTimeChange }: { leaderboard: LeaderboardData; contest: ContestData['contest']; problems: ContestProblem[]; onRefresh?: () => void; refreshing?: boolean; onTimeChange?: (timePoint: number | null) => void }) {
-  return <LeaderboardTable leaderboard={leaderboard} rule={(contest.sourceRule || contest.rule).toUpperCase()} isTeam={contest.contestType === 'TEAM'} title={contest.title}
+function LeaderboardTables({ api, leaderboard, contest, problems, onRefresh, refreshing = false, onTimeChange }: { api: ClientApi; leaderboard: LeaderboardData; contest: ContestData['contest']; problems: ContestProblem[]; onRefresh?: () => void; refreshing?: boolean; onTimeChange?: (timePoint: number | null) => void }) {
+  const [now, setNow] = useState(() => api.now());
+  useEffect(() => {
+    setNow(api.now());
+    const timer = window.setInterval(() => setNow(api.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [api]);
+  return <LeaderboardTable now={Number.isFinite(now) ? now : null} leaderboard={leaderboard} rule={(contest.sourceRule || contest.rule).toUpperCase()} isTeam={contest.contestType === 'TEAM'} title={contest.title}
     exportScope="visible" onDownload={saveDownloadBlob}
     startAt={contest.beginAt} endAt={contest.endAt} onRefresh={onRefresh} refreshing={refreshing} onTimeChange={onTimeChange}
     problems={problems.map(problem => ({ id: String(problem.pid), label: problem.index, title: problem.title, score: problem.score }))} />;
@@ -312,14 +338,6 @@ function formatFileSize(size?: number) {
   if (size < 1024) return `${size} B`;
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function formatDate(value: string) {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  const datePart = [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((part) => String(part).padStart(2, '0')).join('-');
-  const timePart = [date.getHours(), date.getMinutes(), date.getSeconds()].map((part) => String(part).padStart(2, '0')).join(':');
-  return `${datePart} ${timePart}`;
 }
 
 function ruleName(rule: ContestRule, sourceRule?: string) {
@@ -739,7 +757,7 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
   const qaReadPending = useRef(false);
   const leaderboardReadPending = useRef(false);
   const contestRevision = useRef<string | undefined>(undefined);
-  const qaLastEventAt = useRef(0);
+  const qaLastEventAt = useRef(-Infinity);
   const currentPage = useRef(page);
   currentPage.current = page;
   const latestSubmissions = useRef(submissions);
@@ -753,7 +771,11 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
     setError('考试会话已失效，请返回监考客户端重新登录');
   }, []);
 
-  const api = useMemo(() => new ClientApi(apiBase, sessionToken), [apiBase, sessionToken]);
+  const api = useMemo(() => {
+    const client = new ClientApi(apiBase, sessionToken);
+    if (mockMode) client.synchronizeClock(new Date().toISOString());
+    return client;
+  }, [apiBase, sessionToken, mockMode]);
   const enqueueNotifications = useCallback((items: CandidateNotification[]) => {
     setAnnouncementQueue(current => {
       const queued = new Set(current.map(notificationKey));
@@ -793,10 +815,18 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
   }, []);
 
   const navigate = useCallback((route: ContestRoute, replace = false) => {
-    const nextUrl = `${contestPath(route)}${window.location.search}`;
-    window.history[replace ? 'replaceState' : 'pushState'](null, '', nextUrl);
+    const to = contestPath(route);
+    if (to !== window.location.pathname) {
+      const from = replace ? previousContestPath(sessionId) : window.location.pathname;
+      window.history[replace ? 'replaceState' : 'pushState']({ contestNavigation: { sessionId, from, to } }, '', to + window.location.search);
+    }
     applyRoute(route);
-  }, [applyRoute]);
+  }, [applyRoute, sessionId]);
+
+  function returnToParent(route: ContestRoute) {
+    if (previousContestPath(sessionId) === contestPath(route)) window.history.back();
+    else navigate(route, true);
+  }
 
   const openSubmission = useCallback((submission: Submission, problemPid?: number) => {
     if (submission.canViewDetail === false) {
@@ -940,18 +970,18 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
 
   useEffect(() => {
     if (mockMode || !hydrated || !sessionId || !sessionToken) return;
-    return startSerialPolling(loadQA, () => Date.now() - qaLastEventAt.current < 15_000 ? 30_000 : 5000);
+    return startSerialPolling(loadQA, () => performance.now() - qaLastEventAt.current < 15_000 ? 30_000 : 5000);
   }, [hydrated, loadQA, mockMode, sessionId, sessionToken]);
 
   useEffect(() => {
     if (mockMode || !hydrated || !sessionId || !sessionToken) return;
     const controller = new AbortController();
     let reconnectTimer = 0;
-    let since = new Date().toISOString();
+    let since = '';
     let reconnectDelay = 1000;
     const connect = async () => {
       try {
-        const response = await fetch(`${apiBase}/api/client/qa/events?sessionId=${encodeURIComponent(sessionId)}&since=${encodeURIComponent(since)}`, {
+        const response = await fetch(`${apiBase}/api/client/qa/events?sessionId=${encodeURIComponent(sessionId)}${since ? '&since=' + encodeURIComponent(since) : ''}`, {
           headers: { authorization: `Bearer ${sessionToken}`, 'x-proctor-session-token': sessionToken, 'x-proctor-client': 'browser' },
           signal: controller.signal,
           redirect: 'error',
@@ -964,7 +994,7 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
         while (!controller.signal.aborted) {
           const { value, done } = await reader.read();
           if (done) break;
-          qaLastEventAt.current = Date.now();
+          qaLastEventAt.current = performance.now();
           reconnectDelay = 1000;
           buffer += decoder.decode(value, { stream: true });
           const blocks = buffer.split(/\r?\n\r?\n/);
@@ -1039,6 +1069,7 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
   const latestStartAt = data ? new Date(data.contest.latestStartAt || data.session.latestStartAt || data.contest.beginAt).getTime() : 0;
   const readPhase = useCallback(() => {
     const now = api.now();
+    if (!Number.isFinite(now)) return 'syncing';
     if (now >= effectiveEndAt) return 'ended';
     if (now < beginAt) return 'waiting';
     if (now > latestStartAt) return 'late';
@@ -1399,6 +1430,10 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
     return <main className="contest-loading"><LoaderCircle className="spin" /><span>{error || '正在加载数据…'}</span>{error ? <button className="contest-button secondary" onClick={() => void loadContest()}><RefreshCw size={16} />重试</button> : null}</main>;
   }
 
+  if (phase === 'syncing' && data.session.status !== 'FINISHED') {
+    return <main className="contest-loading"><LoaderCircle className="spin" />正在同步考试时间…</main>;
+  }
+
   const examDurationMinutes = data.contest.durationMinutes || Math.max(0, Math.round((+new Date(data.contest.endAt) - beginAt) / 60000));
   const teamMode = data.contest.contestType === 'TEAM';
   const teamMembers = data.user.teamMembers?.length ? data.user.teamMembers : [data.user.name || data.user.displayName || data.user.username].filter(Boolean) as string[];
@@ -1419,7 +1454,9 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
     const answer = activeObjectiveAnswers[question.id];
     return Array.isArray(answer) ? answer.length > 0 : Boolean(answer?.trim());
   }).length;
+  const parent = contestParent({ page, pid: activePid ?? undefined, submissionId: routeSubmissionId ?? undefined });
   const contestHeading = <header className="nova-contest-heading">
+    {parent ? <button type="button" className="contest-parent-link" onClick={() => returnToParent(parent.route)}><ArrowLeft size={16} aria-hidden="true" />{parent.label}</button> : null}
     <div className="nova-contest-heading-top">
       <div><h1>{data.contest.title}</h1><div className="nova-contest-heading-meta"><span>规则：<b>{ruleName(data.contest.rule, data.contest.sourceRule)}</b></span><span>状态：<b className="nova-running-status">{examStatus}</b></span></div></div>
       <div className="nova-contest-deadline"><span>结束时间</span><time>{formatDate(new Date(effectiveEndAt).toISOString())}</time></div>
@@ -1451,7 +1488,7 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
       {error ? <div className="contest-inline-error"><AlertTriangle size={16} />{error}</div> : null}
 
       <section className="exam-portal-main">
-        {page !== 'overview' ? contestHeading : null}
+        {page !== 'overview' && !selectedSubmission ? contestHeading : null}
         {page === 'overview' ? <div className="candidate-contest-overview">
           <div className="candidate-overview-main">
             <section className="candidate-overview-hero">
@@ -1502,7 +1539,7 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
                 <div><dt>状态</dt><dd>{examStatus}</dd></div>
                 <div><dt>规则</dt><dd>{ruleName(data.contest.rule, data.contest.sourceRule)}</dd></div>
                 <div><dt>题目</dt><dd>{data.problems.length}</dd></div>
-                <div><dt>考试时间</dt><dd className="candidate-time-range"><span>{formatDate(data.session.startedAt || data.contest.beginAt)}</span><em>至</em><span>{formatDate(new Date(effectiveEndAt).toISOString())}</span></dd></div>
+                <div><dt>考试时间（北京时间）</dt><dd className="candidate-time-range"><span>{formatDate(data.session.startedAt || data.contest.beginAt)}</span><em>至</em><span>{formatDate(new Date(effectiveEndAt).toISOString())}</span></dd></div>
                 {data.contest.flexible ? <div><dt>最晚开始</dt><dd>{formatDate(data.contest.latestStartAt || data.contest.beginAt)}</dd></div> : null}
                 <div><dt>持续时间</dt><dd>{formatDurationLabel(examDurationMinutes)}</dd></div>
                 <div><dt>参与人数</dt><dd>{data.contest.candidateCount ?? '-'}</dd></div>
@@ -1572,7 +1609,7 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
         </div> : null}
 
         {page === 'submit' && activeProblem ? <div className="candidate-submit-page">
-          <aside className="nova-submit-sidebar"><section className="nova-problem-info"><h2>题目信息</h2><dl><div><dt>题号</dt><dd>{activeProblem.index}</dd></div><div><dt>时间限制</dt><dd>{activeProblem.timeLimit ? `${activeProblem.timeLimit} ms` : '—'}</dd></div><div><dt>空间限制</dt><dd>{activeProblem.memoryLimit ? `${activeProblem.memoryLimit} MB` : '—'}</dd></div></dl><div className="candidate-problem-actions"><button className="primary" onClick={() => navigate({ page: 'problem', pid: activeProblem.pid })}>查看题目</button><button onClick={() => navigate({ page: 'problemSubmissions', pid: activeProblem.pid })}><History size={16} />提交记录</button></div></section></aside>
+          <aside className="nova-submit-sidebar"><section className="nova-problem-info"><h2>题目信息</h2><dl><div><dt>题号</dt><dd>{activeProblem.index}</dd></div><div><dt>时间限制</dt><dd>{activeProblem.timeLimit ? `${activeProblem.timeLimit} ms` : '—'}</dd></div><div><dt>空间限制</dt><dd>{activeProblem.memoryLimit ? `${activeProblem.memoryLimit} MB` : '—'}</dd></div></dl><div className="candidate-problem-actions"><button onClick={() => navigate({ page: 'problemSubmissions', pid: activeProblem.pid })}><History size={16} />提交记录</button></div></section></aside>
           <section className="candidate-submit-card">
             <div className="candidate-submit-title"><div><h2>{isAnswerSubmission ? '递交答案' : '递交代码'}</h2><p>{activeProblem.index} · {activeProblem.title}</p></div><Code2 size={22} /></div>
             {isAnswerSubmission ? <label className="candidate-language-field">{requiresAnswerArchive ? 'ZIP 答案包' : '答案文件'}（最大 8 MiB）
@@ -1598,7 +1635,7 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
 
         {page === 'submissions' ? <div className="exam-page-card"><header className="exam-page-heading"><div><span>SUBMISSIONS</span><h1>提交记录</h1><p>{data.contest.allowTeamSubmissionView ? '显示本考试账号和同队成员的提交记录' : '仅显示本考试账号的提交记录'}</p></div><button className="icon-text-button" disabled={busy === 'submissions'} onClick={() => void refreshSubmissions(true)}><RefreshCw className={busy === 'submissions' ? 'spin' : ''} size={15} />刷新</button></header>{busy === 'submissions' ? <div className="contest-loading"><LoaderCircle className="spin" />正在加载数据…</div> : <SubmissionTable submissions={submissions} contest={data.contest} problems={data.problems} onOpen={submission => openSubmission(submission)} />}</div> : null}
 
-        {page === 'leaderboard' ? <div className="exam-page-card">{busy === 'leaderboard' && !leaderboard ? <div className="contest-loading"><LoaderCircle className="spin" />正在加载数据…</div> : leaderboard?.available ? <LeaderboardTables leaderboard={leaderboard} contest={data.contest} problems={data.problems} onRefresh={() => void refreshLeaderboard()} refreshing={busy === 'leaderboard'} onTimeChange={timePoint => void refreshLeaderboard(true, timePoint)} /> : <div className="leaderboard-unavailable"><Trophy size={32} /><strong>{leaderboard?.frozen ? '排行榜已封榜，暂不显示实时结果' : '排行榜暂未开放'}</strong></div>}</div> : null}
+        {page === 'leaderboard' ? <div className="exam-page-card">{busy === 'leaderboard' && !leaderboard ? <div className="contest-loading"><LoaderCircle className="spin" />正在加载数据…</div> : leaderboard?.available ? <LeaderboardTables api={api} leaderboard={leaderboard} contest={data.contest} problems={data.problems} onRefresh={() => void refreshLeaderboard()} refreshing={busy === 'leaderboard'} onTimeChange={timePoint => void refreshLeaderboard(true, timePoint)} /> : <div className="leaderboard-unavailable"><Trophy size={32} /><strong>{leaderboard?.frozen ? '排行榜已封榜，暂不显示实时结果' : '排行榜暂未开放'}</strong></div>}</div> : null}
 
         {page === 'qa' ? <div className="exam-page-card exam-qa-page">
           <header className="exam-page-heading"><div><span>Q&amp;A AND ANNOUNCEMENTS</span><h1>答疑公告</h1></div><button className="icon-text-button" onClick={() => void loadQA()}><RefreshCw size={15} />刷新</button></header>
@@ -1655,7 +1692,7 @@ export default function ContestApp({ configuredApiBase, allowMock }: { configure
 
       {selectedSubmission ? <div className="nova-submission-workspace">{contestHeading}<SubmissionDetail submission={selectedSubmission} contest={data.contest} user={data.user} maximumScore={data.problems.find(problem => problem.index === selectedSubmission.problemIndex)?.score ?? null} resultVisible={selectedResultVisible} scoreVisible={selectedScoreVisible} /></div> : null}
 
-      {leaderboardOpen ? <div className="contest-modal-backdrop"><section className="contest-leaderboard-modal" role="dialog" aria-modal="true"><button className="icon-button leaderboard-modal-close" type="button" onClick={() => setLeaderboardOpen(false)}><X size={18} /></button>{leaderboard?.available ? <LeaderboardTables leaderboard={leaderboard} contest={data.contest} problems={data.problems} /> : <div className="leaderboard-unavailable"><Trophy size={32} /><strong>排行榜暂未开放</strong></div>}<footer><button className="contest-button secondary" type="button" onClick={() => setLeaderboardOpen(false)}>关闭</button></footer></section></div> : null}
+      {leaderboardOpen ? <div className="contest-modal-backdrop"><section className="contest-leaderboard-modal" role="dialog" aria-modal="true"><button className="icon-button leaderboard-modal-close" type="button" onClick={() => setLeaderboardOpen(false)}><X size={18} /></button>{leaderboard?.available ? <LeaderboardTables api={api} leaderboard={leaderboard} contest={data.contest} problems={data.problems} /> : <div className="leaderboard-unavailable"><Trophy size={32} /><strong>排行榜暂未开放</strong></div>}<footer><button className="contest-button secondary" type="button" onClick={() => setLeaderboardOpen(false)}>关闭</button></footer></section></div> : null}
       {announcementQueue[0] ? <div className="contest-modal-backdrop"><section className="qa-announcement-popup" role="alertdialog" aria-modal="true"><header><div><span className="contest-eyebrow">{announcementQueue[0].kind === 'reply' ? 'QUESTION REPLY' : 'ANNOUNCEMENT'}</span><h2>{announcementQueue[0].kind === 'reply' ? '监考老师回复了你的问题' : announcementQueue[0].candidateId ? '发给你的公告' : '考试公告'}</h2></div>{announcementQueue[0].kind === 'reply' ? <MessageCircleQuestion size={22} /> : <Bell size={22} />}</header><MarkdownContent content={announcementQueue[0].content} />{notificationAckError ? <p role="alert">{notificationAckError}</p> : null}<footer><time>{formatDate(announcementQueue[0].createdAt)}</time><button className="contest-button submit-code-button" type="button" disabled={notificationAckBusy} onClick={() => void acknowledgeNotification(announcementQueue[0])}>{notificationAckBusy ? '正在确认…' : '确认已读'}</button></footer></section></div> : null}
     </main>
   );

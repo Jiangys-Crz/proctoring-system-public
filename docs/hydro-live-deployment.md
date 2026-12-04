@@ -38,7 +38,7 @@ Event Feed 的完整判题结果只在服务端读取，直播与大屏按各自
 
 如使用独立的 ICPC Live 或 CDS 服务，请继续参照下文。
 
-本指南使用独立 **hydro-ccs-api 1.x**、本仓库 **cwnupaa-proctor-auth 0.4.1**、Hydro 原生固定时间 `acm`（XCPC）比赛，以及支持 `WHEPVideo` 的 ICPC Live 3。旧内置 CCS 在 2026-11-09 验证过直连和经 CDS 2.7.1354 转发；独立插件迁移后仍须重新验收，其他 Live/CDS 版本应核对其 schema。两个仓库的维护边界及迁移步骤见 [独立 CCS 接入](hydro-ccs.md)。
+本指南使用独立 **hydro-ccs-api 1.x**、本仓库的浏览器监考插件 **cwnupaa-proctor-auth**、Hydro 原生固定时间 `acm`（XCPC）比赛，以及支持 `WHEPVideo` 的 ICPC Live 3。旧内置 CCS 在 2026-11-09 验证过直连和经 CDS 2.7.1354 转发；独立插件迁移后仍须重新验收，其他 Live/CDS 版本应核对其 schema。两个仓库的维护边界及迁移步骤见 [独立 CCS 接入](hydro-ccs.md)。
 
 本平台自行创建的 `HYDRO/local` 考试支持 Reaction，但当前不提供本指南的原生 CCS 或前后名次。该模式请按 [Hydro Reaction](reaction-hydro.md)启用；官网外榜开关另见[外榜推送](hydro-external-board.md)。下文域名、账号、ID 和路径都是配置示例，须替换为部署环境中的实际值。
 
@@ -96,7 +96,7 @@ Hydro Reaction **不用** `REACTION_CCS_USERNAME` / `REACTION_CCS_PASSWORD`；�
 监考插件与 CCS 插件各有自己的目录，分别注册；只使用直播数据时无需安装监考插件。已有内置 CCS 的部署先按 [迁移步骤](hydro-ccs.md#从内置-ccs-迁移) 切换。
 
 1. 使用**运行 Hydro 服务的系统账号和同一 Hydro 配置环境**执行 `hydrooj addon list`，确认当前启用的插件路径。
-2. 备份监考插件目录，部署本仓库 `hydro-plugin/cwnupaa-proctor-auth` 的完整 0.4.1 源码。另将独立仓库部署到 `/opt/hydro-ccs-api`；该目录的源码和文档以后只从独立仓库更新。
+2. 备份监考插件目录，部署本仓库 `hydro-plugin/cwnupaa-proctor-auth` 的完整源码。外榜推送或使用兼容接口读取直播榜单时，同时启用 `cwnupaa-proctor-contest-data`。另将独立仓库部署到 `/opt/hydro-ccs-api`；该目录的源码和文档以后只从独立仓库更新。
 3. 首次安装时，在 Hydro 的实际运行环境中执行：
 
    ```bash

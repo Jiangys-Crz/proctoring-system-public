@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, open, opendir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { compareReleaseVersions, DESKTOP_CHANNELS, DESKTOP_FIXED_RUNTIME, DESKTOP_MAC_RUNTIME, DESKTOP_RELEASE_RUNTIMES,
+import { compareReleaseVersions, DESKTOP_CHANNELS, DESKTOP_FIXED_RUNTIME, DESKTOP_MAC_RUNTIME,
   DESKTOP_TARGETS, isReleaseVersion, isSplitWindowsDesktopTarget, isWindowsDesktopTarget, supportsDesktopReleaseRuntime,
   type DesktopRelease, type DesktopReleaseRuntime, type DesktopTarget, type DesktopChannel } from '@cwnupaa/proctor-shared';
 import { deletionStorage, queueFileDeletion } from './file-deletion';
@@ -12,10 +12,12 @@ import { createRequestAdmission, isRequestAdmissionError } from './request-admis
 import { desktopActivePrefix as activePrefix, desktopArtifactFilename, desktopArtifactReferences, desktopAssetPrefix as assetPrefix,
   desktopPublishedPrefix as publishedPrefix, desktopReleaseBudget, desktopReleaseReservation, releaseDesktopArtifactQuota } from './desktop-release-quota';
 
+import { artifactPath, desktopReleaseRoot, releaseRuntime, ReleaseArtifactSchema, type ReleaseArtifact } from './desktop-release-file';
+export { artifactPath, desktopReleaseRoot, getPublishedArtifact, ReleaseArtifactSchema } from './desktop-release-file';
+
 const releaseUploadTimeout = 15 * 60_000;
 const releaseOrphanAge = 24 * 60 * 60_000;
 const nativeMigrationVersion = '2.0.0';
-const releaseRuntime = z.enum(DESKTOP_RELEASE_RUNTIMES).optional();
 function runtimeTarget(target: DesktopTarget, runtime?: DesktopReleaseRuntime) {
   return runtime ? `${target}.${runtime}` : target;
 }
@@ -39,12 +41,6 @@ export async function isPublishedDesktopVersion(host: string | null, os: string 
   const target = os?.startsWith('win32 ') ? 'windows' : os?.startsWith('darwin ') ? 'mac' : null;
   return !!target && releases.some(item => (target === 'mac' ? item.target.startsWith('mac-') : item.target === target) && item.version === version);
 }
-export const ReleaseArtifactSchema = z.object({
-  id: z.string().uuid(), channel: z.enum(DESKTOP_CHANNELS), target: z.enum(DESKTOP_TARGETS), kind: z.enum(['installer', 'update']),
-  extension: z.enum(['exe', 'dmg', 'zip']), name: z.string().max(160), version: z.string().refine(isReleaseVersion), runtime: releaseRuntime,
-  size: z.number().int().positive().max(1024 ** 3), sha512: z.string().regex(/^[A-Za-z0-9+/]{86}==$/), createdAt: z.string().datetime(),
-});
-type ReleaseArtifact = z.infer<typeof ReleaseArtifactSchema>;
 const PublishedSchema = z.object({ channel: z.enum(DESKTOP_CHANNELS), target: z.enum(DESKTOP_TARGETS), version: z.string().refine(isReleaseVersion), runtime: releaseRuntime,
   installationMode: z.literal('manual'), notes: z.string().max(5000), publishedAt: z.string().datetime(), installer: ReleaseArtifactSchema, update: ReleaseArtifactSchema });
 type PublishedRelease = z.infer<typeof PublishedSchema>;
@@ -56,13 +52,6 @@ releaseReadsByClient.set(prisma, activeReleaseRead);
 export const PublishDesktopSchema = z.object({ channel: z.enum(DESKTOP_CHANNELS).default('public'), target: z.enum(DESKTOP_TARGETS), version: z.string().refine(isReleaseVersion), runtime: releaseRuntime,
   installationMode: z.literal('manual').default('manual'), notes: z.string().trim().max(5000).default(''), installerId: z.string().uuid(), updateId: z.string().uuid() });
 
-export function desktopReleaseRoot() {
-  // These runtime files live in a persistent volume, outside the web bundle.
-  return path.resolve(/*turbopackIgnore: true*/ process.env.DESKTOP_RELEASE_DIR || path.join(process.env.PROCTOR_UPLOAD_DIR || './uploads', 'desktop-releases'));
-}
-export function artifactPath(asset: Pick<ReleaseArtifact, 'id' | 'extension'>) {
-  return path.join(/*turbopackIgnore: true*/ desktopReleaseRoot(), `${z.string().uuid().parse(asset.id)}.${z.enum(['exe', 'dmg', 'zip']).parse(asset.extension)}`);
-}
 export function assertReleaseRequestOrigin(request: Request) {
   const origin = request.headers.get('origin');
   const allowed = [new URL(request.url).origin];
@@ -367,26 +356,4 @@ export function desktopUpdateMetadata(release: DesktopRelease) {
   return { version: release.version, files: [{ url: release.update.url, sha512: release.update.sha512, size: release.update.size }],
     path: release.update.url, sha512: release.update.sha512, releaseDate: release.publishedAt, releaseNotes: release.notes,
     ...(release.runtime ? { runtime: release.runtime } : {}) };
-}
-type PublishedFile = ReleaseArtifact & { path: string };
-const sharedPublished = globalThis as typeof globalThis & { desktopPublishedReads?: Map<string, Promise<PublishedFile | null>> };
-const publishedReads = sharedPublished.desktopPublishedReads ??= new Map();
-
-export async function getPublishedArtifact(filename: string) {
-  if (!/^[a-f0-9-]{36}\.(exe|dmg|zip)$/.test(filename)) return null;
-  const waiting = publishedReads.get(filename);
-  if (waiting) return waiting;
-  // Coalesce concurrent GET/range retries for this immutable ID. No cached
-  // success survives the query, so administrative deletions remain visible.
-  const read = readPublishedArtifact(filename).finally(() => publishedReads.delete(filename));
-  publishedReads.set(filename, read);
-  return read;
-}
-
-async function readPublishedArtifact(filename: string): Promise<PublishedFile | null> {
-  const id = filename.split('.')[0];
-  const row = await prisma.systemSetting.findUnique({ where: { key: publishedPrefix + id }, select: { value: true } });
-  const result = ReleaseArtifactSchema.safeParse(row?.value);
-  if (!result.success || result.data.id !== id || result.data.extension !== filename.split('.').at(-1)) return null;
-  return { ...result.data, path: artifactPath(result.data) };
 }

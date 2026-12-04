@@ -74,7 +74,7 @@ export async function readHydroBoardPage(exam: SourceExam, connection: { baseUrl
   } catch { throw new HydroBoardError('读取 HydroOJ 外榜记录失败或超时'); }
   if (!response.ok) {
     await response.body?.cancel();
-    throw new HydroBoardError(response.status === 404 ? 'HydroOJ 比赛不存在或插件未更新，请部署 0.3.1 及以上版本'
+    throw new HydroBoardError(response.status === 404 ? '请核对 HydroOJ 比赛 ID，并确认比赛数据插件 cwnupaa-proctor-contest-data 已启用'
       : response.status === 400 ? 'HydroOJ 外榜来源不支持该配置，请检查固定时间赛制和同步时间范围'
         : [401, 403].includes(response.status) ? 'HydroOJ 拒绝读取外榜记录，请检查监考插件 API-Key' : '读取 HydroOJ 外榜记录失败，请检查服务状态');
   }

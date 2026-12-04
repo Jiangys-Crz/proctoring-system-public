@@ -162,7 +162,7 @@ export function LiveRelayManager({ canUseSystemKeys }: { canUseSystemKeys: boole
       </details>}
       {state && !state.configured ? <p>直播转发尚未启用。</p> : null}
       {state?.mediaError ? <p role="alert">{state.mediaError}，暂时无法统计。</p> : null}
-      {canUseSystemKeys && state && !keysError && !copyKey ? <p>请在<Link href="/dashboard/system">系统设置</Link>中启用可复制的直播密钥，以复制完整链接。</p> : null}
+      {canUseSystemKeys && state && !keysError && !copyKey ? <p>请在<Link href="/dashboard/system?from=relay#live-api-keys">系统设置</Link>中启用可复制的直播密钥，以复制完整链接。</p> : null}
     </section>
 
     {[loadError, canUseSystemKeys ? keysError : '', actionError].filter(Boolean).map((error, index) => <div key={index} className="management-notice" role="alert">{error}</div>)}
@@ -205,7 +205,7 @@ export function LiveRelayManager({ canUseSystemKeys }: { canUseSystemKeys: boole
             {!keys.length ? <option value="">暂无可用密钥</option> : keys.map(key => <option key={key.id} value={key.id}>{key.name}</option>)}
           </select>
         </label>
-        <small>{keys.length ? '创建后，本页将使用此密钥复制推流和播放链接。' : <>可前往<Link href="/dashboard/system">系统设置</Link>启用可复制的直播密钥。</>}</small></> : null}
+        <small>{keys.length ? '创建后，本页将使用此密钥复制推流和播放链接。' : <>可前往<Link href="/dashboard/system?from=relay#live-api-keys">系统设置</Link>启用可复制的直播密钥。</>}</small></> : null}
         <label>流 ID
           <input required maxLength={64} pattern={'[A-Za-z0-9_\\-]+'} value={newId} disabled={busy} onChange={event => setNewId(event.target.value)} placeholder="例如 camera-1" aria-describedby="live-relay-id-help" />
         </label>

@@ -7,7 +7,9 @@
   "types": "src/index.ts",
   "exports": {
     "./nova-theme.css": "./src/nova-theme.css",
+    "./desktop-release": "./src/desktop-release.ts",
     "./markdown-shortcuts": "./src/markdown-shortcuts.ts",
+    "./server-clock": "./src/server-clock.ts",
     "./realtime-voice": {
       "types": "./src/realtime-voice.d.ts",
       "default": "./src/realtime-voice.js"

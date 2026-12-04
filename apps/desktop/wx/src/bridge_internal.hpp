@@ -63,11 +63,12 @@ Json RequestJsonVia(const HttpUrl& target, const Json& options, Transport transp
                    const std::atomic<bool>* stopping = nullptr);
 Json RequestJsonWithFallback(const HttpUrl& target, const Json& options, const std::atomic<bool>* stopping);
 Json Diagnose(const HttpUrl& target, const std::atomic<bool>* stopping = nullptr);
-void DownloadVerified(const HttpUrl& target, std::uint64_t size, std::string_view sha512,
+inline constexpr std::size_t kMaxUpdateDownloadBytes = 1024ULL * 1024 * 1024;
+void DownloadVerified(const HttpUrl& target, std::uint64_t sizeHint, std::string_view sha512,
                       const fs::path& destination, const std::function<void(double)>& progress,
                       const std::atomic<bool>& stopping);
 #ifdef __APPLE__
-bool MatchesUpdateFile(const fs::path& path, std::uint64_t size, std::string_view sha512,
+bool MatchesUpdateFile(const fs::path& path, std::string_view sha512,
                        const std::atomic<bool>& stopping);
 #endif
 

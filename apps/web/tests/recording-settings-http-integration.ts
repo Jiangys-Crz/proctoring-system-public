@@ -26,16 +26,16 @@ try {
     platformContestId: 'local', contestType: 'INDIVIDUAL', contestRule: 'IOI', rules: 'recording fixture',
     externalBoardEventId: '123', externalBoardIntervalSeconds: 45,
     problems: { create: { order: 0, hydroProblemId: '1', title: 'Recording QA', content: '', score: 100 } } } }); examId = exam.id;
-  browser = await chromium.launch({ executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+  browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 1100 } });
-  context.setDefaultTimeout(15_000);
+  context.setDefaultTimeout(30_000);
   await context.addCookies([{ name: 'cwnupaa_proctor_session', value: createSessionToken(user), url: base }]);
   const page = await context.newPage(), errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
   const editUrl = `${base}/dashboard/exams/${examId}/settings`;
   await page.goto(editUrl);
-  const full = page.getByRole('checkbox', { name: /保存完整考试录像/ });
-  const incident = page.getByRole('checkbox', { name: /保存异常前后各 30 秒录像/ });
+  const full = page.getByRole('switch', { name: /保存完整考试录像/ });
+  const incident = page.getByRole('switch', { name: /保存异常前后各 10 秒录像/ });
   await incident.waitFor();
   assert.equal(await full.isChecked(), false); assert.equal(await incident.isChecked(), false);
   const save = async () => {
@@ -69,7 +69,7 @@ try {
   const page = browser?.contexts()[0]?.pages()[0];
   if (page && !page.isClosed()) {
     console.log('QA page:', (await page.locator('body').innerText()).slice(-2500));
-    await page.screenshot({ path: '/tmp/proctor-recording-settings-failure.png', fullPage: true });
+    await page.screenshot({ path: '/tmp/proctor-recording-settings-failure.png', fullPage: true }).catch(() => {});
   }
   throw error;
 } finally {

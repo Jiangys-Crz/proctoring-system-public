@@ -160,7 +160,7 @@ async function hydroSnapshot(exam: Exam, connection: Awaited<ReturnType<typeof g
   do {
     const { broadcastPage: page, nextAfter } = await readHydroBoardPage(exam, connection, cursor, usernames, signal,
       revealed ? 'revealed-broadcast' : 'broadcast');
-    if (!page?.broadcast) throw new HydroBoardError('HydroOJ 监考插件需要更新才能读取直播封榜状态');
+    if (!page?.broadcast) throw new HydroBoardError('请更新 HydroOJ 比赛数据插件 cwnupaa-proctor-contest-data 以读取直播封榜状态');
     const definition = JSON.stringify([page.rule, page.broadcast, page.problems]);
     if (boardDefinition !== undefined && definition !== boardDefinition) throw new HydroBoardError('HydroOJ 比赛设置刚刚变更，正在重新读取');
     if (!firstPage) { firstPage = page; boardDefinition = definition; }

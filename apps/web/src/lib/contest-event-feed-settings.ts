@@ -22,6 +22,7 @@ const credentialsSchema = z.discriminatedUnion('platform', [
 ]);
 type Credentials = z.infer<typeof credentialsSchema>;
 export type ContestFeedPlatform = z.infer<typeof platform>;
+export type ContestFeedSettingsReader = Pick<typeof prisma, 'systemSetting'>;
 export type ContestFeedSettingsStatus = { nova: { origin: string; username: string } | null };
 export const ContestFeedSettingsSchema = z.union([
   z.object({ platform, remove: z.literal(true) }).strict(), credentialsSchema,
@@ -42,20 +43,22 @@ function seal(credentials: Credentials) {
   return [iv, cipher.getAuthTag(), data].map(value => value.toString('base64url')).join('.');
 }
 
-async function saved() {
-  return cache.read(async () => {
-    const rows = await prisma.systemSetting.findMany({ where: { key: { in: [keyOf('hydro'), keyOf('nova')] } },
+async function saved(db: ContestFeedSettingsReader = prisma) {
+  const load = async () => {
+    const rows = await db.systemSetting.findMany({ where: { key: { in: [keyOf('hydro'), keyOf('nova')] } },
       select: { key: true, value: true } });
     const value = (kind: ContestFeedPlatform) => {
       const row = rows.find(row => row.key === keyOf(kind));
       return typeof row?.value === 'string' ? row.value : null;
     };
     return { hydro: value('hydro'), nova: value('nova') };
-  });
+  };
+  // Read using the caller's transaction without publishing its snapshot to the process cache.
+  return db === prisma ? cache.read(load) : load();
 }
 
-export async function readContestFeedCredential(kind: ContestFeedPlatform) {
-  const ciphertext = (await saved())[kind];
+export async function readContestFeedCredential(kind: ContestFeedPlatform, db?: ContestFeedSettingsReader) {
+  const ciphertext = (await saved(db))[kind];
   if (!ciphertext) return null;
   try {
     const parts = ciphertext.split('.').map(part => Buffer.from(part, 'base64url'));

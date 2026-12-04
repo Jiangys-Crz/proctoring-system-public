@@ -79,7 +79,7 @@ struct ResponseStream {
     bool Add(const char* bytes, std::size_t count) {
         try {
             if (count > maxBytes - received)
-                throw NetworkFailure(download ? "更新文件超出声明大小" : "服务器响应过大，请联系监考老师");
+                throw NetworkFailure(download ? "更新包超过下载上限" : "服务器响应过大，请联系监考老师");
             received += count;
             receive({bytes, count});
             return true;
@@ -381,31 +381,27 @@ std::string Hash(std::string_view input, bool sha512) {
     return hash.Finish();
 }
 
-bool MatchesUpdateFile(const fs::path& path, std::uint64_t size, std::string_view sha512,
+bool MatchesUpdateFile(const fs::path& path, std::string_view sha512,
                        const std::atomic<bool>& stopping) {
     struct File {
         int descriptor;
         ~File() { if (descriptor >= 0) close(descriptor); }
     } file{open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
     struct stat info{};
-    if (file.descriptor < 0 || fstat(file.descriptor, &info) || !S_ISREG(info.st_mode) ||
-        info.st_size < 0 || static_cast<std::uint64_t>(info.st_size) != size) return false;
+    if (file.descriptor < 0 || fstat(file.descriptor, &info) || !S_ISREG(info.st_mode)) return false;
     std::array<char, 64 * 1024> bytes;
     Hasher hash(true);
-    std::uint64_t remaining = size;
-    while (remaining) {
+    std::size_t total = 0;
+    for (;;) {
         if (stopping) throw std::runtime_error("请求已取消");
-        const auto requested = std::min<std::uint64_t>(remaining, bytes.size());
-        const auto count = read(file.descriptor, bytes.data(), static_cast<std::size_t>(requested));
+        const auto count = read(file.descriptor, bytes.data(), bytes.size());
         if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return false;
+        if (count < 0) return false;
+        if (count == 0) return Base64(hash.Finish()) == sha512;
+        total += static_cast<std::size_t>(count);
+        if (total > kMaxUpdateDownloadBytes) return false;
         hash.Add({bytes.data(), static_cast<std::size_t>(count)});
-        remaining -= static_cast<std::uint64_t>(count);
     }
-    char extra;
-    ssize_t trailing;
-    do { trailing = read(file.descriptor, &extra, 1); } while (trailing < 0 && errno == EINTR);
-    return trailing == 0 && Base64(hash.Finish()) == sha512;
 }
 
 std::string RandomHex() {

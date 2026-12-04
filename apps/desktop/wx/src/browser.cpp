@@ -713,8 +713,13 @@ void Browser::GuestEvent(std::string_view event, std::string url, int error, boo
     if (!publish_) return;
     BOOL forward = FALSE;
     if (guest_ && guest_->core()) guest_->core()->get_CanGoForward(&forward);
-    publish_({{"guest", "event"}, {"event", event}, {"url", url}, {"canGoForward", forward != FALSE},
-        {"errorCode", error}, {"isMainFrame", main}});
+    Json message = {{"guest", "event"}, {"event", event}, {"url", url}, {"canGoForward", forward != FALSE},
+        {"errorCode", error}, {"isMainFrame", main}};
+    if ((event == "did-navigate" || event == "did-navigate-in-page") && guest_ && guest_->core()) {
+        LPWSTR title = nullptr;
+        if (SUCCEEDED(guest_->core()->get_DocumentTitle(&title))) message["title"] = Utf8(TakeString(title));
+    }
+    publish_(message);
 }
 void Browser::GuestReply(std::uint64_t request, Json value, std::string error) {
     if (request && publish_) publish_({{"guest", "reply"}, {"request", request}, {"value", std::move(value)}, {"error", std::move(error)}});
@@ -750,7 +755,7 @@ void Browser::GuestMessage(const Json& message, std::function<void(const Json&)>
         else if (action == "zoom") guest_->controller()->put_ZoomFactor(std::clamp(args[0].get<double>(), 0.5, 2.0));
         else if (action == "focus") guest_->Focus();
         else if (action == "script") {
-            if (StringAt(args, 0) != "Boolean(document.querySelector('input[name=\"password\"]'))") throw std::runtime_error("不允许的页面调用");
+            if (!AllowedGuestProbe(StringAt(args, 0))) throw std::runtime_error("不允许的页面调用");
             const auto generation = generation_;
             auto callback = On<ICoreWebView2ExecuteScriptCompletedHandler, HRESULT, LPCWSTR>(
                 [this, weak = std::weak_ptr<bool>(alive_), request, generation](HRESULT status, LPCWSTR value) {

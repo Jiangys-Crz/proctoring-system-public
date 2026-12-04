@@ -709,8 +709,10 @@ void MacBrowser::Resize() {
 
 void MacBrowser::Event(std::string_view event, std::string url, int error, bool main) {
     if (!attached_) return;
-    push_({{"guest", "event"}, {"event", event}, {"url", std::move(url)}, {"canGoForward", view_.canGoForward == YES},
-           {"errorCode", error}, {"isMainFrame", main}});
+    Json message = {{"guest", "event"}, {"event", event}, {"url", std::move(url)}, {"canGoForward", view_.canGoForward == YES},
+                    {"errorCode", error}, {"isMainFrame", main}};
+    if (event == "did-navigate" || event == "did-navigate-in-page") message["title"] = Utf8(view_.title);
+    push_(message);
 }
 void MacBrowser::Reply(std::uint64_t request, Json value, std::string error) {
     if (request) push_({{"guest", "reply"}, {"request", request}, {"value", std::move(value)}, {"error", std::move(error)}});
@@ -734,7 +736,7 @@ void MacBrowser::Message(const Json& message) {
         } else if (action == "zoom") {
             view_.pageZoom = std::clamp(args.at(0).get<double>(), 0.5, 2.0);
         } else if (action == "focus") [view_.window makeFirstResponder:view_];
-        else if (action == "script" && String(args, 0) == "Boolean(document.querySelector('input[name=\"password\"]'))") {
+        else if (action == "script" && AllowedGuestProbe(String(args, 0))) {
             const auto weak = std::weak_ptr<int>(alive_);
             const auto generation = generation_;
             [view_ evaluateJavaScript:Ns(String(args, 0)) completionHandler:^(id value, NSError* error) {

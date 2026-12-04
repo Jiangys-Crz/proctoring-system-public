@@ -1,7 +1,6 @@
 .page { min-width: 0; }
 .header { display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 12px; }
 .header h1 { margin: 6px 0 0; font-size: clamp(1.25rem, 2.4vw, 1.85rem); }
-.back { display: inline-flex; align-items: center; gap: 6px; font-size: .875rem; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .info { margin: 0; color: #425269; font-size: .84rem; }
 .wait { display: flex; align-items: center; gap: 8px; }

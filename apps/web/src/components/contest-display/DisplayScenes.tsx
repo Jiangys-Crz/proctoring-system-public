@@ -790,7 +790,7 @@ function Award({ data, now, elapsed, teams }: SceneProps & { teams: ContestLiveB
   </Frame>;
 }
 
-export function DisplayScene(props: SceneProps) {
+export function DisplayScene(props: SceneProps & { epochAtZero: number }) {
   const { data, scene } = props;
   const { group } = data.settings;
   const roster = data.contest.teams;
@@ -849,7 +849,7 @@ export function DisplayScene(props: SceneProps) {
     case 'testClock':
     case 'testFps':
     case 'testBlueScreen':
-      return <DisplayDiagnosticScene scene={scene} data={data} elapsed={props.elapsed} now={props.now}
+      return <DisplayDiagnosticScene epochAtZero={props.epochAtZero} scene={scene} data={data} elapsed={props.elapsed} now={props.now}
         renderClock={value => <DigitalClock value={value} />} />;
     case 'logo':
     case 'logoA':

@@ -58,12 +58,12 @@ try {
   const alertTime = new Date(+now - 60_000);
   const alert = await prisma.alert.create({ data: { examId, candidateId: candidate.id, sessionId: session.id,
     type: 'PROCESS_POLICY', message: marker, createdAt: alertTime } });
-  const incidentBefore = new Date(+alertTime - 29_000), incidentAfter = new Date(+alertTime + 27_000);
+  const incidentBefore = new Date(+alertTime - 9_000), incidentAfter = new Date(+alertTime + 7_000);
   await segment('DESKTOP_SCREEN', '010', incidentBefore);
   await segment('DESKTOP_SCREEN', '010', incidentAfter);
   const wrongChannel = await segment('DESKTOP_CAMERA', '010', incidentBefore);
   const wrongSession = await segment('DESKTOP_SCREEN', '010', incidentBefore, other.id);
-  const outside = await segment('DESKTOP_SCREEN', '010', new Date(+alertTime - 50_000));
+  const outside = await segment('DESKTOP_SCREEN', '010', new Date(+alertTime - 16_000));
   const open = await segment('DESKTOP_SCREEN', '100', new Date(+now - 5_000), session.id, false);
   const fullStart = new Date(+now - 13_000);
   await segment('DESKTOP_CAMERA', '100', fullStart);
@@ -91,7 +91,7 @@ try {
   await access(open);
   for (const row of rows) await access(path.join(root, row.objectPath));
   const evidence = (await evidenceForAlerts([alert])).get(alert.id)!;
-  assert.equal(+evidence.windowEnd - +evidence.windowStart, 60_000);
+  assert.equal(+evidence.windowEnd - +evidence.windowStart, 20_000);
   assert.equal(evidence.complete, false);
   assert.deepEqual(evidence.segments.map(row => row.startedAt), [incidentBefore, incidentAfter]);
   await segment('DESKTOP_CAMERA', '100', fullStart);
@@ -157,7 +157,7 @@ try {
     headers: { 'x-proctor-session-token': token.token }, body: 'old recording body' }));
   assert.equal(oldUpload.status, 200);
   assert.deepEqual((await oldUpload.json()).data, { discarded: true, reason: 'server_recording' });
-  console.log('Server segments, ±30s evidence, Reaction pinning and rolling cleanup, fifteen-day media and output deletion, and login-material isolation verified.');
+  console.log('Server segments, ±10s evidence, Reaction pinning and rolling cleanup, fifteen-day media and output deletion, and login-material isolation verified.');
 } finally {
   if (examId) {
     await prisma.reactionSegment.deleteMany({ where: { reaction: { examId } } });

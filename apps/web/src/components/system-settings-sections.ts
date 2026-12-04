@@ -37,3 +37,11 @@ export function selectSystemSection(id: Section) {
   window.history.pushState(window.history.state, '', '#' + id);
   window.dispatchEvent(new HashChangeEvent('hashchange', { oldURL, newURL: window.location.href }));
 }
+
+export function systemReturnLink(from: string | null, examId: string | null) {
+  if (from === 'relay') return { href: '/dashboard/live', label: '返回推流管理' };
+  if (from === 'reaction' && examId && /^[a-zA-Z0-9_-]+$/.test(examId)) {
+    return { href: `/dashboard/exams/${examId}/reactions#reaction-ccs-setup`, label: '返回 Reaction 录像' };
+  }
+  return null;
+}

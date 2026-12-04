@@ -418,7 +418,7 @@ button.loading::before {
   width: 100%;
   min-height: 100vh;
   display: grid;
-  grid-template-rows: 64px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
   gap: 0;
   padding: 0;
   background: #f3f6f8;
@@ -453,86 +453,162 @@ body.novaJudgeMode #examPanel { grid-template-columns: minmax(0, 1fr); }
 body.novaJudgeConnecting #examPanel { grid-template-rows: minmax(0, 1fr); }
 body.novaJudgeConnecting #examPanel > header { display: none; }
 body.novaJudgeConnecting .novaJudgeWaiting, body.novaJudgeConnecting .novaJudgeWaiting ~ .browser { grid-row: 1; }
-.examBrowserTabs { display: flex; flex: 0 1 340px; min-width: 0; gap: 3px; align-items: center; }
-.examBrowserTabList { display: flex; gap: 3px; align-items: center; overflow-x: auto; min-width: 0; }
-.examBrowserTab { display: inline-flex; align-items: center; max-width: 160px; flex: 0 0 auto; border-radius: 6px; background: #e2e8f0; }
-.examBrowserTab:has([aria-selected="true"]) { background: #cbd5e1; }
-.examBrowserTab button { padding: 5px; }
-.examBrowserTab [role="tab"] { max-width: 130px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
-
-.side {
-  background: #ffffff;
-  border-bottom: 1px solid var(--line);
-  padding: 9px 18px;
-}
-
 .examTopbar {
   position: relative;
   z-index: 22;
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 10px;
   min-width: 0;
-  box-shadow: 0 5px 18px rgba(15, 23, 42, 0.12);
+  background: #fff;
+  border-bottom: 1px solid #d4dae3;
 }
-
-.browserTools {
-  flex: 0 0 auto;
+.browserIcon {
+  display: block;
+  flex: none;
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.examBrowserTabs {
   display: flex;
   align-items: center;
-  gap: 5px;
+  min-width: 0;
+  padding: 5px 8px 0;
+  gap: 3px;
+  background: #d6e4fb;
+  color: #32445e;
 }
-
-.browserTools button {
-  width: 34px;
-  height: 34px;
-  display: grid;
-  place-items: center;
-  border: 1px solid var(--line);
-  border-radius: 7px;
+.examBrowserTabList {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.examBrowserTabList::-webkit-scrollbar { display: none; }
+.examBrowserTab {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 0 1 210px;
+  width: 210px;
+  min-width: 92px;
+  height: 36px;
+  padding: 0 6px 0 3px;
+  border-radius: 11px 11px 0 0;
+}
+.examBrowserTab::after {
+  position: absolute;
+  content: "";
+  right: 0;
+  top: 11px;
+  bottom: 9px;
+  width: 1px;
+  background: #a5bde0;
+}
+.examBrowserTab:hover { background: #e8f0fc; }
+.examBrowserTab.is-active { background: #fff; color: #192535; }
+.examBrowserTab.is-active::after, .examBrowserTab:last-child::after { display: none; }
+.examBrowserTabs button, .browserTools button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  border: 0;
   padding: 0;
-  color: #334155;
-  background: #f8fafc;
-  cursor: pointer;
-  font-size: 18px;
-  line-height: 1;
+  background: transparent;
+  color: inherit;
+  box-shadow: none;
 }
-
-.browserTools button:hover {
-  border-color: #b9c7d5;
-  background: #eef4f8;
+.examTabSelect {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  gap: 8px;
+  text-align: left;
 }
-
-.browserTools button:disabled {
-  opacity: 0.38;
-  border-color: var(--line);
-  background: #f8fafc;
-  cursor: not-allowed;
+.examBrowserTabs .examTabSelect { justify-content: flex-start; padding: 0 6px; }
+.examTabSelect .browserIcon { color: #54657c; }
+.examTabLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 500;
 }
-
+.examBrowserTabs .examTabClose {
+  flex: 0 0 22px;
+  height: 22px;
+  border-radius: 50%;
+}
+.examTabClose .browserIcon { width: 14px; height: 14px; stroke-width: 2; }
+.examTabClose:disabled { visibility: hidden; }
+.examBrowserTabs > button {
+  width: 29px;
+  height: 29px;
+  flex: none;
+  margin-bottom: 2px;
+  border-radius: 50%;
+}
+.examBrowserTabs > button:hover:not(:disabled), .examTabClose:hover:not(:disabled) { background: #bfcfe6; }
+.examBrowserTabs button:focus-visible, .browserTools button:focus-visible {
+  outline: 2px solid #376dcc;
+  outline-offset: -2px;
+}
+.examToolbar {
+  display: flex;
+  min-width: 0;
+  min-height: 48px;
+  padding: 5px 12px;
+  gap: 8px;
+  align-items: center;
+}
+.browserTools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  color: #3d4755;
+}
+.browserTools button { width: 30px; height: 30px; border-radius: 50%; }
+.browserTools button:hover:not(:disabled) { background: #e8edf3; }
+.browserTools button:disabled { opacity: .35; }
+.browserTools #browserSavePdfBtn { width: auto; padding: 0 8px; border-radius: 6px; font-size: 12px; }
 .browserZoomPercent {
-  min-width: 48px;
-  color: #475569;
+  min-width: 31px;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   text-align: center;
 }
-
-.browserUrl {
+.browserAddressBar {
+  display: flex;
+  flex: 1 1 150px;
   min-width: 0;
-  flex: 1 1 auto;
+  height: 34px;
+  align-items: center;
+  gap: 9px;
+  padding: 0 12px 0 5px;
+  border-radius: 20px;
+  background: #e9edf3;
+  color: #293342;
+}
+.browserAddressIcon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: #fff;
+}
+.browserAddressIcon .browserIcon { width: 15px; height: 15px; }
+.browserUrl {
   overflow: hidden;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  padding: 8px 11px;
-  color: #64748b;
-  background: #f8fafc;
-  font-size: 12px;
-  line-height: 1.2;
+  font-size: 13px;
   text-overflow: ellipsis;
   white-space: nowrap;
-  cursor: default;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -1045,18 +1121,10 @@ body.novaJudgeConnecting .novaJudgeWaiting, body.novaJudgeConnecting .novaJudgeW
     grid-template-columns: 1fr;
   }
 
-  .exam {
-    grid-template-rows: 58px minmax(0, 1fr);
-  }
-
-  .side {
-    overflow: hidden;
-    padding: 8px 10px;
-  }
-
-  .examTopbar {
-    gap: 10px;
-  }
+  .examToolbar { flex-wrap: wrap; gap: 5px; padding: 4px 8px; }
+  .examToolbar .submitCliStatus { order: 1; flex: 1 1 100%; max-width: none; }
+  .examToolbar .examTopbarActions { margin-left: auto; }
+  .examBrowserTab { min-width: 88px; }
 
   .examTitle span,
   .examClock span {
@@ -1107,9 +1175,7 @@ body.novaJudgeConnecting .novaJudgeWaiting, body.novaJudgeConnecting .novaJudgeW
   .brand h1 span:last-child { font-size: 22px; }
   .loginChoices { grid-template-columns: 1fr; }
   .pairing img { width: min(240px, 75vw); height: min(240px, 75vw); }
-  .examTopbar { flex-wrap: wrap; height: auto; }
-  .browserUrl { order: 3; flex-basis: 100%; }
-  .exam { grid-template-rows: auto minmax(0, 1fr); }
+  .examToolbar .examTopbarActions { flex-wrap: wrap; justify-content: flex-end; }
 }
 
 .visuallyHidden {

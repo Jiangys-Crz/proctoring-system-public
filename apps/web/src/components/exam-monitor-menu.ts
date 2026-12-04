@@ -8,6 +8,8 @@ export type MonitorMenuOptions = {
   base: string;
   canManage: boolean;
   current?: string;
+  fromOverview?: boolean;
+  fromExamList?: boolean;
   canViewProctorRecords?: boolean;
   loginCount?: number;
   printCount?: number;
@@ -17,10 +19,12 @@ export type MonitorMenuOptions = {
 };
 
 export function examMonitorGroups({
-  base, canManage, current, canViewProctorRecords = true, loginCount, printCount, alertCount, onAlerts, alertsOpen,
+  base, canManage, current, fromOverview, fromExamList, canViewProctorRecords = true, loginCount, printCount, alertCount, onAlerts, alertsOpen,
 }: MonitorMenuOptions): ExamMenuGroup[] {
   function page(id: string, label: string, icon: LucideIcon, count?: number) {
-    return { id, label, icon, href: base + '/' + id, current: current === id, count };
+    const source = current === 'status' && id !== 'status' ? (fromExamList ? '?from=status-list' : '?from=status') :
+      fromOverview && (id === 'recordings' || id === 'proctor-records') ? '?from=overview' : '';
+    return { id, label, icon, href: base + '/' + id + source, current: current === id, count };
   }
   return [
     { id: 'live-monitor', label: '现场监考', icon: Video, items: [
@@ -45,11 +49,11 @@ export function examMonitorGroups({
   ];
 }
 
-export function examSettingsGroups({ base, browser, current }: {
-  base: string; browser: boolean; current?: string;
+export function examSettingsGroups({ base, browser, current, fromOverview }: {
+  base: string; browser: boolean; current?: string; fromOverview?: boolean;
 }): ExamMenuGroup[] {
   function page(id: string, label: string, icon: LucideIcon) {
-    const href = base + '/settings' + (id === 'base' ? '' : '/' + id);
+    const href = base + '/settings' + (id === 'base' ? '' : '/' + id + (fromOverview ? '?from=overview' : ''));
     return { id, label, icon, href, current: current === id };
   }
   return [

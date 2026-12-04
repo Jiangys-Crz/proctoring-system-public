@@ -1,8 +1,9 @@
 'use client';
 
 import type { ReactNode } from 'react';
-import Link from 'next/link';
-import { ArrowLeft } from 'lucide-react';
+import { useSearchParams } from 'next/navigation';
+import { DashboardBackLink } from './DashboardBackLink';
+import { examWorkspaceParent, recordingParent } from './exam-workspace-parent';
 import { ExamSectionMenu } from './ExamSectionMenu';
 import { examMonitorGroups } from './exam-monitor-menu';
 import styles from './ExamWorkspaceNavigation.module.css';
@@ -15,10 +16,13 @@ export function ExamHistoryFrame({ examId, current, canManage, children }: {
   children: ReactNode;
 }) {
   const base = '/dashboard/exams/' + encodeURIComponent(examId);
+  const query = useSearchParams();
+  const from = query?.get('from') ?? null;
+  const withinRecordings = current === 'recordings' ? recordingParent(examId, query?.get('roomId') ?? null, query?.get('candidateId') ?? null, from) : null;
+  const parent = withinRecordings ?? examWorkspaceParent(examId, 'history', canManage, from);
   return <div className="exam-monitoring-layout">
-    <div className="exam-monitoring-content">{children}</div>
+    <div className="exam-monitoring-content"><DashboardBackLink href={parent.href}>{parent.label}</DashboardBackLink>{children}</div>
     <aside className={`${navStyles.sidebar} ${styles.monitorNav}`}>
-      <Link href={base + '/status'} className={styles.back}><ArrowLeft size={15} aria-hidden="true" />返回考生状态</Link>
       <ExamSectionMenu label="监考详情导航" groups={examMonitorGroups({ base, canManage, current })} />
     </aside>
   </div>;

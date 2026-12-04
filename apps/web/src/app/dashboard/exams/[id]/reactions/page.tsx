@@ -5,7 +5,7 @@ import { prisma } from '@/lib/db';
 import { canManageExam } from '@/lib/permissions';
 import { supportsReaction } from '@/lib/reaction-source';
 
-export default async function ReactionPage({ params }: { params: Promise<{ id: string }> }) {
+export default async function ReactionPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ from?: string | string[] }> }) {
   const { id } = await params;
   const user = await getCurrentUser();
   if (!user) redirect('/login');
@@ -13,5 +13,6 @@ export default async function ReactionPage({ params }: { params: Promise<{ id: s
   const exam = await prisma.exam.findUnique({ where: { id }, select: { platform: true } });
   if (!exam) notFound();
   if (!supportsReaction(exam.platform)) redirect(`/dashboard/exams/${id}`);
-  return <ReactionAdminClient examId={id} />;
+  const { from } = await searchParams;
+  return <ReactionAdminClient examId={id} from={typeof from === 'string' ? from : undefined} />;
 }

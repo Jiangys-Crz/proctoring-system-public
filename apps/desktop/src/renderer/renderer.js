@@ -101,6 +101,7 @@ const state = {
   nativeBrowserPolicy: '',
   browserLogin: null,
   browserLoginAttemptId: '',
+  platformRelogin: null,
   browserLoginReset: null,
   browserTabs: [],
   closedBrowserTabs: [],
@@ -277,7 +278,7 @@ function synchronizeExamClock(data, origin) {
 
 function examServerNow() {
   const clock = state.serverClock;
-  if (clock?.origin !== state.serverUrl) return Date.now();
+  if (!clock || clock.origin !== state.serverUrl) return NaN;
   clock.lastRead = Math.max(clock.lastRead, clock.serverAt + Math.max(0, performance.now() - clock.observedAt));
   return clock.lastRead;
 }
@@ -427,6 +428,7 @@ async function fetchJsonFromRenderer(path, options = {}) {
     if (['PAIRING_EXPIRED', 'PAIRING_INVALID'].includes(body?.code)) throw new Error(`[${body.code}] ${body.message || '登录二维码已失效，请重新生成'}`);
     if (!response.ok || !body.ok) throw Object.assign(new Error(body.message || '请求失败'), { status: response.status });
     synchronizeExamClock(body.data, serverUrl);
+    synchronizeExamClock(body, serverUrl);
     return body.data;
   } finally { window.clearTimeout(timer); options.signal?.removeEventListener('abort', abort); }
 }
@@ -899,10 +901,11 @@ function renderClientUpdate(status) {
 }
 
 function renderNovaJudgeSubmit(status) {
-  $('submitCliStatus').classList.toggle('hidden', status.phase === 'idle' || !isNovaJudgeExam());
-  $('submitCliStatus').classList.toggle('failed', status.phase === 'error');
-  $('submitCliMessage').textContent = status.message;
-  $('submitCliRetry').classList.toggle('hidden', status.phase !== 'error');
+  const showFailure = isNovaJudgeExam() && status.phase === 'error';
+  $('submitCliStatus').classList.toggle('hidden', !showFailure);
+  $('submitCliStatus').classList.toggle('failed', showFailure);
+  $('submitCliMessage').textContent = showFailure ? status.message : '';
+  $('submitCliRetry').classList.toggle('hidden', !showFailure);
 }
 async function ensureLatestClient(mode = 'login') {
   try {
@@ -1060,11 +1063,15 @@ async function runWithButtonBusy(buttonId, busyText, task) {
 
 function showActionError(buttonId, error) {
   $('loginStatus').textContent = '';
+  if (buttonId === 'credentialSubmitBtn') {
+    $('loginStatus').textContent = window.proctorUserMessage(error, '登录未完成，请稍后重试或联系监考老师');
+    return;
+  }
   if (buttonId === 'refreshPairBtn') {
     $('loginStatus').textContent = window.proctorUserMessage(error, '二维码刷新失败，请重试');
     return;
   }
-  showError(error, buttonId === 'credentialSubmitBtn' || buttonId === 'qrLoginBtn'
+  showError(error, buttonId === 'qrLoginBtn'
     ? '登录未完成，请稍后重试或联系监考老师'
     : '操作未完成，请稍后重试');
 }
@@ -2324,6 +2331,7 @@ async function showPair(pair, credentialTicket = '') {
 async function submitCredentialLogin() {
   if (state.clientUpdate.phase !== 'current' && !(await ensureLatestClient())) return;
   if (!$('credentialForm').reportValidity()) return;
+  $('loginStatus').textContent = '';
   const pair = await requestDesktopPair();
   const result = await api('/api/client/credential-login', {
     method: 'POST', body: JSON.stringify({
@@ -2657,6 +2665,7 @@ async function enterApproved() {
 }
 
 function resetBrowserLogin() {
+  state.platformRelogin = null;
   state.contestLoadGeneration++;
   state.browserLogin = null;
   state.browserLoginAttemptId = '';
@@ -2706,6 +2715,54 @@ function ensureBrowserLogin() {
   });
   state.browserLogin = loginRequest;
   return loginRequest.promise;
+}
+
+const browserEditorProbe = "Boolean(document.querySelector('textarea,[contenteditable=true],[contenteditable=plaintext-only],.monaco-editor,.CodeMirror,.cm-editor,input[type=file],input[name^=answer]') || Array.from(document.querySelectorAll('form[action*=submit] input')).some(e => e.value !== e.defaultValue || e.checked !== e.defaultChecked))";
+
+function canReloginPlatform() {
+  return browserTabsAvailable() && Boolean(state.session?.startedAt && state.nativeContestScope && state.sessionToken)
+    && !state.sessionRevoked && examServerNow() < Date.parse(state.session.effectiveEndAt || state.exam.endAt);
+}
+
+function syncPlatformRelogin() {
+  const button = $('platformReloginBtn');
+  const allowed = canReloginPlatform();
+  button.classList.toggle('hidden', !allowed);
+  button.disabled = !allowed || Boolean(state.platformRelogin) || state.contestPageLoading;
+  const label = state.platformRelogin ? '正在登录…' : '重新登录';
+  if (button.textContent !== label) button.textContent = label;
+}
+
+async function reloginPlatform() {
+  if (!canReloginPlatform() || state.platformRelogin || state.contestPageLoading) return;
+  const sessionId = state.session.id, token = state.sessionToken, generation = state.contestLoadGeneration;
+  const tab = state.activeBrowserTab, view = tab?.view;
+  const address = view ? targetBrowserUrl(view) : '';
+  // A fresh attempt rotates the platform proof; keep the monitored session, tabs and editor documents intact.
+  const request = {};
+  state.platformRelogin = request;
+  state.browserLogin = null;
+  state.browserLoginAttemptId = '';
+  const current = () => state.platformRelogin === request && state.session?.id === sessionId
+    && state.sessionToken === token && generation === state.contestLoadGeneration && canReloginPlatform();
+  const samePage = () => current() && view && state.activeBrowserTab === tab && targetBrowserUrl(view) === address;
+  syncPlatformRelogin();
+  try {
+    const target = await ensureBrowserLogin();
+    if (!current()) return;
+    await window.proctorApi.setExamBrowserOpen(true);
+    if (!current()) return;
+    if (samePage() && address && new URL(address).origin === new URL(target).origin && browserNavigationAllowed(target)) {
+      const hasEditor = await view.executeJavaScript(browserEditorProbe).catch(() => true);
+      if (samePage() && !hasEditor) await view.loadURL(target, { examTab: true });
+    }
+    if (current()) showToast('已重新登录答题平台');
+  } catch (error) {
+    if (current()) showToast(window.proctorUserMessage(error, '重新登录答题平台失败，请重试'));
+  } finally {
+    if (state.platformRelogin === request) state.platformRelogin = null;
+    syncPlatformRelogin();
+  }
 }
 
 function browserLoginError(error, generation, started) {
@@ -2828,7 +2885,7 @@ function openContestHome() {
       state.contestPageFailures = 0;
       if (browser) {
         if (!state.browserTabs.length) {
-          const tab = { view, url: targetBrowserUrl(view, url), label: '比赛主页', loaded: true, history: [], historyIndex: -1 };
+          const tab = { view, url: targetBrowserUrl(view, url), label: view.getTitle?.() || '比赛主页', loaded: true, history: [], historyIndex: -1 };
           state.browserTabs = [tab];
           state.activeBrowserTab = tab;
           updateBrowserTabLocation(tab, tab.url);
@@ -2894,27 +2951,28 @@ function renderBrowserTabs() {
   const currentItems = new Set();
   for (const tab of state.browserTabs) {
     if (!tab.controls) {
-      const item = document.createElement('div');
-      item.className = 'examBrowserTab';
-      const select = document.createElement('button');
-      select.type = 'button';
-      select.setAttribute('role', 'tab');
+      const item = $('examBrowserTabTemplate').content.firstElementChild.cloneNode(true);
+      const select = item.querySelector('.examTabSelect');
+      const close = item.querySelector('.examTabClose');
+      const label = item.querySelector('.examTabLabel');
       select.addEventListener('click', () => void activateBrowserTab(tab));
-      const close = document.createElement('button');
-      close.type = 'button';
-      close.textContent = '×';
       close.addEventListener('click', () => closeBrowserTab(tab));
-      item.append(select, close);
-      tab.controls = { item, select, close };
+      tab.controls = { item, select, close, label };
       list.append(item);
     }
-    const { item, select, close } = tab.controls;
+    const { item, select, close, label } = tab.controls;
     currentItems.add(item);
-    select.setAttribute('aria-selected', String(tab === state.activeBrowserTab));
-    if (select.textContent !== tab.label) select.textContent = tab.label;
+    const active = tab === state.activeBrowserTab;
+    const becameActive = active && !item.classList.contains('is-active');
+    item.classList.toggle('is-active', active);
+    select.setAttribute('aria-selected', String(active));
+    select.tabIndex = active ? 0 : -1;
+    if (label.textContent !== tab.label) label.textContent = tab.label;
     select.title = tab.label;
     close.setAttribute('aria-label', `关闭 ${tab.label}`);
+    close.title = `关闭 ${tab.label}`;
     close.disabled = state.browserTabs.length === 1;
+    if (becameActive) item.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
   for (const item of Array.from(list.children)) {
     if (!currentItems.has(item)) item.remove();
@@ -2980,7 +3038,7 @@ async function loadBrowserTab(tab) {
     })]);
     if (!current()) return;
     tab.loaded = true;
-    updateBrowserTabLocation(tab, targetBrowserUrl(view, url));
+    updateBrowserTabLocation(tab, targetBrowserUrl(view, url), view.getTitle?.());
   } catch (error) {
     if (current() && !/ERR_ABORTED|取消/.test(errorMessage(error))) {
       tab.loaded = false;
@@ -2992,7 +3050,7 @@ async function loadBrowserTab(tab) {
   }
 }
 
-async function activateBrowserTab(tab) {
+async function activateBrowserTab(tab, focusTabControl = false) {
   if (!browserTabsAvailable() || !state.browserTabs.includes(tab) || tab === state.activeBrowserTab) return;
   if (!browserNavigationAllowed(tab.url)) {
     closeBrowserTab(tab, true);
@@ -3017,9 +3075,10 @@ async function activateBrowserTab(tab) {
   }
   updateBrowserAddress(tab.url);
   renderBrowserTabs();
+  if (focusTabControl) tab.controls.select.focus();
   if (singleGuest || !tab.loaded && !tab.loading) await loadBrowserTab(tab);
   if (state.activeBrowserTab === tab) {
-    tab.view.focus();
+    if (!focusTabControl) tab.view.focus();
     updateBrowserHistoryButtons();
   }
 }
@@ -3287,7 +3346,7 @@ function installWebviewGuards(view = $('ojView')) {
     if (event.isMainFrame === false) return;
     const tab = viewTab();
     if (!tab && view !== $('ojView')) return;
-    if (tab && (view.tagName === 'WEBVIEW' || !tab.loading)) updateBrowserTabLocation(tab, event.url);
+    if (tab && (view.tagName === 'WEBVIEW' || !tab.loading)) updateBrowserTabLocation(tab, event.url, event.title);
     else if (!state.browserTabs.length) updateBrowserAddress(event.url);
     updateBrowserHistoryButtons();
   };
@@ -3343,9 +3402,7 @@ function installWebviewGuards(view = $('ojView')) {
         if (!needsLogin || !view.isConnected || state.session?.id !== sessionId
           || generation !== state.contestLoadGeneration || state.activeBrowserTab !== tab
           || targetBrowserUrl(view) !== page || !browserTabsAvailable()) return;
-        resetBrowserLogin();
-        resetBrowserTabs();
-        openContestHome();
+        void reloginPlatform();
       }).catch(() => {});
     }
     view.setZoomFactor?.(state.browserZoomFactor);
@@ -3362,11 +3419,24 @@ function startClock() {
   const text = (element, value) => { if (element.textContent !== value) element.textContent = value; };
   let previousSeconds = null;
   const updateClock = () => {
+    syncPlatformRelogin();
     if (!state.contestPageLoading && !state.contestPageLoaded &&
         performance.now() >= state.contestPageRetryAt && contestWebsiteUrl()) openContestHome();
     const now = examServerNow();
     const startAt = new Date(state.exam.startAt).getTime();
     const activeStatus = ['IN_EXAM', 'LOCKED', 'FINISHED'].includes(state.session.status);
+    if (!Number.isFinite(now) && state.session.status !== 'FINISHED') {
+      text(label, '考试时间');
+      text(time, '正在同步…');
+      time.parentElement?.classList.remove('urgent');
+      timer.classList.add('hidden');
+      waiting.classList.remove('hidden');
+      text(waiting, '正在同步考试时间');
+      start.disabled = true;
+      finish.classList.toggle('hidden', !activeStatus);
+      closeStartConfirmation();
+      return;
+    }
     if (!state.session.startedAt && !activeStatus) {
       text(label, '考试总时长');
       text(time, formatDuration(Number(state.exam.durationMinutes || 0) * 60_000));
@@ -4747,6 +4817,15 @@ $('browserBackBtn').addEventListener('click', () => navigateContestHistory('back
 $('browserForwardBtn').addEventListener('click', () => navigateContestHistory('forward'));
 $('browserZoomInBtn').addEventListener('click', () => setContestZoom(state.browserZoomFactor + 0.1));
 $('browserZoomOutBtn').addEventListener('click', () => setContestZoom(state.browserZoomFactor - 0.1));
+$('examBrowserTabList').addEventListener('keydown', event => {
+  if (!browserTabsAvailable() || event.target.getAttribute('role') !== 'tab') return;
+  const tabs = state.browserTabs;
+  const index = tabs.indexOf(state.activeBrowserTab);
+  const next = { ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key];
+  if (next === undefined || !tabs[next]) return;
+  event.preventDefault();
+  void activateBrowserTab(tabs[next], true);
+});
 $('examBrowserNewTab').addEventListener('click', () => openBrowserTab());
 $('examBrowserDuplicateTab').addEventListener('click', () => openBrowserTab(state.activeBrowserTab?.url));
 $('browserUrl').addEventListener('copy', (event) => event.preventDefault());
@@ -4758,6 +4837,7 @@ $('novaJudgeRetryBtn').addEventListener('click', () => { resetBrowserLogin(); re
 $('startBtn').addEventListener('click', () => openStartConfirmation());
 $('startConfirmCancel').addEventListener('click', closeStartConfirmation);
 $('startConfirmSubmit').addEventListener('click', () => void startExam().catch(showError));
+$('platformReloginBtn').addEventListener('click', () => { void reloginPlatform(); });
 $('finishBtn').addEventListener('click', () => void finishExam().catch(showError));
 $('finishConfirmInput').addEventListener('input', () => {
   $('finishConfirmSubmit').disabled = $('finishConfirmInput').value.trim() !== $('finishConfirmExpected').textContent;

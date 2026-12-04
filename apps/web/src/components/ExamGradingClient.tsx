@@ -2,7 +2,7 @@
 
 import { formatScore } from '@cwnupaa/proctor-shared';
 
-import Link from 'next/link';
+import { DashboardBackLink } from './DashboardBackLink';
 import { useEffect, useMemo, useState } from 'react';
 import { Check, FileCheck, LoaderCircle, RotateCcw, X } from 'lucide-react';
 import { api } from './api';
@@ -117,11 +117,15 @@ export function ExamGradingClient({ examId }: { examId: string }) {
     }
   }
 
-  if (loading) return <div className="exam-workspace-page"><div className="exam-overview-loading"><LoaderCircle className="spin" size={22} /> 正在加载评卷数据…</div></div>;
-  if (!data) return <div className="exam-workspace-page"><div className="exam-editor-error" role="alert">{error || '无法打开评卷页面'}</div></div>;
+  const back = <DashboardBackLink href={'/dashboard/exams/' + encodeURIComponent(examId)}>返回考试详情</DashboardBackLink>;
+  if (loading || !data) return <div className="exam-workspace-page"><main className="exam-workspace-content">{back}
+    {loading ? <div className="exam-overview-loading"><LoaderCircle className="spin" size={22} /> 正在加载评卷数据…</div> :
+      <div className="exam-editor-error" role="alert">{error || '无法打开评卷页面'}</div>}
+  </main></div>;
 
   return <div className="exam-workspace-page ks-grading-page">
     <main className="exam-workspace-content" aria-label="KS 评卷">
+      {back}
       {error ? <div className="exam-editor-error" role="alert">{error}</div> : null}
       <section className="exam-overview-card ks-grade-sheet">
         <div className="exam-card-heading"><FileCheck size={19} /><h2>考试成绩表</h2><span>点击非客观题分数进入评卷</span></div>

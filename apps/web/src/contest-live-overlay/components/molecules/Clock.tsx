@@ -1,6 +1,7 @@
-import { DateTime, Settings, SystemZone } from "luxon";
+import { DateTime, Settings } from "luxon";
 import React, { useCallback, useEffect, useState } from "react";
 
+import { useOverlayClock } from "../../server-clock";
 import { useAppSelector } from "../../redux/hooks";
 import { ClockType, ContestInfo, ContestStatus } from "../../api";
 import { ShrinkingBox } from "../atoms/ShrinkingBox";
@@ -38,8 +39,8 @@ export const getStartTime = (contestInfo: ContestInfo): number | undefined => {
     return undefined;
 };
 
-export const calculateContestTime = (contestInfo?: ContestInfo): number | undefined => {
-    if (contestInfo === undefined) {
+export const calculateContestTime = (contestInfo: ContestInfo | undefined, now: number | undefined): number | undefined => {
+    if (contestInfo === undefined || now === undefined || !Number.isFinite(now)) {
         return undefined;
     }
 
@@ -51,7 +52,7 @@ export const calculateContestTime = (contestInfo?: ContestInfo): number | undefi
             }
             return contestInfo.status.scheduledStartAtUnixMs
                 ? Math.min(
-                      (DateTime.now().toMillis() -
+                      (now -
                           contestInfo.status.scheduledStartAtUnixMs) *
                           emulationSpeed,
                       0,
@@ -59,7 +60,7 @@ export const calculateContestTime = (contestInfo?: ContestInfo): number | undefi
                 : undefined;
         case ContestStatus.Type.running:
             return Math.min(
-                (DateTime.now().toMillis() -
+                (now -
                     contestInfo.status.startedAtUnixMs) *
                     emulationSpeed,
                 contestInfo.contestLengthMs,
@@ -87,10 +88,13 @@ export const ContestClock: React.FC<ContestClockProps> = ({
 }) => {
     const contestInfo = useAppSelector((state) => state.contestInfo.info);
 
+    const clock = useOverlayClock();
     const getStatus = useCallback(() => {
+        const now = clock?.now();
+        if (now === undefined || !Number.isFinite(now)) return noStatusText;
         if (clockType === ClockType.global) {
-            return DateTime.now()
-                .setZone(timeZone ?? new SystemZone())
+            return DateTime.fromMillis(now)
+                .setZone(timeZone || "Asia/Shanghai")
                 .toFormat(showSeconds ? "HH:mm:ss" : "HH:mm");
         }
 
@@ -103,7 +107,7 @@ export const ContestClock: React.FC<ContestClockProps> = ({
             case ContestStatus.Type.finalized:
                 return "OVER";
             default:
-                const contestTime = calculateContestTime(contestInfo);
+                const contestTime = calculateContestTime(contestInfo, now);
                 if (contestTime !== undefined) {
                     if (clockType === ClockType.countdown && contestTime > 0) {
                         return formatLongTime(
@@ -117,7 +121,7 @@ export const ContestClock: React.FC<ContestClockProps> = ({
                     return contestInfo.status.type.toUpperCase();
                 }
         }
-    }, [contestInfo, clockType, showSeconds, noStatusText, timeZone]);
+    }, [clock, contestInfo, clockType, showSeconds, noStatusText, timeZone]);
 
     const [status, setStatus] = useState(getStatus());
     useEffect(() => {

@@ -1,4 +1,4 @@
-export const EVIDENCE_WINDOW_MS = 30_000;
+export const EVIDENCE_WINDOW_MS = 10_000;
 export const LEGACY_SEGMENT_MS = 10_000;
 
 export type EvidenceAlert = { id: string; sessionId: string | null; type: string; message?: string; createdAt: Date };

@@ -51,23 +51,24 @@ std::string TrustedUpdateOrigin(std::string_view value, bool packaged) {
 
 struct UpdateFile {
     HttpUrl url;
-    std::uint64_t size;
+    std::uint64_t sizeHint;
     std::string sha512;
 };
 
 UpdateFile ValidateUpdateFile(const Json& file, std::string_view origin) {
     static const std::regex pathPattern(kUpdatePattern);
     static const std::regex hashPattern(R"(^[A-Za-z0-9+/]{86}==$)");
-    if (!file.is_object() || !file.contains("size") || !file.at("size").is_number_integer())
+    if (!file.is_object())
         throw std::runtime_error("更新包地址或校验信息无效");
     const auto url = ResolveHttpUrl(origin, Text(file, "url"));
     const auto hash = Text(file, "sha512");
-    const auto size = file.at("size").get<std::int64_t>();
     if (url.origin != origin || !url.query.empty() || !url.fragment.empty() ||
-        !std::regex_match(url.path, pathPattern) || !std::regex_match(hash, hashPattern) ||
-        size < 512 || size > 1024LL * 1024 * 1024)
+        !std::regex_match(url.path, pathPattern) || !std::regex_match(hash, hashPattern))
         throw std::runtime_error("更新包地址或校验信息无效");
-    return { url, static_cast<std::uint64_t>(size), hash };
+    const auto size = file.find("size");
+    const auto sizeHint = size != file.end() && size->is_number_integer() && *size > 0 && *size <= kMaxUpdateDownloadBytes
+        ? size->get<std::uint64_t>() : 0;
+    return { url, sizeHint, hash };
 }
 
 Json ReadManifest(std::string_view url, int timeout, const std::atomic<bool>& stopping) {
@@ -241,7 +242,7 @@ fs::path Updater::Download() {
             metadata.at("files").size() != 1)
             throw std::runtime_error("版本已变化，请重新检查更新");
         const auto feedFile = ValidateUpdateFile(metadata.at("files").front(), origin);
-        if (feedFile.url.Url() != file.url.Url() || feedFile.sha512 != file.sha512 || feedFile.size != file.size)
+        if (feedFile.url.Url() != file.url.Url() || feedFile.sha512 != file.sha512)
             throw std::runtime_error("更新信息已变化，请重新检查更新");
 
 #ifdef __APPLE__
@@ -251,9 +252,11 @@ fs::path Updater::Download() {
 #endif
         fs::create_directories(directory);
         destination = directory / fs::path(file.url.path).filename();
+#ifdef __APPLE__
+        if (MatchesUpdateFile(destination, file.sha512, stopping_)) return destination;
+#endif
         temporary = destination;
 #ifdef __APPLE__
-        if (MatchesUpdateFile(destination, file.size, file.sha512, stopping_)) return destination;
         temporary += "." + RandomHex();
 #endif
         temporary += ".partial";
@@ -262,7 +265,7 @@ fs::path Updater::Download() {
                   { "message", kDownloadingMessage } });
         };
         progress(0);
-        DownloadVerified(file.url, file.size, file.sha512, temporary, progress, stopping_);
+        DownloadVerified(file.url, file.sizeHint ? file.sizeHint : feedFile.sizeHint, file.sha512, temporary, progress, stopping_);
         fs::rename(temporary, destination);
         return destination;
     } catch (const std::exception& error) {

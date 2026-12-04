@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { assertReleaseRequestOrigin } from '@/lib/desktop-releases';
 import { fail, RequestParseError } from '@/lib/http';
 import { canManageExam } from '@/lib/permissions';
+import { ContestEventFeedError } from '@/lib/contest-live-event-feed';
 import { UploadSecurityError } from '@/lib/upload-security';
 import { supportsReaction } from '@/lib/reaction-source';
 
@@ -20,6 +21,7 @@ export async function requireReactionAdmin(examId: string, request?: Request) {
 export function reactionRouteError(error: unknown) {
   if (error instanceof AuthError || error instanceof UploadSecurityError) return fail(error.message, error.status);
   if (error instanceof RequestParseError) return fail(error.message, 400, error.details);
+  if (error instanceof ContestEventFeedError) return fail(error.message, 400);
   if (error instanceof ZodError) return fail('Reaction 配置不正确', 400, error.flatten());
   // Do not log upstream exceptions: a transport error may contain a credential URL.
   if (error instanceof Error && error.message === 'REACTION_HYDRO_CONFIGURATION') return fail('请检查本场 HydroOJ 浏览器考试的站点地址和监考插件 API-Key', 400);

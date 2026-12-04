@@ -4,7 +4,7 @@
 
 ## 部署
 
-1. 将本仓库 `hydro-plugin/cwnupaa-proctor-auth` **整个目录**更新到 Hydro 实际启用的插件路径，版本至少 `0.3.1`，然后重启 Hydro。新增文件 `board-contest.ts` 和已有 `problem-score.ts` 均须部署。
+1. 在 Hydro 启用监考插件 `cwnupaa-proctor-auth` 和比赛数据插件 `cwnupaa-proctor-contest-data`，使用同一次 Hydro 重启切换。前者处理选手自动登录和比赛期间的访问控制，后者提供按监考名单筛选的比赛数据与提交源码。
 2. 更新监考 Web 服务，执行项目原有构建及重启流程，例如 `pnpm --filter @cwnupaa/proctor-web build`，再由现有进程管理器重启服务。本次复用已有外榜配置和远端记录检查点表，不新增数据库结构；从不含外榜功能的旧版本升级，仍需按项目流程同步数据库。
 3. 在本场 HydroOJ 浏览器考试中填写站点地址与 API-Key。密钥与该 HydroOJ 站点「控制面板 → 系统设置 → 考试监考平台 → API-Key」一致。
 4. 不需要更新监考桌面客户端，也不需要启动 CDS 或 ICPC Live。
@@ -54,7 +54,8 @@ POST /api/external/board/{官网赛事ID}/submissions
 
 ```sh
 pnpm --filter @cwnupaa/proctor-web test:external-board
-node --test hydro-plugin/cwnupaa-proctor-auth/tests/board.test.cjs
 ```
+
+Hydro 提供端的契约测试在插件仓库的 `plugins/cwnupaa-proctor-contest-data` 目录运行 `npm test`。
 
 数据库集成测试只允许独立的 `proctor_external_board_qa` MySQL 库：同步该库 schema 后，设置 `DATABASE_URL` 运行 `test:external-board:hydro-integration`。界面测试还需启动使用同库、同 `SESSION_SECRET` 的生产构建后台，设置 `EXTERNAL_BOARD_QA_BASE`，运行 `test:external-board:hydro-http-integration`；可用 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指定 Chrome/Edge 路径。测试源和接收端均在本机，不会发送到真实官网。

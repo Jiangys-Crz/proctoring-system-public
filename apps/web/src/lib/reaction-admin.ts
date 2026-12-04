@@ -1,7 +1,9 @@
 import type { Exam } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from './db';
-import { ccsCredential, reactionChannels } from './reaction-domain';
+import { reactionChannels } from './reaction-domain';
+import { requireNovaContestEventFeed } from './contest-live-event-feed';
+import type { ContestFeedSettingsReader } from './contest-event-feed-settings';
 import { ReactionPresentationSchema, reactionPresentationFromJson, validateReactionPresentationAssets } from './reaction-presentation';
 import { UploadSecurityError } from './upload-security';
 import { resolveReactionTeamName } from './reaction-team-name';
@@ -10,8 +12,8 @@ import { reactionSource, supportsReaction } from './reaction-source';
 import { hydroCcsConnection } from './reaction-hydro-credentials';
 import { RECORDING_RETENTION_DAYS } from './recording-retention-policy';
 
-function checkReactionCredentials(exam: Pick<Exam, 'id' | 'platform' | 'platformBaseUrl' | 'platformContestId' | 'hydroBrowserEventFeedApiKey'>) {
-  if (exam.platform === 'NOVAJUDGE') ccsCredential(exam);
+async function checkReactionCredentials(exam: Pick<Exam, 'id' | 'platform' | 'platformBaseUrl' | 'platformContestId' | 'hydroBrowserEventFeedApiKey'>, db?: ContestFeedSettingsReader) {
+  if (exam.platform === 'NOVAJUDGE') await requireNovaContestEventFeed(exam, db);
   else if (exam.platform === 'HYDRO_BROWSER') hydroCcsConnection(exam);
 }
 
@@ -40,7 +42,7 @@ export async function updateReactionConfig(examId: string, input: unknown) {
     const exam = await tx.exam.findUniqueOrThrow({ where: { id: examId } });
     if (!supportsReaction(exam.platform)) throw new Error('该考试平台不支持自动 Reaction');
     if (enabled && exam.recordingsDeletedAt) throw new Error('本场录像已删除，不能开启 Reaction');
-    if (enabled) checkReactionCredentials(exam);
+    if (enabled) await checkReactionCredentials(exam, tx);
     // A newly enabled session must ignore submissions made while disabled.
     // Keep the existing cutover when saving an already enabled configuration,
     // and retain prior reactions/checkpoints for audit and replay deduplication.
@@ -65,7 +67,7 @@ export async function queueReactionGeneration(examId: string, reactionIds?: stri
 export async function getReactionAdminData(examId: string) {
   const exam = await prisma.exam.findUniqueOrThrow({ where: { id: examId }, include: { reactionConfig: true } });
   const c = exam.reactionConfig;
-  let credentialsConfigured = false; try { checkReactionCredentials(exam); credentialsConfigured = true; } catch { /* presence only */ }
+  let credentialsConfigured = false; try { await checkReactionCredentials(exam); credentialsConfigured = true; } catch { /* presence only */ }
   const [items, buffer, recent, [totals], candidates, teamEvents, exportSummary] = await Promise.all([
     prisma.reaction.findMany({ where: { examId }, orderBy: { createdAt: 'desc' }, take: 200, select: {
       id: true, submissionId: true, teamId: true, problemId: true, problemLabel: true, verdict: true, originalVerdict: true,

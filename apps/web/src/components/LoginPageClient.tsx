@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { LogIn } from 'lucide-react';
 import { api } from './api';
+import { DashboardBackLink } from './DashboardBackLink';
 
 const PASSWORD_DIGEST_ALGORITHM = 'PROCTOR-PASSWORD-SHA512-V1';
 
@@ -15,7 +16,7 @@ async function digestPassword(password: string) {
   return `${PASSWORD_DIGEST_ALGORITHM}:${hex}`;
 }
 
-export function LoginPageClient() {
+export function LoginPageClient({ back }: { back: { href: string; label: string } }) {
   const router = useRouter();
   const [account, setAccount] = useState('');
   const [password, setPassword] = useState('');
@@ -42,6 +43,7 @@ export function LoginPageClient() {
   return (
     <div className="hydro-login-page">
       <form className="card form hydro-login-card" onSubmit={submit}>
+        <DashboardBackLink href={back.href}>{back.label}</DashboardBackLink>
         <div className="login-brand hydro-login-brand">
           <img src="/brand/logo.png" alt="西华师范大学 Logo" />
           <div>

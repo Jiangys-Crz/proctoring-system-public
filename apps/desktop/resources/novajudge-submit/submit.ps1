@@ -2,7 +2,7 @@
 #Requires -Version 3.0
 # Windows PowerShell 3.0+ with .NET Framework 4.5+. Credentials and source never enter process arguments.
 $ErrorActionPreference = "Stop"
-$ClientVersion = "2026.11.05.2"
+$ClientVersion = "2026.12.04.1"
 $ConfigPath = Join-Path $env:USERPROFILE ".novajudge-submit.json"
 $DefaultsPath = Join-Path $PSScriptRoot "submit-defaults.json"
 $Utf8 = New-Object System.Text.UTF8Encoding($false, $true)
@@ -83,7 +83,7 @@ function Get-DefaultUrl($Flags, $Config) {
   $Defaults = Read-JsonFile $DefaultsPath
   if ($Defaults.baseUrl) { return Normalize-Url $Defaults.baseUrl }
   if ($Defaults.url) { return Normalize-Url $Defaults.url }
-  throw "No server URL configured. Install submit from your intranet contest site's /cli page, or run submit login --url <server>."
+  throw "No server URL configured. Install submit from your contest site's /cli page, or run submit login --url <server>."
 }
 
 function Parse-Options($Arguments, $Allowed, $Switches = @()) {
@@ -565,7 +565,7 @@ Examples:
 Always displays contest, filename, team, language and UTF-8 source size; never displays source code.
 Without --yes or a final y/n, enter y or Y to send; n, Enter or EOF cancels.
 A final y/n supplies the confirmation. Do not combine --yes with n.
-Requires a current monitoring-client login and an enabled intranet CLI contest.
+Requires a current monitoring-client login and a CLI-enabled contest.
 If authorization expires, reconnect through the monitoring client. Browser pairing cannot print.
 Accepted UTF-8 files: .cpp, .c, .cc, .cxx, .java, .py (C++, C, Java, Python).
 Maximum source size: 120000 UTF-8 bytes and 100000 UTF-16 code units; an initial BOM is removed.

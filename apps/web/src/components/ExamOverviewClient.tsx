@@ -1,16 +1,18 @@
 'use client';
 
-import { formatScore } from '@cwnupaa/proctor-shared';
+import { formatContestDateTime as dateTime, formatScore, ServerClock } from '@cwnupaa/proctor-shared';
 
 import { browserExamPlatformName, isBrowserExam, type ExamPlatform } from '@cwnupaa/proctor-shared';
 
 import Link from 'next/link';
+import { DashboardBackLink } from './DashboardBackLink';
+import { examWorkspaceParent } from './exam-workspace-parent';
 import styles from './ExamWorkspaceNavigation.module.css';
 import { ExamSectionMenu, type ExamMenuGroup } from './ExamSectionMenu';
 import { examMonitorGroups, examSettingsGroups } from './exam-monitor-menu';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft, BarChart3, CalendarClock, Clock3, CopyCheck, Download, FileCheck, FileText, Flag, List, LoaderCircle,
+  BarChart3, CalendarClock, Clock3, CopyCheck, Download, FileCheck, FileText, Flag, List, LoaderCircle,
   Trophy, Users
 } from 'lucide-react';
 import { MarkdownContent } from './MarkdownComposer';
@@ -25,6 +27,7 @@ type Rule = 'GPLT' | 'XCPC' | 'LANQIAO' | 'ACM' | 'OI' | 'IOI' | 'KS';
 type View = 'details' | 'problems' | 'leaderboard' | 'submissions';
 type Problem = { id: string; order: number; label?: string | null; sourceDeleted?: boolean; hydroProblemId: string; title: string; problemType: string; score: number };
 type Overview = {
+  serverNow: string;
   exam: {
     platform: ExamPlatform; platformBaseUrl: string; platformContestId: string; id: string; examCode: string; name: string; rules: string; contestRule: Rule; contestType: 'INDIVIDUAL' | 'TEAM';
     startAt: string; latestStartAt: string; endAt: string; durationMinutes: number; flexible: boolean;
@@ -55,14 +58,6 @@ function countdown(value: number) {
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
-function dateTime(value: string) {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  const datePart = [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(part => String(part).padStart(2, '0')).join('-');
-  const timePart = [date.getHours(), date.getMinutes(), date.getSeconds()].map(part => String(part).padStart(2, '0')).join(':');
-  return `${datePart} ${timePart}`;
-}
-
 function statusFor(startAt: string, endAt: string, now: number) {
   if (now < +new Date(startAt)) return { text: '马上开始', tone: 'upcoming' };
   if (now < +new Date(endAt)) return { text: '进行中', tone: 'running' };
@@ -76,30 +71,32 @@ export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRec
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
   const [exportingPapers, setExportingPapers] = useState(false);
-  const [now, setNow] = useState(Date.now());
+  const clock = useMemo(() => new ServerClock(), [examId]);
+  const [now, setNow] = useState(Number.NaN);
   const leaderboardTimePoint = useRef<number | null>(null);
   const boardPoller = useRef<ReturnType<typeof startVisiblePolling> | null>(null);
   function refreshBoard(timePoint?: number | null) {
     if (timePoint !== undefined) leaderboardTimePoint.current = timePoint;
     return boardPoller.current?.refresh();
   }
+  const startAt = data?.exam.startAt;
   const endAt = data?.exam.endAt;
   useEffect(() => {
-    if (!endAt) return;
-    // Full-screen routes only need the end boundary to unlock exports.
+    if (!startAt || !endAt) return;
+    const start = Date.parse(startAt), end = Date.parse(endAt);
     let timer: ReturnType<typeof setTimeout>;
     const tick = () => {
       clearTimeout(timer);
       if (document.hidden) return;
-      const current = Date.now();
+      const current = clock.now();
       setNow(current);
-      const delay = Date.parse(endAt) - current;
-      if (delay > 0) timer = setTimeout(tick, Math.min(delay, fullScreen ? 2147483647 : 1000));
+      const delay = (current < start ? start : end) - current;
+      if (delay > 0) timer = setTimeout(tick, Math.min(delay, fullScreen && view !== 'leaderboard' ? 2147483647 : 1000));
     };
     tick();
     document.addEventListener('visibilitychange', tick);
     return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', tick); };
-  }, [endAt, fullScreen]);
+  }, [clock, startAt, endAt, fullScreen, view]);
 
   useEffect(() => {
     const base = '/api/exams/' + encodeURIComponent(examId) + '/overview';
@@ -107,30 +104,34 @@ export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRec
     setError('');
     setLoading(true);
     leaderboardTimePoint.current = null;
-    if (view !== 'leaderboard') {
-      const controller = new AbortController();
-      api<Overview>(base + '?view=summary', { signal: controller.signal }).then(result => {
-        if (!controller.signal.aborted) setData(result);
-      }).catch(err => { if (!controller.signal.aborted) setError(err.message || '考试详情加载失败'); })
-        .finally(() => { if (!controller.signal.aborted) setLoading(false); });
-      return () => controller.abort();
-    }
+    const board = view === 'leaderboard';
     const poller = startVisiblePolling(async signal => {
       const selected = leaderboardTimePoint.current;
       try {
-        const result = await api<Overview>(base + (selected === null ? '' : '?timePoint=' + selected), { signal });
-        if (!signal.aborted) { setData(result); setError(''); }
+        const query = board ? (selected === null ? '' : '?timePoint=' + selected) : '?view=summary';
+        const result = await api<Overview>(base + query, { signal });
+        if (signal.aborted) return;
+        clock.synchronizeClock(result.serverNow);
+        const current = clock.now();
+        if (!Number.isFinite(current)) throw new Error('无法获取服务器时间');
+        setNow(current);
+        setData(result);
+        setError('');
       } catch (err) {
-        if (!signal.aborted) setError(err instanceof Error ? err.message : '排行榜加载失败');
+        if (!signal.aborted) setError(err instanceof Error ? err.message : '考试详情加载失败');
       } finally { if (!signal.aborted || signal.reason?.name === 'TimeoutError') setLoading(false); }
-    }, 2000);
+    }, board ? 2000 : 300_000);
     boardPoller.current = poller;
     return () => { poller.stop(); boardPoller.current = null; };
-  }, [examId, view]);
+  }, [clock, examId, view]);
 
   const canManage = data?.canManage ?? initialCanManage;
   const status = useMemo(() => data ? statusFor(data.exam.startAt, data.exam.endAt, now) : null, [data, now]);
   const latestStartVisible = Boolean(data?.exam.flexible && !['XCPC', 'ACM'].includes(data.exam.contestRule) && +new Date(data.exam.latestStartAt) > +new Date(data.exam.startAt));
+  const problems = data?.exam.problems;
+  const boardProblems = useMemo(() => problems?.map(problem => ({
+    id: problem.id, label: problem.label || problemLabel(problem.order), title: problem.title, score: problem.score
+  })) ?? [], [problems]);
 
   async function exportCodes() {
     setExporting(true); setError('');
@@ -176,8 +177,14 @@ export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRec
     }
   }
 
-  if (loading) return <div className={fullScreen ? `exam-workspace-page ${styles.overviewWorkspace}` : ''}><div className="exam-overview-loading"><LoaderCircle className="spin" size={22} /> 正在加载考试详情…</div></div>;
-  if (!data || !status) return <div className={fullScreen ? `exam-workspace-page ${styles.overviewWorkspace}` : ''}><div className="exam-editor-error" role="alert">{error || '考试不存在或无权访问'}</div></div>;
+  const parent = examWorkspaceParent(examId, fullScreen ? 'results' : 'overview', canManage);
+  const back = <DashboardBackLink href={parent.href} className={styles.workspaceBack}>{parent.label}</DashboardBackLink>;
+  if (loading || !data || !status) return <div className={fullScreen ? `exam-workspace-page ${styles.overviewWorkspace}` : ''}>
+    <div className={fullScreen ? 'exam-workspace-content' : ''}>{back}
+      {loading ? <div className="exam-overview-loading"><LoaderCircle className="spin" size={22} /> 正在加载考试详情…</div> :
+        <div className="exam-editor-error" role="alert">{error || '考试不存在或无权访问'}</div>}
+    </div>
+  </div>;
   const exam = data.exam;
   const browser = isBrowserExam(exam.platform);
   const platformName = browserExamPlatformName(exam.platform);
@@ -199,15 +206,15 @@ export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRec
     </section> : null}
 
     {view === 'leaderboard' && !browser && data.leaderboard ? <section className="exam-overview-card">
-      <LeaderboardTable key={examId} leaderboard={data.leaderboard} rule={exam.contestRule} isTeam={exam.contestType === 'TEAM'} title={exam.name} startAt={exam.startAt} endAt={exam.endAt} problems={exam.problems.map(problem => ({ id: problem.id, label: (problem.label || problemLabel(problem.order)), title: problem.title, score: problem.score }))} onRefresh={() => void refreshBoard()} onTimeChange={timePoint => void refreshBoard(timePoint)} />
+      <LeaderboardTable key={examId} leaderboard={data.leaderboard} rule={exam.contestRule} isTeam={exam.contestType === 'TEAM'} title={exam.name} startAt={exam.startAt} endAt={exam.endAt} now={now} problems={boardProblems} onRefresh={() => void refreshBoard()} onTimeChange={timePoint => void refreshBoard(timePoint)} />
     </section> : null}
 
     {view === 'submissions' && !browser && canManage && <ExamSubmissionsPanel key={examId} examId={examId} total={exam.submissionCount} />}
   </>;
 
   const base = '/dashboard/exams/' + encodeURIComponent(examId);
-  const groups: ExamMenuGroup[] = canManage ? examSettingsGroups({ base, browser }) : [];
-  groups.push(...examMonitorGroups({ base, canManage, canViewProctorRecords: canManage || canViewProctorRecords }));
+  const groups: ExamMenuGroup[] = canManage ? examSettingsGroups({ base, browser, fromOverview: !fullScreen }) : [];
+  groups.push(...examMonitorGroups({ base, canManage, fromOverview: !fullScreen, canViewProctorRecords: canManage || canViewProctorRecords }));
   if (canManage) {
     groups.push({ id: 'results', label: '竞赛与成绩', icon: Trophy, items: browser ? [
       { id: 'contest', label: platformName + ' 比赛', icon: Trophy, external: true, href: exam.platformBaseUrl + '/contest/' + exam.platformContestId },
@@ -229,7 +236,7 @@ export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRec
 
   if (fullScreen) return <div className={`exam-workspace-page ${styles.overviewWorkspace}`}>
     <main className="exam-workspace-content" aria-label={viewTitles[view]}>
-      <Link className={styles.workspaceBack} href={`/dashboard/exams/${encodeURIComponent(examId)}`}><ArrowLeft size={16} />{exam.name}</Link>
+      <div className={styles.overviewParent}>{back}<span>{exam.name}</span></div>
       <details className={styles.workspaceMenu}>
         <summary>考试导航 · {viewTitles[view]}</summary>
         <ExamSectionMenu label="考试功能导航" groups={groups} compact />
@@ -238,6 +245,7 @@ export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRec
   </div>;
 
   return <div className="exam-overview-page">
+    {back}
     {error ? <div className="exam-editor-error" role="alert">{error}</div> : null}
     <div className={styles.overviewLayout}>
       <header className="exam-overview-hero">

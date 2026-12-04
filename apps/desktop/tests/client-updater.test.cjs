@@ -23,7 +23,19 @@ test('packaged updater only trusts a HTTPS origin and platform-specific immutabl
   assert.equal(trustedUpdateOrigin('https://proctor.example.org', true), 'https://proctor.example.org');
   assert.equal(trustedUpdateOrigin('http://localhost:4031', false), 'http://localhost:4031');
   assert.equal(updaterTarget('darwin', 'arm64'), 'mac-arm64'); assert.equal(updaterTarget('win32', 'ia32'), 'windows'); assert.equal(updaterTarget('linux', 'x64'), null);
-  for (const bad of [{ ...file, url: 'https://other.example.org/api/desktop/releases/files/00000000-0000-4000-8000-000000000000.exe' }, { ...file, url: 'file:///tmp/a.exe' }, { ...file, url: file.url + '?token=private' }, { ...file, sha512: 'bad' }, { ...file, size: undefined }]) assert.throws(() => validateUpdateFile(bad, 'https://proctor.example.org', 'exe'));
+  for (const bad of [{ ...file, url: 'https://other.example.org/api/desktop/releases/files/00000000-0000-4000-8000-000000000000.exe' }, { ...file, url: 'file:///tmp/a.exe' }, { ...file, url: file.url + '?token=private' }, { ...file, sha512: 'bad' }]) assert.throws(() => validateUpdateFile(bad, 'https://proctor.example.org', 'exe'));
+});
+test('release and installer feed may report different, missing or unusable size hints', async () => {
+  for (const hint of [undefined, 0, -12, 200, 1024 ** 3 + 1]) {
+    const f = fixture();
+    f.native.checkForUpdates = async () => ({ isUpdateAvailable: true, updateInfo: { version: release.version, files: [{ ...file, size: hint }] } });
+    let received;
+    f.native.downloadInstaller = async (candidate, progress) => { received = candidate; progress(70); };
+    await f.updater.download();
+    assert.equal(received.sha512, file.sha512);
+    assert.equal(received.size, hint);
+    assert.equal(f.updater.status.phase, 'installing');
+  }
 });
 test('version check remains mandatory on failure, unpublished platform, mismatch and even a newer unapproved local version', async () => {
   for (const version of ['0.1.20', '0.1.22']) {
@@ -62,24 +74,30 @@ test('startup failures stay blocked without automatic retries, while an explicit
   assert.equal((await f.updater.checkOnStartup()).phase, 'current');
   assert.equal(requests, 2);
 });
-test('renderer login and verification gates read cached status; only explicit retry invokes the version service', async () => {
+test('renderer checks before login, reuses the result during an exam and rechecks on explicit retry', async () => {
   const source = fs.readFileSync(require.resolve('../src/renderer/renderer.js'), 'utf8');
   const start = source.indexOf('async function ensureLatestClient(');
   const end = source.indexOf('\nfunction warnCandidate(', start);
-  let checks = 0, reads = 0;
-  const state = { clientUpdate: { required: false } };
+  const startupChecks = [];
+  let reads = 0;
+  const state = { session: null, clientUpdate: { required: false } };
   const context = vm.createContext({ state, errorMessage: error => error.message,
     renderClientUpdate: status => { state.clientUpdate = status; },
     window: { proctorApi: {
       getClientUpdateStatus: async () => { reads++; return { phase: 'current', required: false }; },
-      checkClientUpdate: async () => { checks++; return { phase: 'current', required: false }; },
+      checkClientUpdate: async (startup) => { startupChecks.push(startup); return { phase: 'current', required: false }; },
     } },
   });
   vm.runInContext(source.slice(start, end), context);
+  assert.equal(await context.ensureLatestClient('startup'), true);
+  assert.equal(await context.ensureLatestClient(), true);
+  assert.deepEqual(startupChecks, [true, false]);
+  state.session = { id: 'exam-session' };
   for (let click = 0; click < 5; click++) assert.equal(await context.ensureLatestClient(), true);
-  assert.equal(checks, 0); assert.equal(reads, 5);
-  await context.ensureLatestClient(true);
-  assert.equal(checks, 1);
+  assert.deepEqual(startupChecks, [true, false]);
+  assert.equal(reads, 5);
+  assert.equal(await context.ensureLatestClient('retry'), true);
+  assert.deepEqual(startupChecks, [true, false, false]);
 });
 test('concurrent checks and update clicks share one operation; download validates feed before opening the interactive installer', async () => {
   const f = fixture();

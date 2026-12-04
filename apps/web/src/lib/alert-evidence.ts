@@ -1,8 +1,37 @@
 import { prisma } from './db';
-import { publicObjectUrl } from './storage';
+import { canonicalMediaObjectKey, mediaObjectAliases } from './media-object-references';
+import { RECORDING_RETENTION_MS } from './recording-retention-policy';
+import { getStorageSettings, type StorageSettings } from './settings';
+import { isLiveRecordingObjectPath, isLocalRecordingStagingPath, publicObjectUrl } from './storage';
 import { createEvidenceLookup, evidenceChannel, evidenceWindow, EVIDENCE_WINDOW_MS, LEGACY_SEGMENT_MS, type EvidenceAlert, type EvidenceSegment } from './evidence-window';
 
-export async function evidenceForAlerts(alerts: (EvidenceAlert & { evidenceDeletedAt?: Date | null })[]) {
+type Alert = EvidenceAlert & { evidenceDeletedAt?: Date | null; evidencePath?: string | null; examId?: string; candidateId?: string | null };
+
+export function incidentSourceKey(value: string, owner: { examId?: string; candidateId?: string | null }, storage: StorageSettings) {
+  const key = canonicalMediaObjectKey(value, storage);
+  return owner.examId && owner.candidateId && key?.startsWith(owner.examId + '/' + owner.candidateId + '/') && !isLocalRecordingStagingPath(key) ? key : null;
+}
+
+export async function legacyIncidentKeys(alerts: Alert[], storage: StorageSettings) {
+  const keys = new Map<string, string>();
+  for (const alert of alerts) {
+    const key = alert.evidencePath && incidentSourceKey(alert.evidencePath, alert, storage);
+    if (key && !isLiveRecordingObjectPath(key) && /\.(mp4|m4v|webm|mov|mkv)$/i.test(key)) keys.set(alert.id, key);
+  }
+  // A pinned segment can outlive the index entry's eligibility. This fallback
+  // is exclusively for legacy files that have no timed segment record.
+  const indexed = new Set<string>();
+  const unique = [...new Set(keys.values())];
+  for (let start = 0; start < unique.length; start += 200) {
+    const aliases = mediaObjectAliases(unique.slice(start, start + 200), storage);
+    const rows = await prisma.mediaSegment.findMany({ where: { objectPath: { in: [...aliases.keys()] } }, select: { objectPath: true } });
+    for (const row of rows) indexed.add(aliases.get(row.objectPath)!);
+  }
+  for (const [id, key] of keys) if (indexed.has(key)) keys.delete(id);
+  return keys;
+}
+
+export async function storedAlertEvidence(alerts: Alert[], owner?: { candidateId: string; examId: string }) {
   const records = new Map<string, EvidenceSegment>();
   const streams = new Map<string, { sessionId: string; channel: ReturnType<typeof evidenceChannel>; times: number[] }>();
   for (const alert of alerts) {
@@ -14,7 +43,7 @@ export async function evidenceForAlerts(alerts: (EvidenceAlert & { evidenceDelet
     stream.times.push(alert.createdAt.getTime());
   }
 
-  // Repeated incidents in the same 60-second window used to generate nearly
+  // Repeated incidents in the same incident window used to generate nearly
   // identical SQL OR clauses. Read their union, then match each alert below.
   const intervals: Array<{ sessionId: string; channel: ReturnType<typeof evidenceChannel>; start: number; end: number }> = [];
   for (const { sessionId, channel, times } of streams.values()) {
@@ -31,7 +60,7 @@ export async function evidenceForAlerts(alerts: (EvidenceAlert & { evidenceDelet
   const now = new Date();
   for (let offset = 0; offset < intervals.length; offset += 100) {
     const segments = await prisma.mediaSegment.findMany({
-      where: { deletedAt: null, AND: [
+      where: { ...owner, deletedAt: null, AND: [
         { OR: [{ liveRecordingExpiresAt: null }, { liveRecordingExpiresAt: { gt: now } }] },
         { OR: [{ NOT: { id: { startsWith: 'stream_' } } }, { reactionCache: false }, { incidentRecording: true }] },
       ],
@@ -47,15 +76,30 @@ export async function evidenceForAlerts(alerts: (EvidenceAlert & { evidenceDelet
     });
     for (const segment of segments) records.set(segment.id, segment);
   }
+  const findSegments = createEvidenceLookup([...records.values()]);
+  return new Map(alerts.map(alert => [alert.id, evidenceWindow(alert, alert.evidenceDeletedAt ? [] : findSegments(alert), now)]));
+}
+
+export async function evidenceForAlerts(alerts: Alert[]) {
+  const windows = await storedAlertEvidence(alerts);
   const urls = new Map<string, Promise<string | null | undefined>>();
   const signed = (path: string) => {
     if (!urls.has(path)) urls.set(path, publicObjectUrl(path));
     return urls.get(path)!;
   };
-  const findSegments = createEvidenceLookup([...records.values()]);
-  return new Map(await Promise.all(alerts.map(async (alert) => {
-    const evidence = evidenceWindow(alert, alert.evidenceDeletedAt ? [] : findSegments(alert), now);
-    if (alert.evidenceDeletedAt) evidence.pending = false;
-    return [alert.id, { ...evidence, segments: await Promise.all(evidence.segments.map(async (segment) => ({ ...segment, objectPath: await signed(segment.objectPath) || segment.objectPath }))) }] as const;
+  const now = Date.now();
+  const pinned = alerts.filter(alert => alert.evidencePath && !alert.evidenceDeletedAt && +alert.createdAt + RECORDING_RETENTION_MS > now
+    && !windows.get(alert.id)!.segments.length);
+  const legacy = pinned.length ? await legacyIncidentKeys(pinned, await getStorageSettings()) : new Map<string, string>();
+  return new Map(await Promise.all(alerts.map(async alert => {
+    const evidence = windows.get(alert.id)!;
+    const expired = !!alert.evidenceDeletedAt || +alert.createdAt + RECORDING_RETENTION_MS <= now;
+    if (expired) evidence.pending = false;
+    const legacyFile = legacy.has(alert.id);
+    const videoUrl = !expired && !evidence.pending && (evidence.segments.length || legacyFile)
+      ? '/api/recordings/incidents/' + encodeURIComponent(alert.id) + '/video' : null;
+    return [alert.id, { ...evidence, videoUrl, legacyFile,
+      segments: await Promise.all(evidence.segments.map(async segment => ({ ...segment, objectPath: await signed(segment.objectPath) || segment.objectPath })))
+    }] as const;
   })));
 }

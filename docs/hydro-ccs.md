@@ -53,7 +53,7 @@ Recorder 启动命令显式读取 `apps/web/.env`；Next.js 的 `.env.local` 不
 建议赛前或维护窗口切换。先备份 Hydro MongoDB、监考数据库、插件目录与私有配置。
 
 1. 先与旧插件并行安装独立 `hydro-ccs-api`，填好新设置并验证 `/api/ccs` 的 `provider.name` 为 `hydro-ccs-api`。域内前缀为 `/d/域ID/api/ccs`。旧插件 0.3.x 的 `/api/proctor/ccs` 与新路径不同，可用于切换前验证。
-2. 在 HydroOJ 浏览器考试中保存 EventFeed 密钥，或为其他原生考试配置 Web/Recorder 的环境变量。更新两者代码，并将监考 Hydro 插件整体升级至 **0.4.1**。该版本停止注册旧 CCS 路由和设置，部署目录中遗留的 `ccs-*.ts` 文件可在备份后清理。
+2. 在 HydroOJ 浏览器考试中保存 EventFeed 密钥，或为其他原生考试配置 Web/Recorder 的环境变量。更新 Web 和 Recorder，并部署与当前 Web 配套的 `cwnupaa-proctor-auth`。旧版监考插件自 0.4.1 起停止注册 CCS 路由。外榜和兼容直播榜单由 `cwnupaa-proctor-contest-data` 单独提供。
 3. 按原方式重启 Hydro、Web、Recorder。保持既有 Reaction 录制起点、记录和媒体存储；不要通过关闭再开启 Reaction 来迁移，因为关闭会取消待录制任务。
 4. Live/CDS 地址改为 `/api/ccs`，填写独立插件的 Basic 账号。备份其缓存，按客户端方式清除旧源游标/建立新缓存；不要让旧 URL 经代理重定向来传递凭据。
 5. 用测试比赛提交 WA/AC，验证新录像、账号映射、封榜、断线重连、重判和已有录像下载，再切换正式比赛。

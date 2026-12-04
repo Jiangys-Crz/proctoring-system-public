@@ -1,7 +1,7 @@
 {
   "name": "cwnupaa-proctor-auth",
-  "version": "0.5.0",
-  "description": "HydroOJ browser examination protection and contest information API for CWNU PAA proctoring.",
+  "version": "0.6.0",
+  "description": "HydroOJ automatic login binding and monitored contest access control for CWNU PAA.",
   "main": "index.ts",
   "private": true,
   "peerDependencies": {

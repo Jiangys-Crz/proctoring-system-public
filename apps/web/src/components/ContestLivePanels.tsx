@@ -505,17 +505,18 @@ export function TeamViewPanel({ response, patch, busy }: ResponseProps) {
   const [query, setQuery] = useState('');
   const [teamId, setTeamId] = useState('');
   const [primary, setPrimary] = useState<ContestLiveTeamSlot['primary']>('auto');
-  const [secondary, setSecondary] = useState<ContestLiveTeamSlot['secondary']>('empty');
+  const [selectedSecondary, setSecondary] = useState<ContestLiveTeamSlot['secondary'] | null>(null);
+  const secondary = selectedSecondary ?? (mode === 'pvp' ? 'camera' : 'empty');
   const [showTaskStatus, setShowTaskStatus] = useState(true);
   const [showTimeLine, setShowTimeLine] = useState(true);
   const [batch, setBatch] = useState(false);
   const [draft, setDraft] = useState<Array<ContestLiveTeamSlot | null> | null>(null);
   const count = contestLiveTeamSlotCount[mode];
   const legacyPrimary = settings.mediaMode === 'both' ? 'auto' : settings.mediaMode;
-  const active = settings.teamSlots ?? settings.selectedTeamIds.map(id => ({
-    teamId: id, primary: legacyPrimary, secondary: settings.mediaMode === 'both' ? 'camera' : 'empty',
+  const active = settings.teamSlots ?? settings.selectedTeamIds.slice(0, contestLiveTeamSlotCount[settings.teamMode]).map(id => ({
+    teamId: id, primary: legacyPrimary, secondary: ['auto', 'both'].includes(settings.mediaMode) ? 'camera' : 'empty',
   } satisfies ContestLiveTeamSlot));
-  const slots = Array.from({ length: count }, (_, index) => (draft ?? (mode === settings.teamMode ? active : []))[index] ?? null);
+  const slots = Array.from({ length: count }, (_, index) => (draft ?? active)[index] ?? null);
   const teamsById = new Map(teams.map(team => [team.id, team]));
   const choices = teams.filter(team => matchesTeam(team, query.trim().toLowerCase())).sort((a,b) => teamNameOrder.compare(a.name, b.name));
   function change(position: number, slot: ContestLiveTeamSlot | null) {
@@ -529,7 +530,7 @@ export function TeamViewPanel({ response, patch, busy }: ResponseProps) {
         {(Object.keys(teamModes) as Array<keyof typeof teamModes>).map(layout => {
           const Icon = teamModeIcons[layout];
           return <button key={layout} type="button" aria-pressed={layout === mode} disabled={busy}
-            onClick={() => { setMode(layout); setDraft(null); }}><Icon size={17} aria-hidden="true" />{teamModes[layout]}</button>;
+            onClick={() => setMode(layout)}><Icon size={17} aria-hidden="true" />{teamModes[layout]}</button>;
         })}
       </div>
       <div className={styles.teamFieldSet}>
@@ -569,10 +570,9 @@ export function TeamViewPanel({ response, patch, busy }: ResponseProps) {
       </div>
       <div className={styles.actions}>
         <Check label="批量调整" checked={batch} disabled={busy} onChange={value => { setBatch(value); setDraft(null); }} />
-        {batch && <button className="button" type="button" disabled={busy || !draft} onClick={() => {
-          patch({ teamMode: mode, teamSlots: slots });
-          setDraft(null);
-        }}>播出全部</button>}
+        {(batch || (mode !== settings.teamMode && slots.some(Boolean))) && <button className="button" type="button" disabled={busy || (!draft && mode === settings.teamMode)} onClick={async () => {
+          if (await patch({ teamMode: mode, teamSlots: slots })) setDraft(null);
+        }}>{batch ? '播出全部' : `播出${teamModes[mode]}`}</button>}
         <button className="button secondary" type="button" disabled={busy || !active.some(Boolean)} onClick={() => {
           setDraft(null);
           patch({ teamSlots: [] });
@@ -589,6 +589,7 @@ export function TeamViewPanel({ response, patch, busy }: ResponseProps) {
           <span className={styles.mediaIndicators} aria-label="可用媒体">
             {team.media.screenUrl && <span>屏幕</span>}
             {team.media.cameraUrl && <span>摄像头</span>}
+            {!team.media.screenUrl && !team.media.cameraUrl && <span>暂无直播信号</span>}
             {team.photoUrl && <span>照片</span>}
           </span>
         </label>)}

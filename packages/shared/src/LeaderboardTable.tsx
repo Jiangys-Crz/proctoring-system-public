@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { filterLeaderboardRows, isXcpcLeaderboard, leaderboardGroups, type LeaderboardData, type ParticipationFilter } from './leaderboard';
 import ExternalBoardStandings from './ExternalBoardStandings';
 import { BOARD_SCORE_LEVELS } from './boardScoreColors';
@@ -13,7 +13,7 @@ import { leaderboardExportTable } from './leaderboard-export';
 type Problem = { id: string; label: string; title: string; score: number };
 type Props = {
   leaderboard: LeaderboardData; rule: string; title: string; problems: Problem[];
-  startAt?: string; endAt?: string; onRefresh?: () => void; refreshing?: boolean;
+  startAt?: string; endAt?: string; now: number | null; onRefresh?: () => void; refreshing?: boolean;
   onTimeChange?: (timePoint: number | null) => void;
   isTeam?: boolean; exportScope?: 'all' | 'visible'; onDownload?: (blob: Blob, name: string) => void;
 };
@@ -21,7 +21,7 @@ const identity = (row: {groupName?:string;username:string}) => JSON.stringify([r
 const duration = (seconds: number) => [Math.floor(seconds / 3600), Math.floor(seconds % 3600 / 60), Math.floor(seconds % 60)].map(value => String(value).padStart(2, '0')).join(':');
 
 /** The admin and candidate boards use the same controls and cells. */
-export function LeaderboardTable({ leaderboard, rule, title, problems, startAt, endAt, onRefresh, refreshing, onTimeChange, isTeam = false, exportScope = 'all', onDownload }: Props) {
+export function LeaderboardTable({ leaderboard, rule, title, problems, startAt, endAt, now, onRefresh, refreshing, onTimeChange, isTeam = false, exportScope = 'all', onDownload }: Props) {
   const boards = leaderboard.boards?.length ? leaderboard.boards : [{ key: 'main', label: '排行榜', rows: leaderboard.rows }];
   const [boardKey, setBoardKey] = useState('team');
   const [group, setGroup] = useState('');
@@ -29,14 +29,8 @@ export function LeaderboardTable({ leaderboard, rule, title, problems, startAt, 
   const [search, setSearch] = useState('');
   const [pinned, setPinned] = useState<string[]>([]);
   const [replaySeconds, setReplaySeconds] = useState<number | null>(null);
-  const [now, setNow] = useState<number | null>(null);
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState('');
-  useEffect(() => {
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
   const board = boards.find(item => item.key === boardKey) || boards[0];
   const groups = leaderboardGroups(rule);
   const xcpc = isXcpcLeaderboard(rule);
@@ -90,7 +84,7 @@ export function LeaderboardTable({ leaderboard, rule, title, problems, startAt, 
   }
 
   const displayedAt = replaySeconds !== null && start ? start + replaySeconds * 1000 : now;
-  const status = displayedAt !== null && start && displayedAt < start ? 'PENDING' : displayedAt !== null && end && displayedAt >= end ? 'ENDED' : leaderboard.frozen ? 'FROZEN' : 'RUNNING';
+  const status = displayedAt === null ? '—' : start && displayedAt < start ? 'PENDING' : end && displayedAt >= end ? 'ENDED' : leaderboard.frozen ? 'FROZEN' : 'RUNNING';
   const progress = total ? Math.max(0, Math.min(100, (replaySeconds ?? current) / total * 100)) : 0;
   const addPin = (key: string) => { setPinned(previous => previous.includes(key) ? previous : [...previous, key]); setSearch(''); };
   return <section className="reference-leaderboard leaderboard-board">
@@ -100,7 +94,7 @@ export function LeaderboardTable({ leaderboard, rule, title, problems, startAt, 
         <div className="rank-page-title"><h3>{title}</h3><div className="rank-page-meta"><span>Type: <span className="rank-page-meta-type">{rule === 'ACM' ? 'XCPC' : rule}</span></span><span>Status: <span className="rank-page-meta-status">{status}</span></span></div></div>
         {start && end && onTimeChange ? <div className="rank-page-timeline">
           <div className="rank-page-times"><time>{new Date(start).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}</time><time>{new Date(end).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })}</time></div>
-          <div className="rank-page-progress" data-status={status}><input aria-label="榜单时间" type="range" min={0} max={total} disabled={status === 'PENDING'} value={replaySeconds ?? current} style={{ background: `linear-gradient(to right, ${leaderboard.frozen ? BOARD_RESULT_COLORS.frozen : BOARD_RESULT_COLORS.ac} ${progress}%, #f3f4f6 ${progress}%)` }} onChange={event => setReplaySeconds(Number(event.target.value))} onPointerUp={commitReplay} onKeyUp={commitReplay} /></div>
+          <div className="rank-page-progress" data-status={status}><input aria-label="榜单时间" type="range" min={0} max={total} disabled={now === null || status === 'PENDING'} value={replaySeconds ?? current} style={{ background: `linear-gradient(to right, ${leaderboard.frozen ? BOARD_RESULT_COLORS.frozen : BOARD_RESULT_COLORS.ac} ${progress}%, #f3f4f6 ${progress}%)` }} onChange={event => setReplaySeconds(Number(event.target.value))} onPointerUp={commitReplay} onKeyUp={commitReplay} /></div>
         </div> : null}
         <div className="rank-page-timeline-bottom"><div className="rank-page-time-progress" data-replay={replaySeconds !== null}><span>{duration(replaySeconds ?? current)}<span className="rank-page-time-progress-total"> / {duration(total)}</span></span>{replaySeconds !== null ? <button type="button" onClick={() => { setReplaySeconds(null); onTimeChange?.(null); }}>Return to Live</button> : null}</div>
           <div className="rank-page-legend">{xcpc ? Object.entries(BOARD_RESULT_COLORS).map(([key, color]) => <span key={key}><i style={{ background: color }} />{({firstAc:'First AC',ac:'AC',frozen:'Frozen',wa:'WA'})[key as keyof typeof BOARD_RESULT_COLORS]}</span>) : !team ? BOARD_SCORE_LEVELS.map(level => <span className="rank-score-legend" style={{ background: level.color, color: level.textColor }} key={level.label}>{level.label}</span>) : null}</div>

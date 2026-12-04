@@ -6,6 +6,7 @@ import { api } from './api';
 type HistoryPage = {
   items: {
     id: string;
+    lateAdmission: boolean;
     status: 'APPROVED' | 'REJECTED';
     createdAt: string;
     reviewedAt: string | null;
@@ -65,15 +66,15 @@ export function LoginRequestHistory({ examId, roomId, refresh, roomNames }: {
     {data?.items.map(item => {
       const { candidate } = item;
       const identity = candidate.teamName || candidate.name || candidate.examNumber;
-      const result = item.status === 'APPROVED' ? '已通过' : '已拒绝';
+      const result = item.status === 'REJECTED' ? '已拒绝' : item.lateAdmission ? '已允许继续考试' : '已通过';
       const attribution = item.reviewMode === 'AUTO' ? '自动通过'
         : item.reviewer ? `审核人 ${item.reviewer}` : '审核人未记录';
       const timestamp = item.reviewedAt || item.createdAt;
       return (
-        <div className="request-row" key={item.id}>
+        <div className="request-row request-history-row" key={item.id}>
           <div className="request-row-main">
             <strong>{identity}{candidate.teamName && item.memberName ? ` · ${item.memberName}` : ''}</strong>
-            <span>考号 {candidate.examNumber}{roomId === '__all' ? ` · ${roomNames.get(candidate.id)?.join('、') || '未分配'}` : ''}</span>
+            <span>{item.lateAdmission ? '迟到登录 · ' : ''}考号 {candidate.examNumber}{roomId === '__all' ? ` · ${roomNames.get(candidate.id)?.join('、') || '未分配'}` : ''}</span>
             <span>{formatTime.format(new Date(timestamp))}{item.rejectReason ? ` · ${item.rejectReason}` : ''}</span>
           </div>
           <div className="request-row-main">

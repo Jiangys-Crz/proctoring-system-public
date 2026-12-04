@@ -22,7 +22,7 @@ hydroRequire('@hydrooj/register');
 
 
 const {
-  DEFAULT_API_KEY, PROCTOR_API_KEY_SETTING, PROCTOR_PLUGIN_VERSION, resolveProctorApiKey,
+  DEFAULT_API_KEY, PROCTOR_API_KEY_SETTING, resolveProctorApiKey,
 } = require('../config.ts');
 
 const apiKey = 'fixture-legacy-key';
@@ -46,7 +46,7 @@ const sideEffectModel = (name) => new Proxy(name === 'problem' ? { PROJECTION_PU
     // read/write still goes through the strict model-access guard below.
     if (name === 'database' && method === 'collection') return sideEffectModel(args[0]);
     modelCalls.push({ name, method, args });
-    if (name === 'domain' && method === 'get') return Promise.resolve({ _id: args[0] });
+    if (name === 'cwnupaa.proctor.browser.contest' && method === 'updateOne') return Promise.resolve();
     throw new Error(`Unexpected model access: ${name}.${String(method)}`);
   },
 });
@@ -61,7 +61,7 @@ const hydroMock = {
   UserModel: sideEffectModel('user'),
   ProblemModel: sideEffectModel('problem'),
   RecordModel: sideEffectModel('record'),
-  ContestModel: sideEffectModel('contest'),
+  ContestModel: { RULES: { acm: {} }, get: async () => ({ rule: 'acm' }) },
   StorageModel: sideEffectModel('storage'),
   db: sideEffectModel('database'),
   PERM: { PERM_ALL: 0n },
@@ -130,35 +130,39 @@ test('Hydro registers only the native password field and removes it on disposal'
   assert.deepEqual(new Set(nativeSettings.SYSTEM_SETTINGS.map(setting => setting.key)), before);
 });
 
-test('plugin registers browser exam interfaces with a read-only live API-Key check', async () => {
+test('only the browser contest interface is registered and enable requires the current API key', async () => {
   const ctx = context();
+  const contestId = '691000000000000000000001';
+  const tid = { toString: () => contestId, toHexString: () => contestId };
   try {
-    new plugin.default(ctx, { apiKey });
-    assert.deepEqual([...ctx.routes.keys()].sort(), [
-      '/api/proctor/board-contest/:tid',
-      '/api/proctor/browser-contest/:tid',
-      '/api/proctor/config-check',
-      '/api/proctor/reaction-contest/:tid',
-    ]);
-    const HandlerClass = ctx.routes.get('/api/proctor/config-check');
-    async function check(key) {
-      const handler = Object.create(HandlerClass.prototype);
-      handler.request = { headers: { 'x-proctor-api-key': key }, body: {} };
+    modelCalls.length = 0;
+    const service = new plugin.default(ctx, { apiKey });
+    assert.deepEqual([...ctx.routes.keys()], ['/api/proctor/browser-contest/:tid']);
+    assert.deepEqual(modelCalls, []);
+    const BrowserContest = ctx.routes.get('/api/proctor/browser-contest/:tid');
+    async function enable(key) {
+      const handler = new BrowserContest();
+      handler.request = { headers: { 'x-proctor-api-key': key }, body: { action: 'enable' } };
       handler.response = {};
-      await handler.post();
+      await handler.post({ domainId: 'school' }, tid);
       return handler.response.body;
     }
-    modelCalls.length = 0;
-    assert.deepEqual(await check(apiKey), {
-      ok: true,
-      data: { authMode: 'api-key', pluginVersion: PROCTOR_PLUGIN_VERSION, configured: true },
-    });
+    const authorizeDataRequest = key => service.authorizeServiceRequest({ request: { headers: { 'x-proctor-api-key': key } } });
+    authorizeDataRequest(apiKey);
+    assert.throws(() => authorizeDataRequest(undefined), ForbiddenError);
+    assert.deepEqual(await enable(apiKey), { ok: true, data: { contestId } });
     systemCache[PROCTOR_API_KEY_SETTING] = 'fixture-saved-key';
-    await assert.rejects(() => check(apiKey), ForbiddenError);
-    assert.equal((await check('fixture-saved-key')).data.configured, true);
+    assert.throws(() => authorizeDataRequest(apiKey), ForbiddenError);
+    authorizeDataRequest('fixture-saved-key');
+    await assert.rejects(() => enable(apiKey), ForbiddenError);
+    assert.equal((await enable('fixture-saved-key')).data.contestId, contestId);
     systemCache[PROCTOR_API_KEY_SETTING] = DEFAULT_API_KEY;
-    await assert.rejects(() => check(DEFAULT_API_KEY), ForbiddenError);
-    assert.deepEqual(modelCalls, []);
+    assert.throws(() => authorizeDataRequest(DEFAULT_API_KEY), ForbiddenError);
+    await assert.rejects(() => enable(DEFAULT_API_KEY), ForbiddenError);
+    assert.deepEqual(modelCalls.map(call => [call.name, call.method, call.args[0]]), [
+      ['cwnupaa.proctor.browser.contest', 'updateOne', { _id: 'school/' + contestId }],
+      ['cwnupaa.proctor.browser.contest', 'updateOne', { _id: 'school/' + contestId }],
+    ]);
   } finally {
     delete systemCache[PROCTOR_API_KEY_SETTING];
     ctx.dispose();

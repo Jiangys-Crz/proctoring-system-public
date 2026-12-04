@@ -1,4 +1,4 @@
-# 内网 macOS / Windows 的 submit 和 printfile
+# macOS / Windows 的 NovaJudge submit 和 printfile
 
 监考客户端成功登录 NovaJudge 后，自动准备全局 `submit`、`printfile` 命令并绑定当前比赛队伍。
 考生打开新终端，在代码目录运行 `submit A.cpp`，核对文件、网站、比赛、队伍、题号和语言后输入 `y` 提交。
@@ -7,16 +7,16 @@
 此功能同时要求：
 
 - 运行系统为 macOS 或 Windows。Windows 脚本需要 PowerShell 3.0 和 .NET Framework 4.5 或更高版本。
-- 运行时版本服务实际选择的 `releaseChannel` 为 `intranet`。
+- 运行时已选择公网（`public`）或内网（`intranet`）监考后台。
 - 当前考试的后台地址与版本服务选定的后台地址完全一致。
 - NovaJudge 登录属于当前考试范围，且返回监考专用凭据。
 
-统一安装包也遵循运行时选择结果。公网、Linux 和尚未选定后台的开发运行都不会安装命令或签发提交授权。
-如果本机上次在内网运行时异常退出，下次启动会清理并撤销该客户端遗留的授权；普通网页绑定的配置不受此清理影响。
+统一安装包按本场考试实际登录的 NovaJudge 地址签发命令行授权。
+如果监考客户端上次运行时异常退出，下次启动会清理并撤销该客户端遗留的授权；普通网页绑定的配置不受此清理影响。
 
 安装脚本和原生命令随 Mac / Windows 安装包放在 `resources/novajudge-submit`，macOS 通过安装器的 `--source` 参数安装，
 不需要从互联网或 NovaJudge 下载脚本。仅签发和撤销授权需要连接当前比赛的 NovaJudge 服务。
-内置命令版本为 `2026.11.05.2`。代码提交和打印均支持 `-y` / `--yes` 自动确认，
+内置命令版本为 `2026.12.04.1`。代码提交和打印均支持 `-y` / `--yes` 自动确认，
 参数可放在文件名前后；仍会展示比赛、文件、队伍等信息。不加该参数时需在终端输入 `y`。
 运行 `submit --help` 或 `printfile --help` 查看各自的选项、语言识别、授权条件和限制；
 运行 `submit version` 可核对已安装的脚本版本。
@@ -59,7 +59,7 @@ macOS 权限为 `0600`；Windows 临时文件先关闭 ACL 继承，仅授予当
 离线时本地清理仍执行。清理会核对所有者和令牌，不会删除后来通过网页或另一客户端绑定的新配置。
 监考失效后，`submit` 会提示回到监考客户端重新登录。
 
-比赛窗口顶部显示准备状态；失败时网页比赛仍可使用，可点击“重新准备 submit”重试。
+命令准备失败时，比赛窗口顶部会显示原因，可点击“重新准备 submit”重试。
 如果 `~/.local/bin/submit` 已被其他程序占用，安装器会保留原程序并报告失败。
 
 ## 开发验证
@@ -79,7 +79,7 @@ Windows 还验证中文空格用户路径、ACL、错误用户目录保护。安
 
 NovaJudge 项目包含真实 HTTP 联调脚本：在该项目设置 `PROCTORING_DESKTOP_ROOT` 为本仓库绝对路径，
 运行 `npm run test:submit-windows:integration`。它直接加载这里的 `NovaJudgeSubmit`，
-以隔离目录调用真实离线安装、真实监考授权接口及实际 submit 提交，检查 AC 和 reset/切公网撤销。
+以隔离目录调用真实离线安装、真实监考授权接口及实际 submit 提交，检查 AC 和 退出或切换到其他后台后撤销。
 管理器的 `windowsInstallation` 依赖注入仅用于隔离测试；正式 `main.ts` 不设置该项。
 
 更新原生脚本时，同步 NovaJudge 仓库的 `tools/contestant-cli/submit-macos` 和 `install-macos.sh`；

@@ -423,8 +423,7 @@ async function requireMonitoredBrowser(handler: Handler | ConnectionHandler) {
     return true;
 }
 
-export function registerBrowserContest(ctx: Context, authorize: (handler: Handler, body: Record<string, unknown>) => void,
-    isServiceRequest: (handler: Handler) => boolean = () => false) {
+export function registerBrowserContest(ctx: Context, authorize: (handler: Handler) => void) {
     void accounts.createIndex({ uid: 1, endAt: 1 }).catch(error => ctx.logger.error(error));
     class ProctorBrowserContestHandler extends Handler {
         noCheckPermView = true;
@@ -433,7 +432,7 @@ export function registerBrowserContest(ctx: Context, authorize: (handler: Handle
         async post({ domainId }, tid: ObjectId) {
             const body = this.request.body || {};
             if (body.action === 'socket-lease') return issueSocketLease(this, domainId, tid, body);
-            authorize(this, body);
+            authorize(this);
             const contest = await ContestModel.get(domainId, tid);
             if (ContestModel.RULES[contest.rule]?.hidden) throw new BadRequestError('当前比赛类型不能接入监考');
             const key = contestKey(domainId, tid);
@@ -492,9 +491,8 @@ export function registerBrowserContest(ctx: Context, authorize: (handler: Handle
     ctx.on('handler/after/ProblemFileDownload#get', inlineContestPdf);
     ctx.on('handler/after/ContestFileDownload#get', inlineContestPdf);
     ctx.on('handler/create/http', async handler => {
-        // Service handlers enforce API-Key authentication themselves. They do
-        // not have a candidate's browser session or proctoring proof header.
-        if (handler instanceof ProctorBrowserContestHandler || isServiceRequest(handler)) return;
+        // Binding a session happens before that session has a browser proof.
+        if (handler instanceof ProctorBrowserContestHandler) return;
         try {
             if (await requireMonitoredBrowser(handler)) handler.response.addHeader('Cache-Control', 'no-store');
         } catch (error) {
@@ -503,7 +501,7 @@ export function registerBrowserContest(ctx: Context, authorize: (handler: Handle
         }
     });
     ctx.on('handler/error', async (handler, error) => {
-        if (!(handler instanceof Handler) || isServiceRequest(handler)) return;
+        if (!(handler instanceof Handler)) return;
         try {
             await redirectDeniedContestPage(handler, error);
         } catch (redirectError) {

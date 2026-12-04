@@ -24,11 +24,11 @@
 
 选择「导入 HydroOJ 题包」，上传包含 `problem.yaml`、题面、`testdata` 和附件的 ZIP。可以同时导入多道题。普通导入由平台分配内部编号。支持转换的客观题可以直接使用题组表单编辑。也可以编辑题号、标题、题面、标签、难度、测评设置和文件。使用其他比较器的题包需先转换成 testlib。
 
-迁移已有考试使用 Hydro 自带的题库导出，并在更新服务前运行一次保留旧编号的导入。下列示例使用题库域 `Problems`。
+如需迁移历史考试，从旧系统导出的 ZIP 离线导入。将下列变量设为导出时的域 ID，以便按原题号关联历史考试记录。
 
 ```sh
-hydrooj cli problem export Problems
-pnpm --filter @cwnupaa/proctor-web exec tsx scripts/import-hydro-problems.ts /path/to/problem-export.zip --legacy-domain Problems
+legacy_domain=example
+pnpm --filter @cwnupaa/proctor-web exec tsx scripts/import-hydro-problems.ts /path/to/problem-export.zip --legacy-domain "$legacy_domain"
 ```
 
 迁移会关联该域中现有考试题目及可重测提交。已有已完成成绩继续保存在原记录中。归档后的题目从题库选择列表隐藏，考试快照和提交记录继续可查。

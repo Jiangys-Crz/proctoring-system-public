@@ -21,12 +21,13 @@ let fullReads = 0;
 let stateReads = 0;
 let summaryReads = 0;
 let detailReads = 0;
-const makeRow = (id: string, isOwn: boolean) => ({ id, problemIndex: 'A', problemTitle: 'Synthetic problem', status: 1, statusText: 'Accepted', score: 100, time: 10, memory: 1024, lang: objectiveMode ? '_' : 'cpp', code: '', testCases: [], totalTestCases: casesVisible ? 1 : null, passedTestCases: casesVisible ? 1 : null, createdAt, updatedAt: String(version), canViewDetail: true, detailsLoaded: false, isOwn, submittedBy: { username: isOwn ? 'own' : 'team', displayName: isOwn ? '本人' : '队友' } });
+// Keep summary counts stable so the settings-only invalidation is independent of list polling.
+const makeRow = (id: string, isOwn: boolean) => ({ id, problemIndex: 'A', problemTitle: 'Synthetic problem', status: 1, statusText: 'Accepted', score: 100, time: 10, memory: 1024, lang: objectiveMode ? '_' : 'cpp', code: '', testCases: [], totalTestCases: 1, passedTestCases: 1, createdAt, updatedAt: String(version), canViewDetail: true, detailsLoaded: false, isOwn, submittedBy: { username: isOwn ? 'own' : 'team', displayName: isOwn ? '本人' : '队友' } });
 const rows = () => objectiveMode ? [makeRow('team-record', false), makeRow('own-record', true)] : [makeRow('own-record', true), ...(shared ? [makeRow('team-record', false)] : [])];
 await page.route('**/api/client/**', async route => {
   const request = route.request();
   const url = new URL(request.url());
-  const fulfill = (data: unknown) => route.fulfill({ json: { ok: true, data } });
+  const fulfill = (data: unknown) => route.fulfill({ json: { ok: true, data, serverNow: new Date().toISOString() } });
   if (url.pathname === '/api/client/contest') {
     fullReads++;
     assert.equal(url.searchParams.get('summaryOnly'), 'true');
@@ -93,6 +94,41 @@ try {
   await page.getByPlaceholder('请输入答案').fill('new unsaved answer');
   await page.waitForTimeout(2600);
   assert.equal(await page.getByPlaceholder('请输入答案').inputValue(), 'new unsaved answer', 'delayed recovery cannot overwrite current edits');
+
+  objectiveMode = false;
+  detailDelay = 0;
+  revision = 'navigation';
+  const query = `?apiBase=${encodeURIComponent(base)}&sessionId=qa`;
+  const expectPath = (suffix: string) => page.waitForURL(`${base}/contest/${suffix}${query}`);
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  await page.goto(`${base}/contest/problems${query}`);
+  await button('查看题目').click();
+  await button('提交代码').click();
+  await button('返回题目').click();
+  await expectPath('problems/1');
+  await page.goForward();
+  await expectPath('problems/1/submit');
+  await page.goBack();
+  await page.locator('.candidate-problem-actions').getByRole('button', { name: '提交记录' }).click();
+  await page.getByRole('link', { name: '查看提交 own-record' }).click();
+  await page.reload();
+  await page.locator('.nova-submission-workspace').getByRole('button', { name: '返回本题提交记录' }).click();
+  await expectPath('problems/1/submissions');
+  await button('返回题目').click();
+  await button('返回题目列表').click();
+  await expectPath('problems');
+  await page.goForward();
+  await expectPath('problems/1');
+  await page.goForward();
+  await expectPath('problems/1/submissions');
+
+  // Direct entry has no in-app parent. Returning replaces the deep URL and keeps the session.
+  await page.goto(`${base}/contest/submissions/own-record${query}`);
+  await page.reload();
+  const historyLength = await page.evaluate(() => window.history.length);
+  await page.locator('.nova-submission-workspace').getByRole('button', { name: '返回提交记录' }).click();
+  await expectPath('submissions');
+  assert.equal(await page.evaluate(() => window.history.length), historyLength);
   assert.equal(errors.length, 0, errors.join('\n'));
   console.log(JSON.stringify({ fullReads, stateReads, summaryReads, detailReads, privacyRevocation: 'passed', unchangedDetailCache: 'passed' }));
 } catch (error) { console.error({ url: page.url(), errors, body: (await page.locator('body').innerText()).slice(0, 2000), fullReads, stateReads, summaryReads }); throw error; } finally { await browser.close(); }

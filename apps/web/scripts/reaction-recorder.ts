@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../src/lib/db';
-import { ccsCredential, readNdjson } from '../src/lib/reaction-domain';
+import { readNdjson } from '../src/lib/reaction-domain';
+import { requireNovaContestEventFeed } from '../src/lib/contest-live-event-feed';
 import { acceptReactionEvent } from '../src/lib/reaction-events';
 import { maintainReactionCache } from '../src/lib/reaction-retention';
 import { captureReaction, generateStoredReaction } from '../src/lib/reaction-media';
@@ -52,15 +53,15 @@ async function feed(examId:string,controller:AbortController) {
         await delay(2000);
         continue;
       }
-      const credentials=ccsCredential(exam);
-      const base=`${credentials.origin}/api/ccs/contests/${encodeURIComponent(exam.platformContestId)}/event-feed?runs=false`;
+      const connection=await requireNovaContestEventFeed(exam);
+      const base=`${connection.url}?runs=false`;
       await prisma.reactionConfig.update({where:{examId},data:{feedStatus:'CONNECTING',lastError:null}});
       {
         // A fresh complete baseline is required on every connection. Events
         // caught up across a disconnect cannot claim historical live ranks.
         await beginReactionRankingSnapshot(prisma,examId);
         const baselineAt=new Date();
-        const snapshot=await fetch(`${base}&stream=false`,{headers:{authorization:credentials.authorization},redirect:'error',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(30000)])});
+        const snapshot=await fetch(`${base}&stream=false`,{headers:connection.headers,redirect:'error',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(30000)])});
         if(!snapshot.ok||!snapshot.body) throw new Error(`CCS_HTTP_${snapshot.status}`);
         // Establish the cutover before applying the snapshot: a submission
         // created while the HTTP snapshot is being built is already live.
@@ -74,7 +75,7 @@ async function feed(examId:string,controller:AbortController) {
         }
         await completeReactionRankingSnapshot(prisma,examId,rankingSnapshot);
       }
-      const response=await fetch(base,{headers:{authorization:credentials.authorization},redirect:'error',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(120000)])});
+      const response=await fetch(base,{headers:connection.headers,redirect:'error',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(120000)])});
       if(!response.ok||!response.body) throw new Error(`CCS_HTTP_${response.status}`);
       await prisma.reactionConfig.update({where:{examId},data:{feedStatus:'CONNECTED',lastError:null}});backoff=1000;
       for await(const e of readNdjson(response.body)) {

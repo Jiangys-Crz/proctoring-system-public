@@ -1,6 +1,6 @@
 # HydroOJ 浏览器考试监考插件
 
-插件为「HydroOJ（监考与浏览器）」考试提供浏览器登录绑定、访问保护，以及 Reaction 和外榜所需的比赛信息。比赛、报名和选手账号由 HydroOJ 管理。监考平台内置考试在监考后台管理题库和提交，并通过「系统设置 → 判题机管理」连接独立判题机。发布内置考试只需配置监考平台和判题机。
+插件为「HydroOJ（监考与浏览器）」考试绑定选手自动登录后的会话，并在监考期间限制选手账号通过普通浏览器访问 HydroOJ。比赛、报名和选手账号由 HydroOJ 管理。监考平台内置考试在监考后台管理题库和提交，并通过「系统设置 → 判题机管理」连接独立判题机。发布内置考试只需配置监考平台和判题机。
 
 ## 安装与配置
 
@@ -13,9 +13,8 @@
 
 ## 接口
 
-- `POST /api/proctor/config-check` 验证 API-Key 并返回插件版本。
-- `POST /api/proctor/browser-contest/:tid` 管理浏览器比赛保护和客户端绑定。
-- `POST /api/proctor/reaction-contest/:tid` 按游标读取原生提交的轻量事件。
-- `POST /api/proctor/board-contest/:tid` 为 HydroOJ 浏览器考试的直播和外榜读取比赛题目及指定选手的记录。
+监考后台使用 `POST /api/proctor/browser-contest/:tid` 登记比赛、限制选手账号并绑定已登录的 HydroOJ 会话。后台请求在 `x-proctor-api-key` 请求头中发送 API-Key。桌面客户端也通过此接口凭已绑定的会话和客户端凭据续期访问权限。域内接口在路径前加 `/d/域ID`。
 
-服务调用在 `x-proctor-api-key` 请求头中发送 API-Key。域内接口在路径前加 `/d/域ID`。CCS EventFeed 由独立的 `hydro-ccs-api` 插件提供。 [独立 CCS 接入](../../docs/hydro-ccs.md)
+带选手源码的外榜导出由独立插件 `cwnupaa-proctor-contest-data` 提供，复用本插件配置的 API-Key。后台服务请求只需携带 API-Key。
+
+CCS EventFeed 由独立的 `hydro-ccs-api` 插件提供。 [独立 CCS 接入](../../docs/hydro-ccs.md)

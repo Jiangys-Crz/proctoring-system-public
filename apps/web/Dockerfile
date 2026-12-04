@@ -36,7 +36,6 @@ COPY apps/web/package.json apps/web/package.json
 COPY apps/client-web/package.json apps/client-web/package.json
 COPY apps/desktop/package.json apps/desktop/package.json
 COPY packages/shared/package.json packages/shared/package.json
-COPY hydro-plugin/cwnupaa-proctor-auth/package.json hydro-plugin/cwnupaa-proctor-auth/package.json
 
 RUN --mount=type=cache,id=proctor-web-pnpm,target=/pnpm/store,sharing=locked \
     --mount=type=cache,id=proctor-web-prisma,target=/root/.cache/prisma,sharing=locked \
@@ -48,9 +47,6 @@ RUN --mount=type=cache,id=proctor-web-pnpm,target=/pnpm/store,sharing=locked \
 FROM dependencies AS base
 
 COPY packages/shared packages/shared
-# Regression tests and shared helpers import the plugin's language, scoring and
-# CCS modules during type checking, so the whole plugin directory is present.
-COPY hydro-plugin/cwnupaa-proctor-auth hydro-plugin/cwnupaa-proctor-auth
 COPY apps/web apps/web
 COPY deployment/migrations/20261130-update-recording-retention.sql deployment/migrations/20261130-update-recording-retention.sql
 # NovaJudge regression checks share the desktop's request policy.

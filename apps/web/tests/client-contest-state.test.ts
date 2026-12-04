@@ -5,6 +5,7 @@ import { prisma } from '../src/lib/db';
 import { createClientSessionToken } from '../src/lib/client-auth';
 import { serializeContestState } from '../src/lib/client-contest-state';
 import { GET } from '../src/app/api/client/contest/state/route';
+import { GET as listExams } from '../src/app/api/client/exams/route';
 
 const credentials = createClientSessionToken();
 const start = new Date('2026-10-11T10:00:00Z');
@@ -36,6 +37,20 @@ function request(token = credentials.token) {
     headers: { 'x-proctor-session-token': token },
   });
 }
+
+test('exam discovery preserves its array and issues a fresh clock sample after each database read', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: +start });
+  replace(t, prisma.systemSetting, 'findUnique', async () => null);
+  replace(t, prisma.exam, 'findMany', async () => {
+    t.mock.timers.tick(500);
+    return [];
+  });
+  for (const query of ['', '?examCode=1234567890']) {
+    const response = await listExams(new Request('http://localhost/api/client/exams' + query));
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await response.json(), { ok: true, data: [], serverNow: new Date().toISOString() });
+  }
+});
 
 test('contest state exposes the session contract and stable revisions across ordinary heartbeat updates', () => {
   const session = fixture();

@@ -1,6 +1,7 @@
 'use client';
 
 import Link from 'next/link';
+import { DashboardBackLink } from './DashboardBackLink';
 import { useEffect, useRef, useState } from 'react';
 import { FileSearch, LoaderCircle, Play, Square } from 'lucide-react';
 import { api } from './api';
@@ -76,6 +77,7 @@ export function ExamCodeCheckClient({ examId }: { examId: string }) {
 
   return <div className={`exam-workspace-page ${styles.page}`}>
     <main className={styles.layout} aria-label="比赛代码查重">
+      <DashboardBackLink href={'/dashboard/exams/' + encodeURIComponent(examId)}>返回考试详情</DashboardBackLink>
       <div className={styles.content}>
         {error ? <div className={styles.error} role="alert">{error}</div> : null}
         <section className={styles.card}>
@@ -100,7 +102,7 @@ export function ExamCodeCheckClient({ examId }: { examId: string }) {
         <section className={styles.card}>
           <h2>查重结果 <small>{data?.count || 0} 组</small></h2>
           <div className={styles.filters}><label>结果题目<select value={resultProblem} onChange={event => { setResultProblem(event.target.value); setPage(1); }}><option value="">全部题目</option>{data?.problems.map(problem => <option key={problem.id} value={problem.id}>{problem.title}</option>)}</select></label><nav aria-label="重复度筛选">{(Object.keys(levelNames) as CodeCheckLevel[]).map(value => <button key={value} className={level === value ? styles.activeFilter : ''} type="button" onClick={() => { setLevel(value); setPage(1); }}>{levelNames[value]}</button>)}</nav></div>
-          {data?.rows.length ? <div className={styles.tableScroll}><table className={styles.table}><thead><tr><th>题目</th><th>选手 A</th><th>选手 B</th><th>语言</th><th>重复度</th><th>详情</th></tr></thead><tbody>{data.rows.map(row => <tr key={row.id}><td>{row.problemTitle}</td><td><strong>{row.firstName}</strong><small>{row.firstExamNumber}</small></td><td><strong>{row.secondName}</strong><small>{row.secondExamNumber}</small></td><td>{codeCheckLanguageLabel(row.language)}</td><td><span className={`${styles.badge} ${styles[codeCheckSeverity(row.similarity)]}`}>{codeCheckPercent(row.similarity)}%</span><div className={styles.meter}><span className={styles[codeCheckSeverity(row.similarity)]} style={{ width: `${codeCheckPercent(row.similarity)}%` }} /></div></td><td><Link href={`/dashboard/exams/${examId}/code-check/${row.id}`}>查看对比 →</Link></td></tr>)}</tbody></table></div> : <div className={styles.empty}>{!data ? <><LoaderCircle size={18} className="spin" /> 正在加载查重数据…</> : !job ? '尚未开始查重，点击上方按钮生成结果。' : ['queued', 'running'].includes(job.status) ? '正在分析，结果会自动更新。' : '当前筛选下没有可比较的选手配对。请查看提交数量及未分析原因。'}</div>}
+          {data?.rows.length ? <div className={styles.tableScroll}><table className={styles.table}><thead><tr><th>题目</th><th>选手 A</th><th>选手 B</th><th>语言</th><th>重复度</th><th>详情</th></tr></thead><tbody>{data.rows.map(row => <tr key={row.id}><td>{row.problemTitle}</td><td><strong>{row.firstName}</strong><small>{row.firstExamNumber}</small></td><td><strong>{row.secondName}</strong><small>{row.secondExamNumber}</small></td><td>{codeCheckLanguageLabel(row.language)}</td><td><span className={`${styles.badge} ${styles[codeCheckSeverity(row.similarity)]}`}>{codeCheckPercent(row.similarity)}%</span><div className={styles.meter}><span className={styles[codeCheckSeverity(row.similarity)]} style={{ width: `${codeCheckPercent(row.similarity)}%` }} /></div></td><td><Link href={`/dashboard/exams/${encodeURIComponent(examId)}/code-check/${encodeURIComponent(row.id)}?jobId=${encodeURIComponent(row.jobId)}`}>查看对比 →</Link></td></tr>)}</tbody></table></div> : <div className={styles.empty}>{!data ? <><LoaderCircle size={18} className="spin" /> 正在加载查重数据…</> : !job ? '尚未开始查重，点击上方按钮生成结果。' : ['queued', 'running'].includes(job.status) ? '正在分析，结果会自动更新。' : '当前筛选下没有可比较的选手配对。请查看提交数量及未分析原因。'}</div>}
           {data && data.pageCount > 1 ? <div className={styles.pagination}><button type="button" onClick={() => setPage(data.page - 1)} disabled={data.page <= 1}>← 上一页</button><span>{data.page} / {data.pageCount}</span><button type="button" onClick={() => setPage(data.page + 1)} disabled={data.page >= data.pageCount}>下一页 →</button></div> : null}
         </section>
         {data && data.history.length > 0 ? <section className={styles.card}><h2>最近查重</h2><div className={styles.history}>{data.history.map(item => <button type="button" key={item.id} className={job?.id === item.id ? styles.activeHistory : ''} onClick={() => chooseReport(item.id)}>{time(item.createdAt)} · {codeCheckStatusLabels[item.status]}{item.submissionScope === 'accepted' ? ' · AC' : ''}</button>)}</div></section> : null}

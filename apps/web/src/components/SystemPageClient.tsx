@@ -3,7 +3,9 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { ChevronRight, Save } from 'lucide-react';
 import dynamic from 'next/dynamic';
-import { sections, selectSystemSection, useSystemSection, type Section } from './system-settings-sections';
+import { useSearchParams } from 'next/navigation';
+import { DashboardBackLink } from './DashboardBackLink';
+import { sections, selectSystemSection, systemReturnLink, useSystemSection, type Section } from './system-settings-sections';
 import type { ExternalLoginSettings, StorageSettings } from '@/lib/settings';
 import { api } from './api';
 import { LiveApiKeysPanel } from './LiveApiKeysPanel';
@@ -67,6 +69,8 @@ function SettingsForm({ loaded, saving, notice, save, retry, children }: {
 }
 
 export function SystemPageClient() {
+  const params = useSearchParams();
+  const back = systemReturnLink(params?.get('from') ?? null, params?.get('exam') ?? null);
   const active = useSystemSection();
   const current = sections.find(section => section.id === active);
   const external = useEditableSetting<ExternalLoginSettings>('/api/settings/external-login', active === 'external-login');
@@ -75,6 +79,7 @@ export function SystemPageClient() {
   const config = storage.value;
 
   return <div className={`management-page ${styles.page}`}>
+    {back && <DashboardBackLink href={back.href}>{back.label}</DashboardBackLink>}
     <h1 className={styles.title}>系统设置</h1>
     <div className={styles.layout}>
       <nav className={styles.navigation} aria-label="系统设置分类">

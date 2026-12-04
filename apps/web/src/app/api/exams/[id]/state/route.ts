@@ -26,8 +26,8 @@ async function loadState(_request: Request, context: { params: Promise<{ id: str
     } else {
       await markStaleSessionsOffline(id);
     }
-    const { candidates, loginRequests, sessions, alerts, mediaSegments, rooms, cheatingRecords, printJobs, liveFrames } =
-      await loadMonitorData(id, user.id, manageable);
+    const { candidates, loginRequests, sessions, alerts, pendingAlertPeople, mediaSegments, rooms, cheatingRecords, printJobs, liveFrames } =
+      await loadMonitorData(id, user.id, manageable, new URL(_request.url).searchParams.get('alertSummary') === '1');
 
     const [evidence, liveStatus] = await Promise.all([evidenceForAlerts(alerts), monitorLiveStatus(sessions)]);
     const [safeLoginRequests, safeAlerts, safeMediaSegments, safeLiveFrames] = await Promise.all([
@@ -68,6 +68,7 @@ async function loadState(_request: Request, context: { params: Promise<{ id: str
       loginRequests: safeLoginRequests,
       sessions: sessions.map((session) => publicClientSession(session)),
       alerts: safeAlerts,
+      pendingAlertPeople,
       mediaSegments: safeMediaSegments,
       liveFrames: safeLiveFrames,
       ...liveStatus,

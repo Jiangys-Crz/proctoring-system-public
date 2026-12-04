@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createServer } from 'node:http';
+import type { NextApiRequest, NextApiResponse } from 'next';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, readdir, rm, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
@@ -20,6 +22,7 @@ function loader(mocks: Record<string, unknown>) {
       if (name in mocks) return mocks[name];
       if (name.startsWith('@/')) return load(resolve(web, 'src', `${name.slice(2)}.ts`));
       if (name.startsWith('.')) return load(resolve(dirname(file), `${name}.ts`));
+      if (name === '@cwnupaa/proctor-shared/desktop-release') return load(resolve(web, '../../packages/shared/src/desktop-release.ts'));
       if (name === '@cwnupaa/proctor-shared') return load(resolve(web, '../../packages/shared/src/index.ts'));
       return createRequire(file)(name);
     }, module, module.exports);
@@ -78,7 +81,7 @@ function uploadRequest(bytes: Buffer, target = 'windows', channel = 'public', ve
   return new Request(url, { method: 'POST', headers: { 'content-length': String(length) }, body: new Uint8Array(bytes).buffer });
 }
 const publish = (asset: any, overrides = {}) => ({ channel: asset.channel, target: asset.target, version: asset.version, installationMode: 'manual', notes: '更新说明', installerId: asset.id, updateId: asset.id, ...overrides });
-const download = (f: any, filename: string, range?: string) => f.load('app/api/desktop/releases/files/[filename]/route.ts').GET(new Request('http://localhost:4031/file', { headers: range ? { range } : {} }), { params: Promise.resolve({ filename }) });
+const download = (f: any, filename: string, range?: string) => f.load('pages/api/desktop/releases/files/[filename].ts').publishedDesktopDownload(new Request('http://localhost:4031/file', { headers: range ? { range } : {} }), filename);
 
 test('upload and publish reject unauthorized and foreign-origin requests before reading the body', async t => {
   const f = await fixture(t, false);
@@ -220,6 +223,52 @@ test('Mac DMG publication and immutable file downloads handle exact, suffix and 
   for (const filename of ['../.env', asset.id + '.exe', '00000000-0000-4000-8000-000000000000.dmg']) assert.equal((await download(f, filename)).status, 404);
   await truncate(f.lib.artifactPath(asset), 10); assert.equal((await download(f, name)).status, 503);
 });
+test('installed updaters receive the published byte count on GET, HEAD and range requests over HTTP', async t => {
+  const f = await fixture(t);
+  const bytes = executable();
+  const asset = await f.lib.uploadDesktopArtifact(uploadRequest(bytes), 'admin');
+  // Exercise the Pages API adapter through the same Node API resolver used by Next.
+  const { apiResolver } = createRequire(import.meta.url)('next/dist/server/api-utils/node/api-resolver');
+  const handler = f.load('pages/api/desktop/releases/files/[filename].ts').default;
+  const prefix = '/api/desktop/releases/files/';
+  const server = createServer((req, res) => {
+    const filename = req.url?.slice(prefix.length);
+    void apiResolver(req as NextApiRequest, res as NextApiResponse, { filename }, { default: handler, config: { api: { bodyParser: false, responseLimit: false } } }, {}, false);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const url = `http://127.0.0.1:${address.port}${prefix}${asset.id}.exe`;
+  assert.equal((await fetch(url)).status, 404, 'unpublished files stay private');
+  await f.lib.publishDesktopRelease(publish(asset));
+  const head = await fetch(url, { method: 'HEAD', headers: { range: 'bytes=10-20' } });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('content-length'), String(bytes.length));
+  assert.equal((await head.arrayBuffer()).byteLength, 0);
+  const full = await fetch(url, { headers: { 'accept-encoding': 'gzip, br' } });
+  assert.equal(full.status, 200);
+  assert.equal(full.headers.get('content-length'), String(bytes.length));
+  assert.equal(full.headers.get('content-encoding'), null);
+  assert.equal(full.headers.get('transfer-encoding'), null);
+  assert.match(full.headers.get('cache-control') || '', /no-transform/);
+  assert.equal(full.headers.get('accept-ranges'), 'bytes');
+  assert.equal(createHash('sha512').update(Buffer.from(await full.arrayBuffer())).digest('base64'), asset.sha512);
+  const partial = await fetch(url, { headers: { range: 'bytes=10-20', 'if-range': head.headers.get('etag')! } });
+  assert.equal(partial.status, 206);
+  assert.equal(partial.headers.get('content-length'), '11');
+  assert.equal(partial.headers.get('content-range'), `bytes 10-20/${bytes.length}`);
+  assert.deepEqual(Buffer.from(await partial.arrayBuffer()), bytes.subarray(10, 21));
+  const invalid = await fetch(url, { headers: { range: `bytes=${bytes.length}-` } });
+  assert.equal(invalid.status, 416);
+  assert.equal(invalid.headers.get('content-length'), '0');
+  assert.equal(invalid.headers.get('content-range'), `bytes */${bytes.length}`);
+  const stale = await fetch(url, { headers: { range: 'bytes=10-20', 'if-range': '"different-version"' } });
+  assert.equal(stale.status, 200);
+  assert.equal((await stale.arrayBuffer()).byteLength, bytes.length);
+  assert.equal((await fetch(url, { method: 'POST' })).status, 405);
+});
+
 test('published versions reject outdated desktop logins on every network address', async t => {
   const f = await fixture(t);
   assert.equal(await f.lib.isPublishedDesktopVersion('localhost:4031', 'win32 10.0', '0.1.20'), true);

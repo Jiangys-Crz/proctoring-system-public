@@ -28,7 +28,7 @@ import { referenceLinkUrl, referenceNavigationAllowed, referenceRequestAllowed, 
 import { startupFailureDetail, writeStartupDiagnostic } from './startup';
 import { relaunchWindowsAdministrator } from './windows-admin-startup';
 import { novaJudgeClientKey, novaJudgeHeaders, novaJudgeCookie, novaJudgeDownloadAllowed, novaJudgeFileUrl, novaJudgeInlinePdf, novaJudgeNavigationAllowed, novaJudgeRequestAllowed, type NovaJudgeScope } from './novajudge-policy';
-import { NovaJudgeSubmit, type SubmitLogin } from './novajudge-submit';
+import { isSubmitReleaseChannel, NovaJudgeSubmit, type SubmitLogin } from './novajudge-submit';
 import { requestNovaJudgeSubmit } from './novajudge-submit-network';
 import { HYDRO_PROCTOR_HEADER, hydroBrowserClientKey, hydroBrowserCookie, hydroBrowserDownloadAllowed, hydroBrowserFileUrl,
   hydroBrowserHeaders, hydroBrowserInlinePdf, hydroBrowserNavigationAllowed, hydroBrowserRecordId,
@@ -270,7 +270,7 @@ const clientUpdater = new ClientUpdater({
     app.quit();
   },
   changed: (status) => {
-    if (status.releaseChannel !== 'intranet' || status.serverOrigin !== novaJudgeBackendOrigin) {
+    if (!isSubmitReleaseChannel(status.releaseChannel) || status.serverOrigin !== novaJudgeBackendOrigin) {
       void resetNovaJudgeSubmit();
     }
     novaJudgeSubmit.refreshEligibility();

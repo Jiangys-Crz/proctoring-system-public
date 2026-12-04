@@ -36,9 +36,9 @@ function fixture(t, overrides = {}) {
   return { manager, context, login, home, calls, installs, statuses, filename: path.join(home, '.novajudge-submit.json') };
 }
 
-test('only macOS or Windows with an actual matching intranet selection may install or issue', async t => {
+test('only macOS or Windows with a selected matching backend may install or issue', async t => {
   for (const patch of [
-    { releaseChannel: 'public' }, { releaseChannel: 'unified' }, { releaseChannel: undefined },
+    { releaseChannel: 'unknown' }, { releaseChannel: 'unified' }, { releaseChannel: undefined },
     { platform: 'linux' }, { selectedBackendOrigin: 'https://other.test' },
     { backendOrigin: 'https://other.test' }, { scope: { ...scope, origin: 'https://other.test' } },
     { scope: { ...scope, contestId: '3' } }, { proctoringKey: 'q'.repeat(43) },
@@ -46,6 +46,21 @@ test('only macOS or Windows with an actual matching intranet selection may insta
     const h = fixture(t); Object.assign(h.context, patch); await h.manager.connect(h.login);
     assert.equal(h.calls.length, 0, JSON.stringify(patch)); assert.equal(h.installs.length, 0);
     assert.equal(fs.existsSync(h.filename), false); assert.equal(h.manager.status.phase, 'idle');
+  }
+});
+
+test('public and intranet use the selected exam and keep its CLI grant through a version refresh', async t => {
+  for (const channel of ['public', 'intranet']) {
+    const h = fixture(t);
+    h.context.releaseChannel = channel;
+    h.context.selectedBackendOrigin = h.context.backendOrigin = h.login.backendOrigin = 'https://' + channel + '.test';
+    await h.manager.connect(h.login);
+    h.manager.refreshEligibility();
+    assert.equal(h.manager.status.phase, 'ready');
+    assert.deepEqual(h.calls.map(c => [c.method, c.origin]), [['POST', scope.origin]]);
+    assert.equal(JSON.parse(fs.readFileSync(h.filename, 'utf8')).baseUrl, scope.origin);
+    await h.manager.reset();
+    assert.equal(h.calls.at(-1).method, 'DELETE');
   }
 });
 
@@ -136,7 +151,8 @@ test('backend changes abort pending installation and revoke instead of writing a
     started.resolve(); signal.addEventListener('abort', () => { aborted = true; reject(Error('aborted')); });
   }) });
   const pending = h.manager.connect(h.login); await started.promise;
-  h.context.releaseChannel = 'public'; h.manager.refreshEligibility(); await pending;
+  h.context.releaseChannel = 'public'; h.context.selectedBackendOrigin = 'https://other.test';
+  h.manager.refreshEligibility(); await pending;
   assert.equal(aborted, true); assert.equal(h.manager.status.phase, 'idle'); assert.equal(fs.existsSync(h.filename), false);
   assert.deepEqual(h.calls.map(c => c.method), ['POST', 'DELETE']);
 });
@@ -206,7 +222,7 @@ test('Windows manager installs the bundled client offline in a Chinese path, kee
   assert.equal(help.status, 0, help.stderr); assert.match(help.stdout, /native Windows client/);
   const configFile = path.join(home, '.novajudge-submit.json');
   assert.equal(JSON.parse(fs.readFileSync(configFile, 'utf8')).loginSource, 'PROCTORING');
-  h.context.releaseChannel = 'public';
+  h.context.selectedBackendOrigin = 'https://other.test';
   h.manager.refreshEligibility(); await h.manager.shutdown();
   assert.equal(fs.existsSync(configFile), false);
   assert.deepEqual(h.calls.map(call => call.method), ['POST', 'DELETE']);
@@ -287,7 +303,7 @@ test('Windows bundled commands submit and print with -y after a real HTTP monito
       } else assert.match(result.stdout, /Submitted #21 A cpp/);
     }
     const version = await run('submit', ['version']);
-    assert.equal(version.status, 0, version.stderr); assert.match(version.stdout, /2026\.11\.05\.2/);
+    assert.equal(version.status, 0, version.stderr); assert.match(version.stdout, /2026\.12\.04\.1/);
     const help = await run('printfile', ['--help']);
     assert.equal(help.status, 0, help.stderr); assert.match(help.stdout, /NovaJudge printfile/); assert.match(help.stdout, /-y, --yes/);
     assert.deepEqual(calls.map(call => [call.method, call.url]), [

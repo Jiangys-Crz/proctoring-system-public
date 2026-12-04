@@ -1,12 +1,15 @@
 'use client';
 
 import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { ArrowDown, ArrowLeft, ArrowUp, Clipboard, ExternalLink, LoaderCircle, LockOpen, Maximize, Monitor, Play, Radio, RefreshCw, RotateCcw, Square, Unlink } from 'lucide-react';
+import { ArrowDown, ArrowUp, Clipboard, ExternalLink, LoaderCircle, LockOpen, Maximize, Monitor, Play, Radio, RefreshCw, RotateCcw, Square, Unlink } from 'lucide-react';
 import { contestDisplayChartScenes, contestDisplayScenes, contestDisplayTransitions, isContestDisplayChartScene, type ContestDisplayPresentationAssets, type ContestDisplayResponse, type ContestDisplaySavedPlan, type ContestDisplayScene, type ContestDisplaySceneProperties, type ContestDisplaySettings, type ContestDisplayStepOptions, type ContestDisplayTransition } from '@/lib/contest-display-contract';
 import { api } from './api';
 import { startVisiblePolling } from './monitor-polling';
 import { readContestAdminSnapshot } from './contest-admin-snapshot';
+import { DashboardBackLink } from './DashboardBackLink';
+import { liveManagementHref } from './contest-live-navigation';
 import styles from './ContestDisplayAdmin.module.css';
 
 const sourceLabels = { local: '本机 XCPC', hydro: 'HydroOJ 浏览器', nova: 'NovaJudge' };
@@ -346,6 +349,7 @@ function HistorySettings({ options, stored, disabled, save }: {
 }
 
 export function ContestDisplayAdmin({ examId, examName, historyOptions = [] }: { examId: string; examName: string; historyOptions?: HistoryOption[] }) {
+  const query = useSearchParams()?.get('q') || '';
   const examKey = encodeURIComponent(examId);
   const endpoint = `/api/exams/${examKey}/contest-display`;
   const previewPath = `/contest-display/${examKey}`;
@@ -470,9 +474,9 @@ export function ContestDisplayAdmin({ examId, examName, historyOptions = [] }: {
 
   return <div className={`grid management-page ${styles.page}`}>
     <header className={styles.header}>
-      <div><Link className={styles.back} href="/dashboard/live/displays"><ArrowLeft size={16} aria-hidden="true" />返回考试列表</Link><h1>{examName} · XCPC 大屏</h1></div>
+      <div><DashboardBackLink href={liveManagementHref('displays', { query })}>返回 XCPC 大屏列表</DashboardBackLink><h1>{examName} · XCPC 大屏</h1></div>
       <div className={styles.actions}>
-        <Link className="button secondary" href={`/dashboard/live/contests/${examKey}?tab=settings#team-name-template`}>设置名称模板</Link>
+        <Link className="button secondary" href={`${liveManagementHref('contests', { examId, query, tab: 'settings', fromDisplay: true })}#team-name-template`}>设置名称模板</Link>
         {freezeReady && <a className="button secondary" href={previewPath} target="_blank" rel="noreferrer"><ExternalLink size={16} aria-hidden="true" />打开 XCPC 大屏预览</a>}
         {freezeReady && <button type="button" className="button secondary" disabled={busy} onClick={() => {
           if (window.confirm('解绑本场 XCPC 大屏？XCPC 大屏将停止播放，已发放的客户端地址将失效，场景和演示计划会保留。')) {

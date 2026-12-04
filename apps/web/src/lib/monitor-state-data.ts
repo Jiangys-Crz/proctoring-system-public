@@ -2,6 +2,7 @@ import { prisma } from './db';
 import { PUBLIC_USER_SELECT } from './public-dto';
 import { settleReads } from './request-admission';
 import { candidateRoomScope } from './permissions';
+import { countMonitorAlertPeople } from './monitor-alert-people';
 
 type MonitorExam = Awaited<ReturnType<typeof readMonitorExam>>;
 type MonitorData = Awaited<ReturnType<typeof readMonitorData>>;
@@ -45,25 +46,25 @@ function readMonitorExam(examId: string) {
 
 // Keep room predicates on every query: these are fresh reads, never a cached
 // authorization snapshot. Printing still loads the full body via /document.
-export function loadMonitorData(examId: string, userId: string, manageable: boolean) {
+export function loadMonitorData(examId: string, userId: string, manageable: boolean, alertSummary = false) {
   // Every manager is authorized for the whole exam before reaching this read.
   // Proctor room assignments can be partially revoked while an older request
   // is pending, so even the same proctor must get a new scoped database read.
-  if (!manageable) return readMonitorData(examId, userId, false);
-  return shareRead(dataReads, examId, () => readMonitorData(examId, userId, true));
+  if (!manageable) return readMonitorData(examId, userId, false, alertSummary);
+  return shareRead(dataReads, JSON.stringify([examId, alertSummary]), () => readMonitorData(examId, userId, true, alertSummary));
 }
 
-async function readMonitorData(examId: string, userId: string, manageable: boolean) {
+async function readMonitorData(examId: string, userId: string, manageable: boolean, alertSummary: boolean) {
   const candidateScope = manageable ? { examId } : candidateRoomScope(examId, userId);
 
-  const [candidates, loginRequests, sessions, alerts, mediaSegments, rooms, cheatingRecords, printJobs] = await settleReads([
+  const [candidates, loginRequests, sessions, alerts, mediaSegments, rooms, cheatingRecords, printJobs, pendingAlertPeople] = await settleReads([
     prisma.candidate.findMany({ where: candidateScope, orderBy: [{ seatNo: 'asc' }, { examNumber: 'asc' }], omit: { password: true } }),
     prisma.loginRequest.findMany({
       where: { examId, status: 'REQUESTING', candidate: candidateScope },
       orderBy: { createdAt: 'asc' }
     }),
     prisma.clientSession.findMany({ where: { examId, candidate: candidateScope }, orderBy: { updatedAt: 'desc' }, omit: { desktopTokenHash: true, miniProgramTokenHash: true, monitoringAlertState: true } }),
-    prisma.alert.findMany({
+    alertSummary ? Promise.resolve([]) : prisma.alert.findMany({
       where: { examId, candidate: candidateScope },
       // MySQL sorts NULL first, so old unresolved incidents remain actionable.
       orderBy: [{ acknowledgedAt: 'asc' }, { createdAt: 'desc' }],
@@ -94,7 +95,8 @@ async function readMonitorData(examId: string, userId: string, manageable: boole
       },
       orderBy: { createdAt: 'desc' }
     }),
-    prisma.printJob.findMany({ where: { examId, candidate: candidateScope }, orderBy: { createdAt: 'desc' }, omit: { content: true } })
+    prisma.printJob.findMany({ where: { examId, candidate: candidateScope }, orderBy: { createdAt: 'desc' }, omit: { content: true } }),
+    alertSummary ? countMonitorAlertPeople({ examId, userId, manageable }) : Promise.resolve(undefined),
   ]);
   // These relations all reference the same scoped roster. Reuse its rows
   // instead of fetching a candidate's full team profile for each collection.
@@ -136,7 +138,7 @@ async function readMonitorData(examId: string, userId: string, manageable: boole
       })
     : [];
 
-  return { candidates, loginRequests: withCandidates(loginRequests), sessions, alerts: withCandidates(alerts), mediaSegments,
+  return { candidates, loginRequests: withCandidates(loginRequests), sessions, alerts: withCandidates(alerts), pendingAlertPeople, mediaSegments,
     rooms: rooms.map(room => ({ ...room, candidates: withCandidates(room.candidates) })),
     cheatingRecords: withCandidates(cheatingRecords), printJobs, liveFrames };
 }

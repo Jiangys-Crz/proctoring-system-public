@@ -119,6 +119,9 @@
   box-shadow: var(--nova-shadow);
 }
 .exam-portal .nova-contest-heading { margin-bottom: 24px; padding: 24px; }
+.exam-portal .contest-parent-link { display: inline-flex; align-items: center; gap: 6px; margin: 0 0 12px; padding: 3px 0; border: 0; background: transparent; color: var(--nova-blue-hover); font: inherit; font-size: 14px; cursor: pointer; }
+.exam-portal .contest-parent-link:hover { text-decoration: underline; }
+.exam-portal .contest-parent-link:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
 .exam-portal .nova-contest-heading-top { display: flex; justify-content: space-between; align-items: start; gap: 24px; }
 .exam-portal .nova-contest-heading h1 { margin: 0 0 8px; color: var(--nova-text); font-size: 30px; line-height: 1.25; overflow-wrap: anywhere; }
 .exam-portal .nova-contest-heading-meta { display: flex; flex-wrap: wrap; gap: 16px; color: var(--nova-muted); font-size: 14px; }

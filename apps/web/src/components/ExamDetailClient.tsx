@@ -9,6 +9,8 @@ import { ExamBrowserPolicyPanel } from './ExamBrowserPolicyPanel';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
 import Link from 'next/link';
+import { DashboardBackLink } from './DashboardBackLink';
+import { examWorkspaceParent } from './exam-workspace-parent';
 import styles from './ExamWorkspaceNavigation.module.css';
 import navStyles from './ProctorNavigation.module.css';
 import { ExamSectionMenu } from './ExamSectionMenu';
@@ -24,7 +26,7 @@ import { MarkdownContent } from './MarkdownComposer';
 import { ExamScreenControlPanel } from './ExamScreenControlPanel';
 import { ExternalBoardSettings } from './ExternalBoardSettings';
 import { VoiceCallPanel } from './VoiceCallPanel';
-import { MonitorAlertPanel, type MonitorAlert } from './MonitorAlertPanel';
+import { MonitorAlertPanel } from './MonitorAlertPanel';
 import { candidateCredentialHeaders, type parseCandidateCsv } from '@/lib/candidate-import';
 import { participationOptions, normalizeParticipationGroup, participationGroupLabel, isXcpcLeaderboard } from '@cwnupaa/proctor-shared/leaderboard';
 import { candidateImportTemplateRows, readCandidateImportFile } from '@/lib/candidate-import-file';
@@ -34,7 +36,6 @@ import { monitorCandidates, monitorCandidatePage, type MonitorSearchField } from
 import { normalizeContestFormat } from '@/lib/contest-format';
 import { TeamSubmissionViewSetting } from './TeamSubmissionViewSetting';
 import { createMonitorPoller } from './monitor-polling';
-import { groupMonitorAlerts } from './monitor-alerts';
 import { resolveRoomCandidateInput, type RoomCandidateInputType } from '@/lib/room-candidate-input';
 
 type Role = 'ADMIN' | 'SUPER_ADMIN';
@@ -117,6 +118,7 @@ interface Candidate {
 
 interface LoginRequest {
   id: string;
+  lateAdmission: boolean;
   status: 'REQUESTING' | 'APPROVED' | 'REJECTED';
   memberStudentId: string | null;
   memberName: string | null;
@@ -206,7 +208,7 @@ interface ExamState {
   candidates: Candidate[];
   loginRequests: LoginRequest[];
   sessions: Session[];
-  alerts: MonitorAlert[];
+  pendingAlertPeople: number;
   mediaSegments: MediaSegment[];
   liveFrames: LiveFrame[];
   liveReadySessionIds?: string[];
@@ -552,7 +554,6 @@ function VideoNavigation({ options }: { options: MonitorMenuOptions }) {
     {open && <div id="video-proctor-menu" className={navStyles.videoPanel} onClick={event => {
       if (event.target instanceof Element && event.target.closest('a[href]')) dismiss();
     }}>
-      <Link className={styles.back} href={options.canManage ? options.base : '/dashboard/exams'}><ArrowLeft size={15} />{options.canManage ? '考试详情' : '考试列表'}</Link>
       <ExamSectionMenu compact label="监考详情导航" groups={examMonitorGroups({
         ...options,
         onAlerts: options.onAlerts && (() => { dismiss(); options.onAlerts?.(); }),
@@ -613,8 +614,8 @@ export function ExamDetailClient({
   const [roomImportRows, setRoomImportRows] = useState<ReturnType<typeof parseRoomRows>>([]);
   const [roomImportError, setRoomImportError] = useState('');
   const editor = canManage && tab === 'settings' && (settingsTab === 'candidates' || settingsTab === 'rooms')
-    ? searchParams.get('editor') : null;
-  const recordId = searchParams.get('id') || '';
+    ? searchParams?.get('editor') ?? null : null;
+  const recordId = searchParams?.get('id') || '';
   const isEditing = editor === 'edit';
   const showEditor = editor === 'new' || isEditing || (settingsTab === 'rooms' && editor === 'import');
   const editorKey = showEditor ? JSON.stringify([examId, settingsTab, editor, recordId]) : '';
@@ -686,7 +687,7 @@ export function ExamDetailClient({
 
   async function readState(signal: AbortSignal) {
     try {
-      const data = await api<ExamState>(`/api/exams/${examId}/state`, { signal });
+      const data = await api<ExamState>(`/api/exams/${examId}/state?alertSummary=1`, { signal });
       if (canManage && tab === 'settings' && settingsTab === 'candidates') {
         data.candidates = await api<Candidate[]>(`/api/exams/${examId}/candidates`, { signal });
       }
@@ -954,8 +955,15 @@ export function ExamDetailClient({
     }
   }, [tab, monitorPage, selectedCandidateId]);
 
-  const unreadAlerts = useMemo(() => state?.alerts.filter((alert) => !alert.acknowledgedAt) || [], [state]);
-  const unreadAlertGroups = useMemo(() => groupMonitorAlerts(unreadAlerts), [unreadAlerts]);
+  const requestedMonitorCandidate = tab === 'monitor' ? searchParams?.get('candidateId') : null;
+  const locatedCandidate = useRef('');
+  useEffect(() => {
+    if (!requestedMonitorCandidate) { locatedCandidate.current = ''; return; }
+    if (locatedCandidate.current === requestedMonitorCandidate || !state?.candidates.some(item => item.id === requestedMonitorCandidate)) return;
+    locatedCandidate.current = requestedMonitorCandidate;
+    focusMonitorCandidate(requestedMonitorCandidate);
+  }, [requestedMonitorCandidate, state?.candidates]);
+
   const activeCheatingByCandidate = useMemo(() => {
     const map = new Map<string, CheatingRecord>();
     state?.cheatingRecords.forEach((record) => {
@@ -1118,26 +1126,34 @@ export function ExamDetailClient({
     }
   }
 
-  async function review(id: string, approved: boolean) {
-    const reason = approved ? '' : window.prompt('请输入拒绝原因') || '';
-    if (!approved && !reason) return;
+  async function review({ id, lateAdmission }: LoginRequest, approved: boolean) {
+    let reason: string | undefined;
+    if (!approved && !lateAdmission) {
+      reason = window.prompt('请输入拒绝原因')?.trim();
+      if (!reason) return;
+    }
     await runBusy(`review-${id}`, async () => {
-      await api(`/api/login-requests/${id}/review`, {
-        method: 'POST',
-        body: JSON.stringify({ approved, reason })
-      });
-      await load();
-      setLoginHistoryRefresh(value => value + 1);
-      setActiveLoginRequestId('');
-      setSelectedLoginRequestIds((ids) => ids.filter((item) => item !== id));
+      try {
+        await api(`/api/login-requests/${id}/review`, {
+          method: 'POST',
+          body: JSON.stringify({ approved, reason })
+        });
+        setActiveLoginRequestId('');
+        setSelectedLoginRequestIds((ids) => ids.filter((item) => item !== id));
+      } finally {
+        await load();
+        setLoginHistoryRefresh(value => value + 1);
+      }
     });
   }
 
   async function batchApprove() {
     if (!selectedLoginRequests.length) return;
-    if (!window.confirm(`确认批量通过 ${selectedLoginRequests.length} 条登录请求？`)) return;
+    const lateCount = selectedLoginRequests.filter(request => request.lateAdmission).length;
+    const notice = lateCount ? `其中 ${lateCount} 条是迟到登录申请，允许后考生可以重新登录。` : '';
+    if (!window.confirm(`确认批量通过 ${selectedLoginRequests.length} 条登录请求？${notice}`)) return;
     await runBusy('batchApprove', async () => {
-      await Promise.all(
+      const results = await Promise.allSettled(
         selectedLoginRequests.map((item) =>
           api(`/api/login-requests/${item.id}/review`, {
             method: 'POST',
@@ -1147,7 +1163,10 @@ export function ExamDetailClient({
       );
       await load();
       setLoginHistoryRefresh(value => value + 1);
-      setSelectedLoginRequestIds([]);
+      const failedIds = selectedLoginRequests.filter((_, index) => results[index].status === 'rejected').map(item => item.id);
+      setSelectedLoginRequestIds(failedIds);
+      const failure = results.find(result => result.status === 'rejected');
+      if (failure) throw failure.reason;
     });
   }
 
@@ -1184,23 +1203,6 @@ export function ExamDetailClient({
   async function retryOj(sessionId: string) {
     await api(`/api/sessions/${sessionId}/oj-retry`, { method: 'POST' });
     await load();
-  }
-
-  async function ackAlerts(alertIds: string[]) {
-    if (!alertIds.length) return;
-    await runBusy(`ackAlert-${alertIds[0]}`, async () => {
-      try {
-        // Only the explicitly reviewed snapshot is acknowledged. New alerts
-        // arriving during this operation must stay pending.
-        for (const alertId of alertIds) {
-          const updated = await api<MonitorAlert>(`/api/alerts/${alertId}/ack`, { method: 'POST' });
-          setState((current) => current ? {
-            ...current,
-            alerts: current.alerts.map((alert) => alert.id === alertId ? { ...alert, acknowledgedAt: updated.acknowledgedAt } : alert)
-          } : current);
-        }
-      } finally { await load(); }
-    });
   }
 
   async function sendWarning(candidate: Candidate, sessionId?: string) {
@@ -1578,9 +1580,15 @@ export function ExamDetailClient({
     }
   }
 
+  const from = searchParams?.get('from') ?? null;
+  const parent = examWorkspaceParent(examId, tab === 'settings' ? 'settings-child' : tab === 'status' ? 'status' : 'monitor', canManage, from);
+  const back = <DashboardBackLink href={parent.href}>{parent.label}</DashboardBackLink>;
+  const rosterBack = <button className={styles.back} type="button" onClick={closeEditor} disabled={Boolean(busyAction)}><ArrowLeft size={16} aria-hidden="true" />返回{settingsTab === 'candidates' ? '考生' : '考室'}列表</button>;
+
   if (!state) {
     return (
       <div className="card">
+        {showEditor ? rosterBack : back}
         <div className="muted">正在加载考试信息</div>
         {error ? <div style={{ color: 'var(--danger)' }}>{error}</div> : null}
       </div>
@@ -1595,12 +1603,12 @@ export function ExamDetailClient({
   const teamRosterImport = state.exam.contestType === 'TEAM';
   const [[candidateAccountLabel], [candidatePasswordLabel]] = candidateCredentialHeaders(state.exam.platform);
   const monitorOptions: MonitorMenuOptions = {
-    base: examPath, canManage, current: tab, loginCount: pendingLoginRequestCount,
+    base: examPath, canManage, current: tab, fromExamList: from === 'exam-list', loginCount: pendingLoginRequestCount,
     printCount: state.printJobs.filter(job => job.status === 'PENDING').length,
-    alertCount: unreadAlertGroups.length, alertsOpen: notificationsOpen, onAlerts: () => setNotificationsOpen(true),
+    alertCount: state.pendingAlertPeople, alertsOpen: notificationsOpen, onAlerts: () => setNotificationsOpen(true),
   };
   const alertButton = <button type="button" className={`button ${notificationsOpen ? '' : 'secondary'}`} aria-expanded={notificationsOpen} aria-controls="exam-monitor-alerts" onClick={() => setNotificationsOpen(open => !open)}>
-    异常提醒{unreadAlertGroups.length ? <span className="nav-badge monitor-alert-count">{unreadAlertGroups.length}</span> : null}
+    异常提醒{state.pendingAlertPeople ? <span className="nav-badge monitor-alert-count">{state.pendingAlertPeople}</span> : null}
   </button>;
   return (
     <div className={tab === 'monitor' ? 'grid monitor-page' : 'grid'}>
@@ -1622,6 +1630,7 @@ export function ExamDetailClient({
       ) : null}
       <div className="topbar exam-detail-topbar">
         <div>
+          {tab !== 'monitor' && !showEditor && back}
           <h1>{state.exam.name}</h1>
           <div className="muted exam-detail-meta">
                   赛制：{state.exam.contestRule === 'ACM' ? 'XCPC' : state.exam.contestRule} / 题目：{state.exam.problems?.length || 0} 道
@@ -1713,14 +1722,14 @@ export function ExamDetailClient({
                   />
                   全选
                 </label>
-                <button className="button secondary request-batch-button" onClick={() => void batchApprove()} disabled={!selectedLoginRequests.length || busyAction === 'batchApprove'}>
+                <button className="button secondary request-batch-button" onClick={() => void batchApprove()} disabled={!selectedLoginRequests.length || Boolean(busyAction)}>
                   <Check size={18} />
                   {busyAction === 'batchApprove' ? '处理中' : `批量通过 ${selectedLoginRequests.length || ''}`}
                 </button>
               </div>
             </div>
             {filteredLoginRequests.map((request) => (
-              <div key={request.id} className="request-row">
+              <div key={request.id} className={`request-row${request.lateAdmission ? ' request-row-late' : ''}`}>
                 <label className="request-row-check" title="选择此请求">
                   <input
                     type="checkbox"
@@ -1733,15 +1742,23 @@ export function ExamDetailClient({
                   />
                 </label>
                 <div className="request-row-main">
-                  <strong>{displayName(request.candidate)}同学请求登录</strong>
+                  <strong>{displayName(request.candidate)}{request.candidate.teamName && request.memberName ? ` · ${request.memberName}` : ''}{request.lateAdmission ? '申请迟到登录' : '同学请求登录'}</strong>
                   <span>
                     考号：{request.candidate.examNumber}
                     {selectedRoomId === '__all' ? ` / 考室：${roomNamesByCandidateId.get(request.candidate.id)?.join('、') || '未分配'}` : ''}
                   </span>
+                  {request.lateAdmission ? <span>已过最晚开考时间，允许后考生可重新登录。</span> : null}
                 </div>
-                <button className="button request-handle-button" onClick={() => setActiveLoginRequestId(request.id)}>
+                {request.lateAdmission ? <div className="request-review-actions" aria-busy={busyAction === `review-${request.id}`}>
+                  <button type="button" className="button" disabled={Boolean(busyAction)} onClick={() => void review(request, true)}>
+                    <Check size={16} aria-hidden="true" />继续考试
+                  </button>
+                  <button type="button" className="button danger" disabled={Boolean(busyAction)} onClick={() => void review(request, false)}>
+                    <X size={16} aria-hidden="true" />拒绝
+                  </button>
+                </div> : <button className="button request-handle-button" onClick={() => setActiveLoginRequestId(request.id)}>
                   处理
-                </button>
+                </button>}
               </div>
             ))}
             {!filteredLoginRequests.length ? <div className="muted">当前筛选下暂无待审核请求</div> : null}
@@ -1823,11 +1840,11 @@ export function ExamDetailClient({
                   )}
                 </div>
                 <div className="modal-actions">
-                  <button className="button" onClick={() => void review(activeLoginRequest.id, true)} disabled={busyAction === `review-${activeLoginRequest.id}`}>
+                  <button className="button" onClick={() => void review(activeLoginRequest, true)} disabled={Boolean(busyAction)}>
                     <Check size={18} />
                     {busyAction === `review-${activeLoginRequest.id}` ? '处理中' : '通过登录'}
                   </button>
-                  <button className="button danger" onClick={() => void review(activeLoginRequest.id, false)} disabled={busyAction === `review-${activeLoginRequest.id}`}>
+                  <button className="button danger" onClick={() => void review(activeLoginRequest, false)} disabled={Boolean(busyAction)}>
                     <X size={18} />
                     拒绝登录
                   </button>
@@ -1864,7 +1881,6 @@ export function ExamDetailClient({
         </section> : null}
           </main>
           <aside className={`${navStyles.sidebar} ${styles.monitorNav}`}>
-            <Link href={canManage ? examPath : '/dashboard/exams'} className={styles.back}><ArrowLeft size={15} />{canManage ? '考试详情' : '考试列表'}</Link>
             <ExamSectionMenu label="监考详情导航" groups={examMonitorGroups(monitorOptions)} />
           </aside>
         </div>
@@ -1878,6 +1894,7 @@ export function ExamDetailClient({
               <span>{new Date(state.exam.startAt).toLocaleString()} - {new Date(state.exam.endAt).toLocaleString()}</span>
             </div>
             <div className="monitor-head-actions">
+              {back}
               <VideoNavigation options={monitorOptions} />
               {alertButton}
               <div className="monitor-search" role="search" aria-label="搜索监考考生">
@@ -2081,18 +2098,16 @@ export function ExamDetailClient({
       ) : null}
 
       {notificationsOpen && !pendingLock && !usbHandling ? <MonitorAlertPanel
-        sidebar={tab === 'monitor'} alerts={state.alerts} pendingGroups={unreadAlertGroups}
-        examName={state.exam.name} busy={Boolean(busyAction)} error={error}
-        acknowledge={ackAlerts} focusCandidate={focusMonitorCandidate} onClose={() => setNotificationsOpen(false)}
+        key={examId} sidebar={tab === 'monitor'} examId={examId}
+        examName={state.exam.name} onAcknowledged={load} focusCandidate={focusMonitorCandidate} onClose={() => setNotificationsOpen(false)}
       /> : null}
 
       {tab === 'settings' && canManage ? (
         <div className={showEditor ? styles.editorPage : styles.settingsLayout}>
           {showEditor ? <header className={styles.editorHeader}>
-            <button className={styles.back} type="button" onClick={closeEditor} disabled={Boolean(busyAction)}><ArrowLeft size={16} />返回{settingsTab === 'candidates' ? '考生' : '考室'}列表</button>
+            {rosterBack}
             <div><p>{state.exam.name}</p><h1 id="roster-title" ref={editorHeading} tabIndex={-1}>{editorTitle}</h1></div>
           </header> : <aside className={navStyles.sidebar}>
-            <Link href={examPath} className={styles.back}><ArrowLeft size={15} />考试详情</Link>
             <ExamSectionMenu label="考试管理导航" groups={examSettingsGroups({ base: examPath, current: settingsTab, browser: browserRoster })} />
           </aside>}
           {editorMissing && <p className={styles.editorBody} role="alert">记录已移除或无权查看。</p>}
@@ -2201,7 +2216,7 @@ export function ExamDetailClient({
               <div className="settings-checks">
                 {!isBrowserExam(examForm.platform) ? <TeamSubmissionViewSetting contestType={examForm.contestType} teamAccountMode={examForm.teamAccountMode} enabled={examForm.allowTeamSubmissionView} onChange={enabled => updateExamForm({ ...examForm, allowTeamSubmissionView: enabled })} helpClassName="muted" /> : null}
                 <label><span>保存完整考试录像 <input type="checkbox" role="switch" className="settings-switch" checked={examForm.saveFullRecording ?? false} onChange={(event) => updateExamForm({ ...examForm, saveFullRecording: event.target.checked })} /></span></label>
-                <label><span>保存异常前后各 30 秒录像 <input type="checkbox" role="switch" className="settings-switch" checked={examForm.saveIncidentRecording ?? false} onChange={(event) => updateExamForm({ ...examForm, saveIncidentRecording: event.target.checked })} /></span></label>
+                <label><span>保存异常前后各 10 秒录像 <input type="checkbox" role="switch" className="settings-switch" checked={examForm.saveIncidentRecording ?? false} onChange={(event) => updateExamForm({ ...examForm, saveIncidentRecording: event.target.checked })} /></span></label>
                 {!isBrowserExam(examForm.platform) ? <><label><span>展示通过测试点数目 <input type="checkbox" role="switch" className="settings-switch" checked={examForm.contestRule === 'KS' || examForm.showTestCaseCount} disabled={examForm.contestRule === 'KS'} onChange={(event) => updateExamForm({ ...examForm, showTestCaseCount: event.target.checked })} />{examForm.contestRule === 'KS' ? '（KS 固定开启）' : ''}</span></label>
                 <label><span>展示客观题成绩 <input type="checkbox" role="switch" className="settings-switch" checked={examForm.contestRule !== 'KS' && examForm.showObjectiveScore} disabled={examForm.contestRule === 'KS'} onChange={(event) => updateExamForm({ ...examForm, showObjectiveScore: event.target.checked })} />{examForm.contestRule === 'KS' ? '（KS 不显示得分）' : ''}</span></label>
                 <label><span>打印方式 <select value={examForm.printMode} onChange={(event) => updateExamForm({ ...examForm, printMode: event.target.value as Exam['printMode'], allowPrint: event.target.value !== 'DISABLED' })}><option value="DISABLED">不允许打印</option><option value="VIRTUAL">虚拟打印</option><option value="PHYSICAL">真实打印</option></select></span></label>

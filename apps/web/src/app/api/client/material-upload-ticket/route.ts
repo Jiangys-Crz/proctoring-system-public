@@ -5,7 +5,7 @@ import { prisma } from '@/lib/db';
 import { isPublicTestExam } from '@/lib/public-test';
 import { verifyCandidateIdentity } from '@/lib/candidate-verify';
 import { readCredentialTicket } from '@/lib/credential-login';
-import { candidateLoginError } from '@/lib/contest-rules';
+import { requireLoginAdmission } from '@/lib/late-admission';
 import { LoginFlowError, requireRoomLoginMethod } from '@/lib/room-login-policy';
 import { hashUploadTicket, consumeRateLimit, UploadSecurityError } from '@/lib/upload-security';
 import { fail, ok, options, parseBody, RequestParseError, toErrorMessage } from '@/lib/http';
@@ -48,11 +48,10 @@ async function handlePost(request: Request) {
     ]);
     if (await isPublicTestExam(examId)) return fail('环境测试无需上传身份材料', 403);
     if (!candidate || candidate.examId !== examId || !exam || candidate.status === 'FINISHED') throw new LoginFlowError('当前考生不能登录此考试', 403);
-    const timingError = candidateLoginError(exam, candidate.startedAt, new Date(), false, candidate.lateStartAllowedAt);
-    if (timingError) throw new LoginFlowError(timingError, 403);
     if (!pair || pair.purpose !== 'INITIAL' || pair.claimedAt || pair.expiresAt <= new Date() || !pair.screenOk) throw new LoginFlowError('电脑配对已失效，请重新扫码', 403);
     requireRoomLoginMethod(room, input.credentialTicket ? 'CREDENTIALS' : 'SECOND_CAMERA_QR');
     if (!room?.requireSecondCamera) throw new LoginFlowError('该考室无需第二机位材料', 409);
+    await requireLoginAdmission(exam, candidate, { memberStudentId, memberName });
     const token = randomBytes(32).toString('base64url');
     const expiresAt = new Date(Math.min(pair.expiresAt.getTime(), Date.now() + 10 * 60_000));
     await prisma.$transaction(async tx => {

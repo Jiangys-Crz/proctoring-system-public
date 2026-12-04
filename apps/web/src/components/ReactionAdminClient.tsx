@@ -1,6 +1,7 @@
 'use client';
 
-import Link from 'next/link';
+import { DashboardBackLink } from './DashboardBackLink';
+import { examWorkspaceParent } from './exam-workspace-parent';
 import { useEffect, useRef, useState } from 'react';
 import { Download, Film, LoaderCircle, RefreshCw, Save, X } from 'lucide-react';
 import { api } from './api';
@@ -40,7 +41,7 @@ const reasonNames: Record<string, string> = {
   REACTION_DISABLED: 'Reaction 已关闭，当前录像已取消'
 };
 const ccsErrorNames: Record<string, string> = {
-  CCS_HTTP_401: 'NovaJudge CCS 登录失败（401）：请检查服务端全局管理员账号、密码和单考试覆盖配置。不是比赛尚未开始；参见上方“CCS 授权在哪里填写”。',
+  CCS_HTTP_401: 'NovaJudge CCS 登录失败（401）。请核对系统设置中此站点的全局超级管理员账号和密码。使用环境变量时，检查本场考试对应的配置。',
   CCS_HTTP_403: 'NovaJudge CCS 拒绝访问（403）：请检查账号权限及代理访问规则。',
   CCS_HTTP_404: 'NovaJudge CCS 地址或比赛不存在（404）：请核对平台地址和 NovaJudge 比赛 ID。'
 };
@@ -50,7 +51,8 @@ const megabytes = (value: number) => `${(value / 1024 ** 2).toFixed(1)} MiB`;
 type VideoKind = 'camera' | 'desktop' | 'reaction';
 const kindNames: Record<VideoKind, string> = { camera: 'Camera', desktop: 'Desktop', reaction: 'Reaction' };
 
-export function ReactionAdminClient({ examId }: { examId: string }) {
+export function ReactionAdminClient({ examId, from }: { examId: string; from?: string }) {
+  const parent = examWorkspaceParent(examId, 'results', true, from);
   const [data, setData] = useState<ReactionAdminView | null>(null);
   const [draft, setDraft] = useState(defaults);
   const [error, setError] = useState('');
@@ -159,6 +161,7 @@ export function ReactionAdminClient({ examId }: { examId: string }) {
 
   return <div className="exam-workspace-page">
     <main className={styles.content} aria-label="Reaction 录像">
+      <DashboardBackLink href={parent.href}>{parent.label}</DashboardBackLink>
       {error ? <div className="exam-editor-error" role="alert">{error}</div> : null}
       {message ? <div className={styles.message} role="status">{message}</div> : null}
       <section className="card grid">
@@ -180,8 +183,8 @@ export function ReactionAdminClient({ examId }: { examId: string }) {
           </fieldset>
         </form>
         {data?.exam.platform === 'NOVAJUDGE' ? <>
-          {!data.config.credentialsConfigured ? <p className={styles.warning}>CCS 服务端授权尚未配置，或平台地址不匹配。请展开下方“CCS 授权在哪里填写”，由部署管理员完成配置。</p> : null}
-          <ReactionCcsSetupHelp />
+          {!data.config.credentialsConfigured ? <p className={styles.warning}>未找到适用于本场考试的 CCS 凭据。请在「系统设置 → NovaJudge Event Feed 凭据」中核对站点地址和授权账号。</p> : null}
+          <ReactionCcsSetupHelp examId={examId} />
         </> : data?.exam.platform === 'HYDRO_BROWSER' ? <>
           {!data.config.credentialsConfigured ? <p className={styles.warning}>请在本场考试的「HydroOJ 接入」中填写 EventFeed 密钥，并核对站点地址和比赛 ID。</p> : null}
           <p className="muted">原生 XCPC 使用独立 hydro-ccs-api 插件。请将比赛加入 CCS 允许清单，配置未封榜读取密钥，并启动 Recorder。开赛前开启 Reaction，等待“已连接”；考号须与实际提交账号一致。</p>

@@ -665,6 +665,7 @@ model PairingSession {
 }
 
 model LoginRequest {
+  lateAdmission       Boolean            @default(false)
   historicalMaterialsVerified Boolean          @default(false) @map("syncMaterialsVerified")
   id                  String             @id @default(cuid())
   examId              String
@@ -767,6 +768,7 @@ model Alert {
   @@index([candidateId, createdAt])
   @@index([candidateId, acknowledgedAt])
   @@index([examId, acknowledgedAt, createdAt(sort: Desc)])
+  @@index([examId, candidateId, acknowledgedAt, createdAt], map: "Alert_monitor_people_idx")
   @@index([type])
   @@index([evidencePath, evidenceDeletedAt])
   @@index([sessionId, evidenceDeletedAt, createdAt])

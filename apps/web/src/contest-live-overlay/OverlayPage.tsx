@@ -8,6 +8,8 @@ import { useSearchParams } from 'next/navigation';
 import { Provider, batch } from 'react-redux';
 import type { ContestLiveResponse } from '@/lib/contest-live-settings';
 import { makeOverlaySnapshot } from './adapter';
+import { ServerClock } from '@cwnupaa/proctor-shared/server-clock';
+import { OverlayClockContext, syncOverlayClock } from './server-clock';
 import { createOverlayQueue } from './queueFeed';
 import { OptimismLevel } from './api';
 import type { OrderedWidget } from './api';
@@ -72,8 +74,9 @@ function canvasScale() {
 
 export default function OverlayPage({ examId, accessKey, preview, noStatus, scoreboardOnly }: OverlayPageProps) {
   const params = useSearchParams();
-  const scene = params.get('visualConfigScene');
-  const forced = params.get('forceVisualConfig');
+  const scene = params?.get('visualConfigScene') ?? null;
+  const forced = params?.get('forceVisualConfig') ?? null;
+  const clock = useMemo(() => new ServerClock(), [examId]);
   const store = useMemo(() => createOverlayStore(), [examId, accessKey, preview, scoreboardOnly]);
   const [scale, setScale] = useState(canvasScale);
   const [notice, setNotice] = useState('Connecting to XCPC Live…');
@@ -116,6 +119,7 @@ export default function OverlayPage({ examId, accessKey, preview, noStatus, scor
           ...(etag && { headers: { 'if-none-match': etag } }),
         });
         if (stopped) return;
+        if (response.ok || response.status === 304) syncOverlayClock(clock, response.headers);
         if ([401, 403, 404, 409].includes(response.status)) {
           void store.dispatch(setWidgets([]));
           previous = undefined;
@@ -139,7 +143,9 @@ export default function OverlayPage({ examId, accessKey, preview, noStatus, scor
             : 'The XCPC Live overlay is unavailable.');
           return;
         }
-        const now = Date.now(), { settings, contest } = latest;
+        const { settings, contest } = latest;
+        const serverNow = clock.now();
+        const now = Number.isFinite(serverNow) ? serverNow : Date.parse(contest.updatedAt || contest.exam.startAt);
         const visual = settings.visualConfig ?? {};
         if (!isEqual(visual, previousVisual)) {
           const next = resolveBroadcastVisualConfig(visual, scene, forced);
@@ -187,14 +193,16 @@ export default function OverlayPage({ examId, accessKey, preview, noStatus, scor
       clearTimeout(timer);
       void store.dispatch(stopScrolling());
     };
-  }, [examId, accessKey, preview, scoreboardOnly, store, scene, forced]);
+  }, [examId, accessKey, preview, scoreboardOnly, store, scene, forced, clock]);
 
   return (
     <Provider store={store}>
       <StyleSheetManager shouldForwardProp={(prop, element) => typeof element !== 'string' || isPropValid(prop)}>
         {appearance?.EXTRA_CSS && <style>{appearance.EXTRA_CSS}</style>}
         <div className={styles.canvas} style={{ transform: `scale(${scale})` }}>
-          {appearance && <Suspense fallback={null}><MainLayout noStatus={noStatus} /></Suspense>}
+          <OverlayClockContext.Provider value={clock}>
+            {appearance && <Suspense fallback={null}><MainLayout noStatus={noStatus} /></Suspense>}
+          </OverlayClockContext.Provider>
           {!noStatus && <StatusLayout />}
         </div>
         {notice && (!noStatus || preview) && <p role="status" className={styles.notice}>{notice}</p>}

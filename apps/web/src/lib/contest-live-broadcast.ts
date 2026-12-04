@@ -63,10 +63,10 @@ export async function contestLiveBroadcast(data: ContestLiveData, viewer: Awaite
         const candidateSessions = team.candidateIds.flatMap(id => byCandidate.get(id) || []);
         const findChannel = (channel: ContestLiveChannel) => candidateSessions.find(session => bySession.get(session.id)?.includes(channel));
         const primary = settings.mediaMode === 'camera' ? 'DESKTOP_CAMERA' : 'DESKTOP_SCREEN';
-        const source = findChannel(primary) || findChannel(primary === 'DESKTOP_CAMERA' ? 'DESKTOP_SCREEN' : 'DESKTOP_CAMERA');
+        const preferredSession = settings.teamSlots ? undefined : findChannel(primary);
         const stream = (channel: ContestLiveChannel) => {
-          const ready = settings.teamSlots ? findChannel(channel) : source;
-          if (!ready || !bySession.get(ready.id)?.includes(channel)) return null;
+          const ready = preferredSession && bySession.get(preferredSession.id)?.includes(channel) ? preferredSession : findChannel(channel);
+          if (!ready) return null;
           const params = new URLSearchParams({ sessionId: ready.id, channel });
           if (manage) return `/api/media/whep?${params}`;
           if (!access || !contestLiveTeamChannelAllowed(settings, team.id, channel)) return null;

@@ -4,6 +4,7 @@ import { useAppSelector } from "../../../redux/hooks";
 import c from "../../../config";
 import { getIOIColor } from "../../../utils/statusInfo";
 import { ContestInfo, TeamId, TeamInfo, TimeLineRunInfo } from "../../../api";
+import { useOverlayClock } from "../../../server-clock";
 import { calculateContestTime } from "../../molecules/Clock";
 import { isShouldUseDarkColor } from "../../../utils/colors";
 
@@ -430,6 +431,7 @@ export function TimeLine({
     ) as TeamInfo | undefined;
 
     const runsResults = useAppSelector((state) => state.timeline[teamId]) ?? [];
+    const clock = useOverlayClock();
     const [syncStartTime] = useState(() => performance.now());
     const [lineWidth, setLineWidth] = useState<number>(0);
 
@@ -441,7 +443,7 @@ export function TimeLine({
         const { contestLengthMs } = contestInfo;
 
         function updateProgress() {
-            const elapsedTime = Math.max(0, calculateContestTime(contestInfo) ?? 0);
+            const elapsedTime = Math.max(0, calculateContestTime(contestInfo, clock?.now()) ?? 0);
             const progressPercentage = Math.min(
                 100,
                 (elapsedTime / contestLengthMs) * 100,
@@ -456,7 +458,7 @@ export function TimeLine({
         return () => {
             clearInterval(interval);
         };
-    }, [contestInfo, isPvp]);
+    }, [clock, contestInfo, isPvp]);
 
     if (!contestInfo) return null;
 

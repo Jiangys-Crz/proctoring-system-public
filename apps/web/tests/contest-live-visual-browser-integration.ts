@@ -42,7 +42,12 @@ try {
     name: 'Visual config QA', examCode: randomBytes(5).toString('hex'), createdById: user.id,
     platform: 'HYDRO', platformBaseUrl: base, platformContestId: 'local', contestType: 'INDIVIDUAL', contestRule: 'XCPC', rules: '',
     startAt, latestStartAt: startAt, endAt: new Date(+startAt + 3_600_000), durationMinutes: 60,
-    candidates: { create: { name: team, examNumber: 'qa', seatNo: '1', password: randomUUID() } },
+    candidates: { create: [
+      { name: team, examNumber: 'qa', seatNo: '1', password: randomUUID() },
+      { name: 'Opponent QA', examNumber: 'qb', seatNo: '2', password: randomUUID() },
+      { name: 'Third QA', examNumber: 'qc', seatNo: '3', password: randomUUID() },
+      { name: 'Fourth QA', examNumber: 'qd', seatNo: '4', password: randomUUID() },
+    ] },
     problems: { create: { order: 0, hydroProblemId: '1', title: 'Unreleased problem', content: 'QA' } },
   } });
   examId = exam.id;
@@ -70,7 +75,7 @@ try {
   await Promise.all(screens.map(page => checkScreen(page, false, 16)));
   const getSettings = async () => (await (await manager.request.get(api)).json()).data;
   const initial = await getSettings();
-  assert.equal(initial.contest.teams.length, 1);
+  assert.equal(initial.contest.teams.length, 4);
   assert.equal(initial.contest.problems.length, 0);
   assert.deepEqual(initial.settings.visualConfig, {});
 
@@ -103,6 +108,66 @@ try {
   await Promise.all(screens.map(page => checkScreen(page, false, 16)));
   assert.deepEqual((await getSettings()).settings.visualConfig, {});
   console.log('PASS · editor validation, file import, draft polling, persisted save/reset, preview, private OBS and scoreboard computed styles');
+
+  await admin.goto('/dashboard/live/contests/' + exam.id + '?tab=teamview');
+  const published = () => admin.waitForResponse(res => new URL(res.url()).pathname === api && res.request().method() === 'PATCH' && res.ok());
+  const originSlot = admin.getByRole('group', { name: '主画面', exact: true });
+  const upper = admin.getByRole('group', { name: '上方', exact: true });
+  const lower = admin.getByRole('group', { name: '下方', exact: true });
+  const secondary = admin.getByRole('group', { name: '辅助媒体', exact: true });
+  await admin.getByRole('button', { name: '两队对比', exact: true }).click();
+  assert.equal(await admin.getByRole('button', { name: '播出两队对比' }).count(), 0);
+  await admin.getByRole('button', { name: '单队伍', exact: true }).click();
+  await admin.getByRole('radio', { name: new RegExp(team) }).check();
+  await admin.getByText('暂无直播信号', { exact: true }).first().waitFor();
+  assert.equal(await secondary.getByRole('button', { name: '空', exact: true }).getAttribute('aria-pressed'), 'true');
+  await Promise.all([published(), originSlot.getByRole('button', { name: '在此位置播出' }).click()]);
+  const firstSlot = (await getSettings()).settings.teamSlots[0];
+  await admin.getByRole('button', { name: '两队对比' }).click();
+  await upper.getByText(team, { exact: true }).waitFor();
+  assert.equal((await getSettings()).settings.teamMode, 'single');
+  assert.equal(await secondary.getByRole('button', { name: '前置摄像头' }).getAttribute('aria-pressed'), 'true');
+  await admin.getByRole('radio', { name: /Opponent QA/ }).check();
+  await Promise.all([published(), lower.getByRole('button', { name: '在此位置播出' }).click()]);
+  const paired = (await getSettings()).settings.teamSlots;
+  assert.deepEqual(paired[0], firstSlot);
+  assert.equal(paired[1].primary, 'auto');
+  assert.equal(paired[1].secondary, 'camera');
+
+  await admin.getByLabel('批量调整').check();
+  await secondary.getByRole('button', { name: '空', exact: true }).click();
+  await lower.getByRole('button', { name: '替换此位置' }).click();
+  await admin.getByRole('button', { name: '分屏', exact: true }).click();
+  await admin.getByRole('button', { name: '两队对比' }).click();
+  assert.deepEqual((await getSettings()).settings.teamSlots, paired);
+  assert.equal(await secondary.getByRole('button', { name: '空', exact: true }).getAttribute('aria-pressed'), 'true');
+  await Promise.all([published(), admin.getByRole('button', { name: '播出全部' }).click()]);
+  assert.deepEqual((await getSettings()).settings.teamSlots, [firstSlot, { ...paired[1], secondary: 'empty' }]);
+  await admin.getByRole('button', { name: '分屏', exact: true }).click();
+  for (const [name, position] of [['Third QA', '左下'], ['Fourth QA', '右下']]) {
+    await admin.getByRole('radio', { name: new RegExp(name) }).check();
+    await admin.getByRole('group', { name: position, exact: true }).getByRole('button', { name: '在此位置播出' }).click();
+  }
+  await Promise.all([published(), admin.getByRole('button', { name: '播出全部' }).click()]);
+  const four = (await getSettings()).settings;
+  assert.equal(four.teamMode, 'split');
+  assert.equal(new Set(four.teamSlots.map((slot: { teamId: string }) => slot.teamId)).size, 4);
+  await admin.getByLabel('批量调整').uncheck();
+  let layoutPatches = 0;
+  admin.on('request', req => {
+    if (new URL(req.url()).pathname === api && req.method() === 'PATCH') layoutPatches++;
+  });
+  await admin.getByRole('button', { name: '两队对比', exact: true }).click();
+  await upper.getByText(team, { exact: true }).waitFor();
+  await lower.getByText('Opponent QA', { exact: true }).waitFor();
+  assert.deepEqual((await getSettings()).settings.teamSlots, four.teamSlots);
+  assert.equal(layoutPatches, 0);
+  await Promise.all([published(), admin.getByRole('button', { name: '播出两队对比' }).click()]);
+  const onAir = (await getSettings()).settings;
+  assert.equal(onAir.teamMode, 'pvp');
+  assert.deepEqual(onAir.teamSlots, four.teamSlots.slice(0, 2));
+  assert.equal(layoutPatches, 1);
+  console.log('PASS · PVP layout preserves the first team, defaults to camera and only airs confirmed changes');
 } finally {
   await browser.close();
   if (examId) await prisma.exam.delete({ where: { id: examId } });

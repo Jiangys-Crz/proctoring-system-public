@@ -31,13 +31,13 @@
 .navigation a[aria-current], .navigation a:hover, .navigation > button:hover { background: var(--nova-blue-soft); color: var(--nova-blue-hover); }
 .navigation a[aria-current] { font-weight: 650; }
 .navigation :global(.nav-badge) { margin-inline-start: auto; }
-.navigation .back, .back, .workspaceBack {
+.back {
   display: inline-flex; align-items: center; gap: 6px; width: fit-content; min-height: 34px;
   padding: 5px 8px; border: 0; border-radius: 6px; color: var(--nova-muted);
   background: transparent; font: inherit; font-size: 13px; text-decoration: none; cursor: pointer;
 }
-.back:hover, .workspaceBack:hover { color: var(--nova-blue-hover); background: var(--nova-blue-soft); }
-.navigation :focus-visible, .back:focus-visible, .workspaceBack:focus-visible { outline: 2px solid var(--nova-blue); outline-offset: 1px; }
+.back:hover { color: var(--nova-blue-hover); background: var(--nova-blue-soft); }
+.navigation :focus-visible, .back:focus-visible { outline: 2px solid var(--nova-blue); outline-offset: 1px; }
 .monitorNav { position: sticky; top: 86px; }
 .editorPage { min-height: 100vh; min-height: 100dvh; padding: 20px clamp(12px, 4vw, 56px) 48px; background: var(--nova-subtle); }
 .editorHeader, .editorBody { width: min(100%, 1050px); margin-inline: auto; }
@@ -55,6 +55,8 @@
 .editorBody [hidden] { display: none; }
 .inlineFields { background: var(--nova-subtle); border: 1px solid var(--nova-border); padding: 16px; border-radius: 8px; }
 .workspaceBack { margin-bottom: 10px; }
+.overviewParent { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 8px; }
+.overviewParent > span { color: var(--nova-muted); font-size: 13px; overflow-wrap: anywhere; }
 .overviewLayout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(230px, 300px); grid-template-rows: auto 1fr; gap: 20px; align-items: start; }
 .overviewLayout > header { grid-column: 1; grid-row: 1; min-width: 0; border-radius: 12px; }
 .overviewLayout > main { grid-column: 1; grid-row: 2; }

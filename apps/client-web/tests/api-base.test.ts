@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { defaultApiBase, trustedApiBase } from '../src/lib/api';
+import { ClientApi, defaultApiBase, trustedApiBase } from '../src/lib/api';
 
 function atPage(url: string | null, run: () => void) {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
@@ -56,4 +56,27 @@ test('LAN domains and direct private-IP entrances ignore a public URL in the sha
     assert.equal(trustedApiBase('https://proctoring.example.org', backend), backend);
     assert.throws(() => trustedApiBase('https://proctoring.example.org', 'https://proctoring.example.org'), /平台/);
   });
+});
+
+test('exam time uses the authenticated origin response and monotonic elapsed time despite device clock changes', async (t) => {
+  const serverTime = Date.parse('2026-12-05T05:00:00Z');
+  let elapsed = 10, wall = serverTime + 8 * 3600_000;
+  t.mock.method(Date, 'now', () => wall);
+  t.mock.method(performance, 'now', () => elapsed);
+  const responses = [
+    { ok: true, data: [], serverNow: new Date(serverTime).toISOString() },
+    { ok: true, data: { serverNow: new Date(serverTime - 1000).toISOString() } },
+    { ok: true, data: { serverNow: new Date(serverTime + 3000).toISOString() } },
+  ];
+  t.mock.method(globalThis, 'fetch', async () => Response.json(responses.shift()));
+  const api = new ClientApi('https://example.test');
+  assert.ok(Number.isNaN(api.now()));
+  assert.deepEqual(await api.request('/api/client/exams'), []);
+  elapsed += 1000;
+  wall -= 24 * 3600_000;
+  assert.equal(api.now(), serverTime + 1000);
+  await api.request('/api/client/contest/state');
+  assert.equal(api.now(), serverTime + 1000);
+  await api.request('/api/client/contest/state');
+  assert.equal(api.now(), serverTime + 3000);
 });

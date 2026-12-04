@@ -10,10 +10,11 @@ const exam = { platformBaseUrl: `${origin}/d/acm`, platformContestId: tid };
 const candidate = { examNumber: 'player1', password: 'example-password' };
 const sid = 'abcdefghijklmnopqrstuv0123456789';
 const connection = { baseUrl: origin, apiKey: 'hydro-api-key' };
+const sharedKeyOriginError = /系统默认密钥仅适用于配置的 HydroOJ 浏览器站点/;
 
 test('Hydro browser target accepts domain paths and requires the configured origin', () => {
   assert.equal(trustedHydroBrowserTarget(exam, origin).base, exam.platformBaseUrl);
-  assert.throws(() => trustedHydroBrowserTarget(exam, `${origin}:8443`), /同一站点/);
+  assert.throws(() => trustedHydroBrowserTarget(exam, `${origin}:8443`), sharedKeyOriginError);
   assert.throws(() => trustedHydroBrowserTarget({ ...exam, platformBaseUrl: `${origin}/d/acm/contest` }, origin), /域ID/);
 });
 
@@ -74,8 +75,8 @@ test('an independent site without an exam key cannot receive the shared key or c
   let requests = 0;
   t.mock.method(globalThis, 'fetch', async () => { requests++; throw new Error('must not call'); });
   const remote = { ...exam, platformBaseUrl: 'https://unconfigured.example' };
-  await assert.rejects(enableHydroBrowserContest(remote, connection), /本?考试的监考插件 API-Key/);
-  await assert.rejects(loginHydroBrowser(remote, candidate, connection), /本?考试的监考插件 API-Key/);
+  await assert.rejects(enableHydroBrowserContest(remote, connection), sharedKeyOriginError);
+  await assert.rejects(loginHydroBrowser(remote, candidate, connection), sharedKeyOriginError);
   assert.equal(requests, 0);
   assert.deepEqual(hydroBrowserConnection(exam, connection), connection, 'legacy same-site exams retain the configured key');
 });

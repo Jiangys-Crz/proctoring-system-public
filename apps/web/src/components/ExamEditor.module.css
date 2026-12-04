@@ -11,7 +11,7 @@
   color: var(--nova-text);
 }
 :global(.hydro-main) > .workspace { animation: none; }
-.header, .heading, .back { display: flex; align-items: center; }
+.header, .heading { display: flex; align-items: center; }
 .header {
   justify-content: space-between;
   gap: 12px;
@@ -21,8 +21,6 @@
 }
 .heading { gap: 16px; }
 .heading h1 { margin: 0; color: var(--nova-text); font-size: clamp(17px, 2vw, 22px); }
-.back { gap: 6px; min-height: 36px; color: var(--nova-muted); font-size: 14px; text-decoration: none; }
-.back:hover { color: var(--nova-blue-hover); }
 .layout {
   display: grid;
   grid-template-columns: clamp(180px, 17vw, 240px) minmax(0, 1fr);

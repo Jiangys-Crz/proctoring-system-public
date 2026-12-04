@@ -3,7 +3,7 @@ import { prisma } from './db';
 import { createClientSessionToken } from './client-auth';
 import { LoginFlowError, requireRoomLoginMethod, type LoginMethod } from './room-login-policy';
 import { isPublicTestExam } from './public-test';
-import { candidateLoginError } from './contest-rules';
+import { requireLoginAdmission, lockedLoginDenial } from './late-admission';
 import { validatedLoginMaterials } from './upload-security';
 import { getStorageSettings } from './settings';
 import { bindCandidateLoginIp } from './login-ip';
@@ -60,8 +60,6 @@ export async function createCandidateLoginRequest({ exam, pairing, candidate: sn
   if (!candidate || candidate.examId !== exam.id) throw new LoginFlowError('考生不存在', 404);
   const candidateId = candidate.id;
   if (candidate.status === 'FINISHED') throw new LoginFlowError('该考生的考试已经结束，不能再次登录', 403);
-  const timingError = candidateLoginError(exam, candidate.startedAt, now, false, candidate.lateStartAllowedAt);
-  if (timingError) throw new LoginFlowError(timingError, 403);
   if (pairing.expiresAt < now || pairing.claimedAt) throw new LoginFlowError('登录配对已使用或过期，请返回客户端重新登录');
   if (pairing.purpose !== 'INITIAL' || !pairing.pollTokenHash) throw new LoginFlowError('请使用电脑端新生成的登录二维码，恢复二维码不能用于首次登录', 403);
   if (!pairing.screenOk) throw new LoginFlowError('电脑端屏幕采集未通过，请先完成屏幕检测');
@@ -69,6 +67,7 @@ export async function createCandidateLoginRequest({ exam, pairing, candidate: sn
     where: { examId: exam.id, candidates: { some: { candidateId } } }, select: loginRoomSelect,
   });
   requireRoomLoginMethod(room, method);
+  await requireLoginAdmission(exam, candidate, memberIdentity);
   const requireFrontCamera = room?.requireFrontCamera ?? exam.requireFrontCamera;
   const requireSecondCamera = room?.requireSecondCamera ?? exam.requireMiniProgram;
   const autoApprove = room!.loginReviewMode === 'AUTO';
@@ -104,8 +103,8 @@ export async function createCandidateLoginRequest({ exam, pairing, candidate: sn
     const loginNow = new Date();
     const teacherReleased = Boolean(current.loginIpReleasedAt && !current.loginIp);
     const firstStartedAt = current.startedAt;
-    const currentTimingError = candidateLoginError(currentExam, firstStartedAt, loginNow, false, current.lateStartAllowedAt);
-    if (currentTimingError) throw new LoginFlowError(currentTimingError, 403);
+    const denial = await lockedLoginDenial(tx, currentExam, current, memberIdentity, loginNow);
+    if (denial) return { denial };
     const checkedMaterials = requireSecondCamera ? await validatedLoginMaterials(tx, materials, exam.id, candidateId, pairing.id, loginNow, memberIdentity, storage, preparedMaterials?.verifiedFiles) : null;
     // Re-read after acquiring the candidate lock: a concurrent initial login
     // may have committed a session since the first session lookup.
@@ -204,6 +203,7 @@ export async function createCandidateLoginRequest({ exam, pairing, candidate: sn
       supersededSessionIds: activeSessionIds };
   }, { signal, deadlineAt });
 
+  if ('denial' in loginRequest && loginRequest.denial !== undefined) throw new LoginFlowError(loginRequest.denial, 403);
   await stopTerminalSessionMedia(loginRequest.supersededSessionIds);
   await restrictHydroBrowserAccount(loginRequest.exam, loginRequest.candidate);
 

@@ -24,26 +24,27 @@ function Alignment({ title }: { title: string }) {
   </svg>;
 }
 
-function useFrameClock(offset: number) {
-  const [frame, setFrame] = useState(() => ({ millisecond: Date.now(), count: 0, fps: 0 }));
+function useFrameClock(epochAtZero: number) {
+  const [frame, setFrame] = useState(() => ({ millisecond: Date.now(), mono: performance.now(), count: 0, fps: 0 }));
   useEffect(() => {
     let loop = 0, count = 0;
     const times: number[] = [];
     function tick(time: number) {
       times.push(time);
       if (times.length > 16) times.shift();
-      setFrame({ millisecond: Date.now(), count: ++count,
+      setFrame({ millisecond: Date.now(), mono: performance.now(), count: ++count,
         fps: times.length === 16 ? Math.min(60, 15_000 / (time - times[0])) : 0 });
       loop = requestAnimationFrame(tick);
     }
     loop = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(loop);
   }, []);
-  return { ...frame, serverTime: frame.millisecond + offset };
+  return { ...frame, serverTime: frame.mono + epochAtZero };
 }
 
-function Sync({ offset, startedAt }: { offset: number; startedAt: number }) {
-  const { serverTime } = useFrameClock(offset);
+function Sync({ epochAtZero, startedAt }: { epochAtZero: number; startedAt: number }) {
+  const { millisecond, serverTime } = useFrameClock(epochAtZero);
+  const offset = serverTime - millisecond;
   const root = useRef<HTMLElement>(null);
   const [ratio, setRatio] = useState(16 / 9);
   useEffect(() => {
@@ -65,10 +66,11 @@ function Sync({ offset, startedAt }: { offset: number; startedAt: number }) {
   </section>;
 }
 
-function TestClock({ offset, showLocalTime, renderClock }: {
-  offset: number; showLocalTime: boolean; renderClock: (value: string) => ReactNode;
+function TestClock({ epochAtZero, showLocalTime, renderClock }: {
+  epochAtZero: number; showLocalTime: boolean; renderClock: (value: string) => ReactNode;
 }) {
-  const { millisecond, serverTime } = useFrameClock(offset);
+  const { millisecond, serverTime } = useFrameClock(epochAtZero);
+  const offset = serverTime - millisecond;
   return <section className={styles.testClock} aria-label="Clock">
     {showLocalTime && <>
       <div className={styles.localTick} style={{ left: (millisecond % 1000) / 10 + '%' }} />
@@ -122,14 +124,13 @@ function BlueScreen() {
   </svg>;
 }
 
-export function DisplayDiagnosticScene({ scene, data, now, elapsed, renderClock }: {
-  scene: DiagnosticScene; data: ContestDisplayResponse; now: number; elapsed: number; renderClock: (value: string) => ReactNode;
+export function DisplayDiagnosticScene({ scene, data, now, elapsed, renderClock, epochAtZero }: {
+  epochAtZero: number; scene: DiagnosticScene; data: ContestDisplayResponse; now: number; elapsed: number; renderClock: (value: string) => ReactNode;
 }) {
-  const [offset] = useState(() => now - Date.now());
   switch (scene) {
     case 'testAlignment': return <Alignment title={data.settings.title} />;
-    case 'testSynchronization': return <Sync offset={offset} startedAt={now - elapsed} />;
-    case 'testClock': return <TestClock offset={offset} showLocalTime={data.settings.showLocalTime === true} renderClock={renderClock} />;
+    case 'testSynchronization': return <Sync epochAtZero={epochAtZero} startedAt={now - elapsed} />;
+    case 'testClock': return <TestClock epochAtZero={epochAtZero} showLocalTime={data.settings.showLocalTime === true} renderClock={renderClock} />;
     case 'testFps': return <Fps />;
     case 'testBlueScreen': return <BlueScreen />;
   }

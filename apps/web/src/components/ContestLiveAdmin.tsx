@@ -3,13 +3,15 @@
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ExternalLink, Eye, EyeOff, LoaderCircle, Menu, RefreshCw, Unlink } from 'lucide-react';
+import { ExternalLink, Eye, EyeOff, LoaderCircle, Menu, RefreshCw, Unlink } from 'lucide-react';
 import type { ContestLiveResponse, ContestLiveSettingsPatch } from '@/lib/contest-live-settings';
 import { api } from './api';
 import { startVisiblePolling } from './monitor-polling';
 import { readContestAdminSnapshot } from './contest-admin-snapshot';
 import { AnalyticsPanel, LiveSettings, MediaPanel, ScenePresets, ScoreboardPanel, SourceStatus, SpotlightPanel, TeamViewPanel, TickerPanel, TitlesPanel, WidgetControls, sourceLabels } from './ContestLivePanels';
 import { ContestLiveFloatingPreview } from './ContestLiveFloatingPreview';
+import { DashboardBackLink } from './DashboardBackLink';
+import { liveManagementHref } from './contest-live-navigation';
 import styles from './ContestLiveAdmin.module.css';
 
 const tabs = [
@@ -23,11 +25,14 @@ type RefreshResult = { refreshedAt: Date; error: string };
 
 export function ContestLiveAdmin({ examId, examName }: { examId: string; examName: string }) {
   const params = useSearchParams();
-  const tab = tabs.find(([slug]) => slug === params.get('tab'))?.[0] || 'controls';
+  const tab = tabs.find(([slug]) => slug === params?.get('tab'))?.[0] || 'controls';
   const examKey = encodeURIComponent(examId);
   const endpoint = `/api/exams/${examKey}/contest-live`;
   const overlayUrl = `/contest-live/${examKey}`;
-  const adminUrl = `/dashboard/live/contests/${examKey}`;
+  const query = params?.get('q') || '';
+  const fromDisplay = params?.get('from') === 'display';
+  const adminHref = (tab?: string) => liveManagementHref('contests', { examId, query, tab, fromDisplay });
+  const backHref = fromDisplay ? liveManagementHref('displays', { examId, query }) : liveManagementHref('contests', { query });
   const previewUrl = `${overlayUrl}?preview=1`;
   const scoreboardPreviewUrl = `${overlayUrl}?view=scoreboard&preview=1`;
   const [data, setData] = useState<ContestLiveResponse | null>(null);
@@ -136,7 +141,7 @@ export function ContestLiveAdmin({ examId, examName }: { examId: string; examNam
   return <div className={`grid management-page ${styles.liveWorkspace}`}>
     <header className={styles.header}>
       <div>
-        <Link className={styles.back} href="/dashboard/live/contests"><ArrowLeft size={16} aria-hidden="true" />返回考试列表</Link>
+        <DashboardBackLink href={backHref}>{fromDisplay ? '返回 XCPC 大屏管理' : '返回 XCPC 直播列表'}</DashboardBackLink>
         <h1>{examName} · XCPC Live</h1>
         {data && <p className={styles.status}>{sourceLabels[data.contest.exam.source]}{data.contest.exam.frozen ? ' · 已封榜' : ''}</p>}
       </div>
@@ -156,9 +161,9 @@ export function ContestLiveAdmin({ examId, examName }: { examId: string; examNam
     <nav className={styles.tabs} aria-label="XCPC Live" data-open={menuOpen || undefined}>
       <button className={styles.tabMenu} type="button" aria-controls="contest-live-navigation"
         aria-expanded={menuOpen} aria-label="XCPC Live 导航" onClick={() => setMenuOpen(value => !value)}><Menu size={22} aria-hidden /></button>
-      <Link className={styles.liveBrand} href={adminUrl}>XCPC Live</Link>
+      <Link className={styles.liveBrand} href={adminHref()}>XCPC Live</Link>
       <div className={styles.tabLinks} id="contest-live-navigation">
-        {tabs.map(([slug, label]) => <Link key={slug} href={`${adminUrl}?tab=${slug}`} scroll={false}
+        {tabs.map(([slug, label]) => <Link key={slug} href={adminHref(slug)} scroll={false}
           onClick={() => setMenuOpen(false)} aria-current={tab === slug ? 'page' : undefined}>{label}</Link>)}
       </div>
     </nav>
@@ -172,7 +177,7 @@ export function ContestLiveAdmin({ examId, examName }: { examId: string; examNam
     {data && <>
       {!hasFreeze && tab !== 'settings' && <div className={`card ${styles.panel}`}>
         <p>设置直播封榜时间后即可使用导播和直播预览。</p>
-        <div><Link className="button" href={`${adminUrl}?tab=settings#live-freeze`} scroll={false}>设置封榜时间</Link></div>
+        <div><Link className="button" href={`${adminHref('settings')}#live-freeze`} scroll={false}>设置封榜时间</Link></div>
       </div>}
       {tab === 'controls' && <WidgetControls response={data} patch={patch} busy={liveUnavailable} />}
       {tab === 'settings' && <LiveSettings response={data} overlayUrl={overlayUrl} endpoint={endpoint} patch={patch} perform={perform} busy={busy} />}

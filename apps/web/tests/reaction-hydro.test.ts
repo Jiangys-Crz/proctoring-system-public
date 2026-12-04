@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { prisma } from '../src/lib/db';
 import { acceptReactionEvent } from '../src/lib/reaction-events';
-import { fetchHydroReactionPage, hydroReactionEvents, hydroReactionVerdict, type HydroReactionRecord } from '../src/lib/reaction-hydro';
+import { hydroReactionEvents, hydroReactionVerdict, type HydroReactionRecord } from '../src/lib/reaction-hydro';
 import { createHydroReactionPollState, pollHydroReactions } from '../src/lib/reaction-hydro-recorder';
-import { hydroReactionConnection, reactionSource, sameReactionSource } from '../src/lib/reaction-source';
+import { reactionSource, sameReactionSource } from '../src/lib/reaction-source';
 import { hydroCcsRankContext, parseReactionRankContext } from '../src/lib/reaction-ranking';
 import { consumeHydroCcsFeed, normalizeHydroCcsEvent } from '../src/lib/reaction-hydro-ccs';
 import { hydroCcsConnection } from '../src/lib/reaction-hydro-credentials';
@@ -66,14 +66,10 @@ test('HydroOJ browser exams use their saved EventFeed key and target before depl
   assert.throws(() => hydroCcsConnection({ ...exam, platform: 'HYDRO' }, ccsEnv), /REACTION_HYDRO_CCS_CONFIGURATION/);
 });
 
-test('Hydro sources use the existing API key and preserve domain identity', () => {
+test('Hydro Reaction sources preserve domain identity', () => {
   assert.equal(reactionSource(nativeExam), 'HYDRO_CONTEST');
   assert.equal(reactionSource({ platform: 'HYDRO', platformContestId: 'local' }), 'LOCAL_HYDRO');
   assert.equal(reactionSource({ platform: 'HYDRO', platformContestId: tid }), 'LOCAL_HYDRO');
-  assert.throws(() => hydroReactionConnection({ ...nativeExam, platform: 'HYDRO' }, connection), /CONFIGURATION/);
-  assert.equal(hydroReactionConnection(nativeExam, connection).base, nativeExam.platformBaseUrl);
-  assert.throws(() => hydroReactionConnection(nativeExam, { ...connection, apiKey: '' }), /CONFIGURATION/);
-  assert.throws(() => hydroReactionConnection({ ...nativeExam, platformBaseUrl: 'https://elsewhere.example' }, connection), /CONFIGURATION/);
   assert.equal(sameReactionSource(nativeExam, { ...nativeExam, platformBaseUrl: 'https://hydro.example/d/other' }), false);
 });
 
@@ -86,29 +82,6 @@ test('Hydro status mapping waits through compilation/judging and maps terminal r
   const events = hydroReactionEvents(record());
   assert.equal(events[1].data?.team_id, 'team01');
   assert.equal(events[2].data?.judgement_type_id, null);
-});
-
-test('native requests are scoped, authenticated and reject failures without exposing response bodies', async t => {
-  let response = Response.json({ ok: true, data: { contestId: tid, records: [record()], nextAfter: null } });
-  const fetchMock = t.mock.method(globalThis, 'fetch', async (url: any, init: any) => {
-    assert.equal(url, `${nativeExam.platformBaseUrl}/api/proctor/reaction-contest/${tid}`);
-    assert.equal(init.headers['x-proctor-api-key'], connection.apiKey);
-    assert.equal(init.headers.authorization, undefined);
-    assert.equal(init.redirect, 'error');
-    assert.deepEqual(JSON.parse(init.body), { since: at(0).toISOString(), after: null });
-    return response;
-  });
-  const page = await fetchHydroReactionPage(nativeExam, connection, at(0), null, new AbortController().signal);
-  assert.equal(page.records[0].username, 'team01');
-  response = new Response('private upstream diagnostic', { status: 403 });
-  await assert.rejects(fetchHydroReactionPage(nativeExam, connection, at(0), null, new AbortController().signal), /^Error: HYDRO_HTTP_403$/);
-  response = Response.json({ ok: true, data: { contestId: 'another contest', records: [], nextAfter: null } });
-  await assert.rejects(fetchHydroReactionPage(nativeExam, connection, at(0), null, new AbortController().signal), /INVALID_RECORD/);
-  response = Response.json({ ok: true, data: { contestId: tid, records: [], nextAfter: record().id } });
-  await assert.rejects(fetchHydroReactionPage(nativeExam, connection, at(0), null, new AbortController().signal), /INVALID_RECORD/);
-  const count = fetchMock.mock.callCount();
-  await assert.rejects(fetchHydroReactionPage({ ...nativeExam, platformBaseUrl: 'https://other.example' }, connection, at(0), null, new AbortController().signal));
-  assert.equal(fetchMock.mock.callCount(), count, 'credentials never sent to a different origin');
 });
 
 // Exercise the production event state machine against isolated model doubles;
@@ -240,25 +213,12 @@ test('converted historical exams preserve Reaction recordings from the previous 
   assert.equal(reactions.get(id).status, 'COMPLETE');
 });
 
-test('native Hydro polling follows every page and records a later final result', async t => {
-  const { exam, reactions } = models(t);
-  replace(t, prisma.systemSetting, 'findUnique', async () => ({ value: connection }));
-  let status = 0;
-  const ids = ['691000000000000000000002', '691000000000000000000003'];
-  const pages: Array<string | null> = [];
-  t.mock.method(globalThis, 'fetch', async (_url: any, init: any) => {
-    const { after } = JSON.parse(init.body); pages.push(after);
-    return Response.json({ ok: true, data: { contestId: tid, records: [record(after ? ids[1] : ids[0], status)], nextAfter: after ? null : ids[0] } });
-  });
-  const state = await createHydroReactionPollState(exam), signal = new AbortController().signal;
-  await pollHydroReactions(exam, signal, state);
-  assert.deepEqual(pages, [null, ids[0]]);
-  assert.equal(reactions.size, 2);
-  assert.equal(reactions.get(ids[0]).status, 'PENDING');
-  status = 1;
-  await pollHydroReactions(exam, signal, state);
-  assert.equal(reactions.get(ids[0]).originalVerdict, 'AC');
-  assert.equal(reactions.get(ids[1]).originalVerdict, 'AC');
+test('browser exams cannot be reconciled against local submissions', async t => {
+  const { exam } = models(t);
+  const query = replace(t, prisma.contestSubmission, 'findMany', async () => []);
+  const state = await createHydroReactionPollState(exam);
+  await assert.rejects(pollHydroReactions(exam, new AbortController().signal, state), /REACTION_SOURCE_CHANGED/);
+  assert.equal(query.mock.callCount(), 0);
 });
 
 test('native CCS feeds persist source rank changes, resume after restart, and preserve original rank on rejudge', async t => {

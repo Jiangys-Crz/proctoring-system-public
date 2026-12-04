@@ -32,7 +32,7 @@ export function ContestEventFeedSettings() {
     try {
       setSaved(await api<ContestFeedSettingsStatus>(endpoint, { method: 'PUT', body: JSON.stringify(body) }));
       form.reset();
-      setMessage(remove ? '已移除 NovaJudge 后台凭据' : '已保存，XCPC Live 和 XCPC 大屏会在下一次读取时使用该凭据');
+      setMessage(remove ? '已移除 NovaJudge 后台凭据' : '已保存 NovaJudge Event Feed 凭据');
     } catch (reason) {
       setError(true);
       setMessage(reason instanceof Error ? reason.message : '保存失败');
@@ -46,7 +46,7 @@ export function ContestEventFeedSettings() {
       onSubmit={event => void save(event, (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'remove')}>
       <fieldset className="form" disabled={!saved || busy}>
         <legend>NovaJudge</legend>
-        <p className="muted">{saved?.nova ? '已保存后台凭据' : '暂无后台凭据'}。站点地址需与 NovaJudge 考试配置的站点一致。</p>
+        <p className="muted">{saved?.nova ? '已保存后台凭据' : '暂无后台凭据'}。XCPC Live、XCPC 大屏和 Reaction 共用此凭据。站点地址的协议、域名和端口须与考试中的 NovaJudge 平台地址一致。</p>
         <label>CCS 站点地址<input key={saved?.nova?.origin || ''} name="origin" type="url" placeholder="https://novajudge.example.com" defaultValue={saved?.nova?.origin} required /></label>
         <label>NovaJudge 超级管理员账号<input key={saved?.nova?.username || ''} name="username" defaultValue={saved?.nova?.username} autoComplete="off" required /></label>
         <label>CCS 登录密码<input name="secret" type="password" autoComplete="new-password" required /></label>

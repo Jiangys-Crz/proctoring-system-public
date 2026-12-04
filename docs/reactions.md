@@ -4,34 +4,17 @@ Reaction 默认关闭，支持本平台考试、NovaJudge 和 HydroOJ 浏览器�
 
 Hydro 的接入和升级步骤见 [Hydro Reaction](reaction-hydro.md)，原生 XCPC 使用 [独立 Hydro CCS](hydro-ccs.md) 与独立未封榜读取密钥，并保存判题前后名次。下文的 CCS 账号、Event Feed 路径、UUID 和 NovaJudge 排名细节专用于 NovaJudge。两类平台共用录像、外观、生成和权限控制。
 
-## 先配置 CCS 授权：服务端 `.env`
+## 配置 NovaJudge Event Feed 凭据
 
-**账号密码填写在监考项目 `apps/web/.env`，后台没有 CCS 账号密码输入框。** Reaction 页固定提供“首次使用：CCS 授权在哪里填写？”说明，可随时展开查看。新部署从 [模板](../apps/web/.env.example) 创建该文件；已有文件只补充配置，不覆盖其他密钥或数据库设置。默认填写以下三项：
+在「系统设置 → NovaJudge Event Feed 凭据」保存 NovaJudge 的站点根地址和全局超级管理员账号、密码。同站点的赛事直播、大屏和 Reaction 复用这组凭据。例如，比赛链接为 `https://judge.example.org/contest/6` 时，系统设置和考试的平台地址都填写 `https://judge.example.org`，考试的比赛 ID 单独填写 `6`。
 
-```env
-REACTION_CCS_ORIGIN="https://judge.example.org"
-REACTION_CCS_USERNAME="your_novajudge_super_admin"
-REACTION_CCS_PASSWORD="CHANGE_ME_TO_THAT_ACCOUNT_PASSWORD"
-```
+Web 和独立 Recorder 需要连接同一数据库、使用相同的 `SESSION_SECRET`。Recorder 通过 HTTP Basic 读取 `/api/ccs/contests/{contestId}/event-feed`。在本场开启 Reaction 后，等待事件来源显示“已连接”。
 
-用户名和密码属于 **NovaJudge 全局 `SUPER_ADMIN`** 账号，由 Recorder 以服务端 HTTP Basic 请求 `/api/ccs/contests/{contestId}/event-feed`。监考后台账号、考试外榜 `x-api-key` 和浏览器登录状态不能代替它。无需在 NovaJudge 中为每场比赛重复分配 CCS 权限；同一 origin 上的新比赛可复用这组默认凭据，仍须在监考考试中填写正确比赛ID并单独开启 Reaction。
-
-origin 是协议、主机和非默认端口，不包含路径、`/api` 或末尾 `/`，必须与考试 NovaJudge 平台地址经 URL 解析后的 origin 完全一致。例如 `localhost` 和 `127.0.0.1` 不相同；非本机服务要求 HTTPS。
-
-可选 `REACTION_CCS_CREDENTIALS` 为按**监考内部 `Exam.id`** 索引的 JSON。命中的条目完整覆盖三项默认配置，不做逐字段合并；键不是10位 `examCode`，也不是 NovaJudge 比赛ID。更换默认账号后，如该考试仍有覆盖条目，需要同时更新该条目。
-
-```env
-# 只有需要逐考试覆盖或连接多个NovaJudge服务时才设置；以下均为占位符。
-REACTION_CCS_CREDENTIALS='{"PROCTOR_EXAM_ID":{"origin":"https://judge.example.org","username":"your_novajudge_super_admin","password":"CHANGE_ME_TO_THAT_ACCOUNT_PASSWORD"}}'
-```
-
-完成后重启**监考网页后台与独立 Recorder**，让两者读取同一份授权配置，再在考试 Reaction 页开启并检查 Event Feed“已连接”。前台 Recorder 在原窗口按 Ctrl+C 后重新运行下节命令；重跑服务启动命令不等于已运行进程重载 `.env`。页面的“已配置”只表示配置项齐全，实际认证结果以 Event Feed 连接状态为准。
-
-Docker 部署需把同样变量显式注入 `web` 和独立 Recorder 的环境；当前基础 Compose 没有自动转发这些变量，也未包含 Recorder 服务。修改注入配置后需重建对应容器，单纯 `docker compose restart` 不会更新容器环境。凭据仅由服务器保存，不能提交到 Git、前端或下载文件。完整配置入口、HTTP认证检查和故障分层见 [CCS 授权配置说明](reaction-ccs-auth.md)。
+未保存同源系统凭据时，服务端先查 `REACTION_CCS_CREDENTIALS` 中本场考试的配置，再在没有该项时读取默认环境变量。按考试配置、Docker 注入方式和只读连接检查见 [CCS 授权配置说明](reaction-ccs-auth.md)。
 
 ## 部署与入口
 
-从当前未启用 Reaction 的主分支升级，先备份并执行 [增量 SQL](../deployment/migrations/20261104-reactions.sql)，再生成 Prisma Client；迁移仅新增表、字段和索引，不重置数据库。空白测试库可以使用项目现有 `db:push` 建立完整 schema，不能在同一库重复执行两种初始化。已有早期 Reaction 表的环境先对比实际 schema，见 [已有安装升级说明](reaction-export.md)。按上节在实际 `apps/web/.env` 填写 CCS 凭据，`.env.example` 只提供模板。
+从当前未启用 Reaction 的主分支升级，先备份并执行 [增量 SQL](../deployment/migrations/20261104-reactions.sql)，再生成 Prisma Client；迁移仅新增表、字段和索引，不重置数据库。空白测试库可以使用项目现有 `db:push` 建立完整 schema，不能在同一库重复执行两种初始化。已有早期 Reaction 表的环境先对比实际 schema，见 [已有安装升级说明](reaction-export.md)。按上节在系统设置中填写本站点的 NovaJudge CCS 凭据。
 
 ```powershell
 # 已有主分支部署，从仓库根目录执行一次增量迁移：
