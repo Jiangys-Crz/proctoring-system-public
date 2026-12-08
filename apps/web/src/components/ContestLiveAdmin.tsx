@@ -119,7 +119,7 @@ export function ContestLiveAdmin({ examId, examName }: { examId: string; examNam
     const message = settings.freeze?.revealed ? '已保存揭晓设置，正在同步榜单'
       : nameChanged ? '已保存 XCPC Live 和 XCPC 大屏的名称模板' : settings.visualConfig ? '已保存本场直播外观' : '已应用到直播';
     const saved = await perform(() => api<Pick<ContestLiveResponse, 'settings'>>(endpoint, { method: 'PATCH', body: JSON.stringify(settings) }), message);
-    if (saved && (nameChanged || settings.freeze || settings.scoreboard?.version)) setReload(value => value + 1);
+    if (saved && (nameChanged || settings.freeze || settings.scoreboard?.version || settings.teamRotation !== undefined || data.settings.teamRotation)) setReload(value => value + 1);
     return saved;
   }
 

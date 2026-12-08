@@ -1,5 +1,6 @@
 import type { ContestLiveBroadcastTeam, ContestLiveResponse, ContestLiveSettings, ContestLiveTeamSlot, ContestLiveTickerMessage } from "@/lib/contest-live-settings";
 import { broadcastOrganizationId, type ContestLiveSubmission } from "@/lib/contest-live-contract";
+import { selectContestLiveSlotSources } from "@/lib/contest-live-rotation";
 import { hydroStatusText } from "@/lib/hydro-status";
 import {
     ClockType, ContestResultType, ContestStatus, FtsMode, MediaType, OptimismLevel,
@@ -31,23 +32,20 @@ const image = (url: string | null): MediaType[] => url ? [{ type: MediaType.Type
 const video = (url: string | null): MediaType[] => url ? [{ type: MediaType.Type.ProctorWebRTC, url }] : [];
 
 function selectedMedia(team: ContestLiveBroadcastTeam, mode: ContestLiveSettings["mediaMode"]) {
-    const screen = video(team.media.screenUrl);
-    const camera = video(team.media.cameraUrl);
-    const photo = image(team.photoUrl);
-    switch (mode) {
-        case "screen": return { primary: screen, secondary: [] };
-        case "camera": return { primary: camera, secondary: [] };
-        case "photo": return { primary: photo, secondary: [] };
-        case "both": return screen.length ? { primary: screen, secondary: camera } : { primary: camera, secondary: [] };
-        default: return screen.length
-            ? { primary: screen, secondary: camera }
-            : { primary: camera.length ? camera : photo, secondary: [] };
-    }
+    if (mode === "both") return selectedSlotMedia(team, { primary: team.media.screenUrl ? "screen" : "camera", secondary: "camera" });
+    return selectedSlotMedia(team, { primary: mode, secondary: mode === "auto" ? "camera" : "empty" });
 }
 
-function selectedSlotMedia(team: ContestLiveBroadcastTeam, { primary: first, secondary: second }: ContestLiveTeamSlot) {
-    const primary = first === "empty" ? [] : selectedMedia(team, first).primary;
-    const secondary = second === "empty" ? [] : selectedMedia(team, second).primary;
+function selectedSlotMedia(team: ContestLiveBroadcastTeam, slot: Pick<ContestLiveTeamSlot, "primary" | "secondary">) {
+    const sources = selectContestLiveSlotSources({
+        screen: !!team.media.screenUrl, camera: !!team.media.cameraUrl, photo: !!team.photoUrl,
+    }, slot);
+    const media = (source: typeof sources.primary) => {
+        if (source === "photo") return image(team.photoUrl);
+        if (source === "screen") return video(team.media.screenUrl);
+        return source === "camera" ? video(team.media.cameraUrl) : [];
+    };
+    const primary = media(sources.primary), secondary = media(sources.secondary);
     return { primary, secondary: primary[0]?.url === secondary[0]?.url ? [] : secondary };
 }
 

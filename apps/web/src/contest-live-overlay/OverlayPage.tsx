@@ -7,6 +7,7 @@ import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { Provider, batch } from 'react-redux';
 import type { ContestLiveResponse } from '@/lib/contest-live-settings';
+import { CONTEST_LIVE_ROTATION_MS } from '@/lib/contest-live-rotation';
 import { makeOverlaySnapshot } from './adapter';
 import { ServerClock } from '@cwnupaa/proctor-shared/server-clock';
 import { OverlayClockContext, syncOverlayClock } from './server-clock';
@@ -161,6 +162,11 @@ export default function OverlayPage({ examId, accessKey, preview, noStatus, scor
         }
         if (!scoreboardOnly && settings.widgets.queue && !contest.sourceError && now >= Date.parse(contest.exam.startAt) && now < Date.parse(contest.exam.endAt)) {
           pollDelay = 1_000;
+        }
+        if (!scoreboardOnly && settings.teamRotation && Number.isFinite(serverNow)) {
+          const elapsed = Math.max(0, serverNow - Date.parse(settings.teamRotation.startedAt));
+          const untilNextTeam = CONTEST_LIVE_ROTATION_MS - elapsed % CONTEST_LIVE_ROTATION_MS;
+          pollDelay = Math.min(pollDelay, Math.ceil(untilNextTeam) + 20);
         }
         const queue = scoreboardOnly ? [] : overlayQueue.select(contest,
           settings.analytics.visible ? settings.analytics.submissionId : null, now);

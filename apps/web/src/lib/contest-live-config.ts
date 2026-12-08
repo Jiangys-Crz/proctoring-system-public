@@ -4,6 +4,8 @@ import { assertContestLiveSupported } from './contest-live-access';
 import { isContestLiveSupported } from './contest-live-contract';
 import { prisma } from './db';
 import { removeContestLiveConnections, canUseContestLiveMedia } from './contest-live-media';
+import { scheduleContestLiveRotationCleanup } from './contest-live-rotation-cleanup';
+import { resolveContestLiveRotation } from './contest-live-rotation-state';
 import { readContestLiveConfig, readContestLiveSettings, type ContestLiveSettings } from './contest-live-settings';
 
 type Config = { settings: ContestLiveSettings; obsKeyHash: string | null };
@@ -38,9 +40,15 @@ export async function updateContestLiveConfig(examId: string, update: (previous:
     const config = readContestLiveConfig(update(readContestLiveConfig(current, exam), exam), exam);
     await tx.contestLiveSettings.upsert({ where: { examId }, create: { examId, ...config }, update: config, select: { examId: true } });
     const connections = await tx.contestLiveConnection.findMany({ where: { examId } });
-    const stale = connections.filter(connection => !canUseContestLiveMedia(config, connection.access, connection.teamId, connection.channel));
-    return { config, stale };
+    return { config, connections };
   });
-  await removeContestLiveConnections(result.stale);
+  if (result.connections.length) {
+    const { config, connections } = result;
+    scheduleContestLiveRotationCleanup(examId, config.settings.teamRotation);
+    // Stream readiness can involve a network read. Release the exam write lock first.
+    const settings = await resolveContestLiveRotation(examId, config.settings);
+    await removeContestLiveConnections(connections.filter(connection =>
+      !canUseContestLiveMedia({ ...config, settings }, connection.access, connection.teamId, connection.channel)));
+  }
   return result.config;
 }

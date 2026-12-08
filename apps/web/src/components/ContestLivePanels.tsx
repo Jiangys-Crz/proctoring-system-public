@@ -331,6 +331,11 @@ const generalSettingsSchema = contestLiveSettingsPatchSchema.omit({ visualConfig
 function SettingsEditor({ settings, patch, busy }: SettingsProps) {
   const [error, setError] = useState('');
   const values = generalSettingsSchema.strip().parse(settings);
+  // The team on air changes every ten seconds. Keep that transient selection out of the editable scene.
+  if (values.teamRotation) {
+    delete values.teamSlots;
+    delete values.selectedTeamIds;
+  }
   const json = JSON.stringify(values, null, 2);
 
   return <Panel title="直播配置 JSON">
@@ -501,21 +506,36 @@ const teamNameOrder = new Intl.Collator('zh-CN', { numeric: true });
 
 export function TeamViewPanel({ response, patch, busy }: ResponseProps) {
   const { settings, contest: { teams } } = response;
+  const legacyPrimary = settings.mediaMode === 'both' ? 'auto' : settings.mediaMode;
+  const active: Array<ContestLiveTeamSlot | null> = settings.teamSlots ?? settings.selectedTeamIds.slice(0, contestLiveTeamSlotCount[settings.teamMode]).map(id => ({
+    teamId: id, primary: legacyPrimary, secondary: ['auto', 'both'].includes(settings.mediaMode) ? 'camera' : 'empty',
+  }));
   const [mode, setMode] = useState(settings.teamMode);
   const [query, setQuery] = useState('');
   const [teamId, setTeamId] = useState('');
-  const [primary, setPrimary] = useState<ContestLiveTeamSlot['primary']>('auto');
-  const [selectedSecondary, setSecondary] = useState<ContestLiveTeamSlot['secondary'] | null>(null);
-  const secondary = selectedSecondary ?? (mode === 'pvp' ? 'camera' : 'empty');
-  const [showTaskStatus, setShowTaskStatus] = useState(true);
-  const [showTimeLine, setShowTimeLine] = useState(true);
+  const rotation = mode === 'single' ? settings.teamRotation : null;
+  const initial = settings.teamRotation ?? (settings.teamMode === 'single' ? active[0] : null);
+  const [draftPrimary, setPrimary] = useState<ContestLiveTeamSlot['primary']>(initial?.primary ?? 'auto');
+  const [draftSecondary, setSecondary] = useState<ContestLiveTeamSlot['secondary'] | null>(initial?.secondary ?? null);
+  const [draftStatus, setShowTaskStatus] = useState(initial?.showTaskStatus ?? true);
+  const [draftTimeline, setShowTimeLine] = useState(initial?.showTimeLine ?? true);
+  const primary = rotation?.primary ?? draftPrimary;
+  const secondary = rotation?.secondary ?? draftSecondary ?? (mode === 'pvp' ? 'camera' : 'empty');
+  const showTaskStatus = rotation?.showTaskStatus ?? draftStatus;
+  const showTimeLine = rotation?.showTimeLine ?? draftTimeline;
+  const presentation = { primary, secondary, showTaskStatus, showTimeLine };
+  function editPresentation(change: Partial<typeof presentation>) {
+    const next = { ...presentation, ...change };
+    if (rotation && next.primary === 'empty' && next.secondary === 'empty') return;
+    if (rotation) void patch({ teamRotation: next });
+    if (change.primary !== undefined) setPrimary(change.primary);
+    if (change.secondary !== undefined) setSecondary(change.secondary);
+    if (change.showTaskStatus !== undefined) setShowTaskStatus(change.showTaskStatus);
+    if (change.showTimeLine !== undefined) setShowTimeLine(change.showTimeLine);
+  }
   const [batch, setBatch] = useState(false);
   const [draft, setDraft] = useState<Array<ContestLiveTeamSlot | null> | null>(null);
   const count = contestLiveTeamSlotCount[mode];
-  const legacyPrimary = settings.mediaMode === 'both' ? 'auto' : settings.mediaMode;
-  const active = settings.teamSlots ?? settings.selectedTeamIds.slice(0, contestLiveTeamSlotCount[settings.teamMode]).map(id => ({
-    teamId: id, primary: legacyPrimary, secondary: ['auto', 'both'].includes(settings.mediaMode) ? 'camera' : 'empty',
-  } satisfies ContestLiveTeamSlot));
   const slots = Array.from({ length: count }, (_, index) => (draft ?? active)[index] ?? null);
   const teamsById = new Map(teams.map(team => [team.id, team]));
   const choices = teams.filter(team => matchesTeam(team, query.trim().toLowerCase())).sort((a,b) => teamNameOrder.compare(a.name, b.name));
@@ -537,18 +557,20 @@ export function TeamViewPanel({ response, patch, busy }: ResponseProps) {
         <div role="group" aria-label="主媒体">
           <p>主媒体</p><div className={styles.teamLayout}>
             {(['auto', ...mediaChoices] as const).map(item => <button key={item} type="button" aria-pressed={primary === item}
-              onClick={() => setPrimary(item)}>{mediaLabels[item]}</button>)}
+              disabled={busy || (!!rotation && item === 'empty' && secondary === 'empty')}
+              onClick={() => editPresentation({ primary: item })}>{mediaLabels[item]}</button>)}
           </div>
         </div>
         <div role="group" aria-label="辅助媒体">
           <p>辅助媒体</p><div className={styles.teamLayout}>
             {mediaChoices.map(item => <button key={item} type="button" aria-pressed={secondary === item}
-              onClick={() => setSecondary(item)}>{mediaLabels[item]}</button>)}
+              disabled={busy || (!!rotation && item === 'empty' && primary === 'empty')}
+              onClick={() => editPresentation({ secondary: item })}>{mediaLabels[item]}</button>)}
           </div>
         </div>
         <div className={styles.actions}>
-          <Check label="显示答题状态" checked={showTaskStatus} onChange={setShowTaskStatus} />
-          {mode !== 'split' && <Check label="显示提交时间线" checked={showTimeLine} onChange={setShowTimeLine} />}
+          <Check label="显示答题状态" disabled={busy} checked={showTaskStatus} onChange={value => editPresentation({ showTaskStatus: value })} />
+          {mode !== 'split' && <Check label="显示提交时间线" disabled={busy} checked={showTimeLine} onChange={value => editPresentation({ showTimeLine: value })} />}
         </div>
       </div>
       <div className={styles.teamPositions} data-layout={mode}>
@@ -569,11 +591,20 @@ export function TeamViewPanel({ response, patch, busy }: ResponseProps) {
         })}
       </div>
       <div className={styles.actions}>
+        {mode === 'single' && <>
+          <button className={rotation ? 'button' : 'button secondary'} type="button" aria-pressed={!!rotation}
+            disabled={busy || (!rotation && primary === 'empty' && secondary === 'empty')} onClick={async () => {
+              const saved = await patch(rotation ? { teamRotation: null }
+                : { teamMode: 'single', teamRotation: presentation });
+              if (saved) { setBatch(false); setDraft(null); }
+            }}>{rotation ? '停止轮播' : '自动轮播'}</button>
+          <span className={styles.status}>按所选媒体轮播有画面的队伍，每队 10 秒。</span>
+        </>}
         <Check label="批量调整" checked={batch} disabled={busy} onChange={value => { setBatch(value); setDraft(null); }} />
         {(batch || (mode !== settings.teamMode && slots.some(Boolean))) && <button className="button" type="button" disabled={busy || (!draft && mode === settings.teamMode)} onClick={async () => {
           if (await patch({ teamMode: mode, teamSlots: slots })) setDraft(null);
         }}>{batch ? '播出全部' : `播出${teamModes[mode]}`}</button>}
-        <button className="button secondary" type="button" disabled={busy || !active.some(Boolean)} onClick={() => {
+        <button className="button secondary" type="button" disabled={busy || (!settings.teamRotation && !active.some(Boolean))} onClick={() => {
           setDraft(null);
           patch({ teamSlots: [] });
         }}>隐藏全部</button>

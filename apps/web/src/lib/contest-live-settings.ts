@@ -64,6 +64,10 @@ const teamSlot = z.object({
   showTimeLine: z.boolean().optional(),
 }).strict();
 export type ContestLiveTeamSlot = z.infer<typeof teamSlot>;
+// The director supplies the presentation, the server supplies the clock.
+// Dropping the timestamp also lets a saved scene be started again later.
+const rotationPresentation = teamSlot.omit({ teamId: true }).strip();
+const storedRotation = rotationPresentation.extend({ startedAt: z.iso.datetime() });
 export const contestLiveTeamSlotCount = { single: 1, pvp: 2, split: 4 } as const;
 
 export const contestLiveSettingsPatchSchema = z.object({
@@ -76,6 +80,7 @@ export const contestLiveSettingsPatchSchema = z.object({
   horizontalQueue: z.boolean().optional(),
   widgets: widgets.partial().strict().optional(),
   teamMode: z.enum(['single', 'pvp', 'split']).optional(),
+  teamRotation: rotationPresentation.nullable().optional(),
   selectedTeamIds: teamSelection.optional(),
   teamSlots: z.array(teamSlot.nullable()).max(4).nullable().optional(),
   mediaMode: z.enum(['auto', 'screen', 'camera', 'photo', 'both']).optional(),
@@ -99,6 +104,7 @@ export type ContestLiveSettings = {
   horizontalQueue: boolean;
   widgets: z.infer<typeof widgets>;
   teamMode: 'single' | 'pvp' | 'split';
+  teamRotation: z.infer<typeof storedRotation> | null;
   selectedTeamIds: string[];
   teamSlots?: Array<ContestLiveTeamSlot | null>;
   mediaMode: 'auto' | 'screen' | 'camera' | 'photo' | 'both';
@@ -132,6 +138,7 @@ export const defaultContestLiveSettings: ContestLiveSettings = {
   horizontalQueue: false,
   widgets: { scoreboard: false, queue: true, statistics: true, ticker: false, clock: true },
   teamMode: 'single',
+  teamRotation: null,
   selectedTeamIds: [],
   mediaMode: 'auto',
   scoreboard: { offset: 0, limit: 300, scroll: 'off', group: '', showProblems: true, version: 'normal' },
@@ -148,11 +155,16 @@ export function mergeContestLiveSettings(base: ContestLiveSettings, input: Conte
   const freeze = { ...base.freeze, ...input.freeze };
   if (!freeze.at || (input.freeze?.at !== undefined && input.freeze.at !== base.freeze.at)) freeze.revealed = false;
   const teamMode = patch.teamMode ?? base.teamMode;
+  const manualSelection = requestedSlots !== undefined || input.selectedTeamIds !== undefined;
+  const teamRotation = teamMode !== 'single' || input.freeze?.at === null ? null
+    : input.teamRotation ? { ...input.teamRotation, startedAt: base.teamRotation?.startedAt ?? new Date().toISOString() }
+    : input.teamRotation === null || manualSelection ? null : base.teamRotation;
   const teamSlots = (requestedSlots === null || (requestedSlots === undefined && input.selectedTeamIds !== undefined) ? undefined
     : requestedSlots ?? storedSlots)?.slice(0, contestLiveTeamSlotCount[teamMode]);
   return {
     ...stored,
     ...patch,
+    teamRotation,
     visualConfig: input.visualConfig ?? base.visualConfig,
     medals: { ...base.medals, ...input.medals },
     freeze,
@@ -178,6 +190,7 @@ export function mergeContestLiveSettings(base: ContestLiveSettings, input: Conte
 }
 
 const storedContestLiveSettingsSchema = contestLiveSettingsPatchSchema.strip().extend({
+  teamRotation: storedRotation.nullable().catch(null).optional(),
   visualConfig: contestLiveVisualConfigSchema.catch({}).optional(),
   medals: contestLiveMedalPatchSchema.catch({}).optional(),
 });
@@ -185,7 +198,9 @@ const storedContestLiveSettingsSchema = contestLiveSettingsPatchSchema.strip().e
 export function readContestLiveSettings(value: unknown) {
   const parsed = storedContestLiveSettingsSchema.safeParse(value);
   if (!parsed.success) return defaultContestLiveSettings;
-  const settings = mergeContestLiveSettings(defaultContestLiveSettings, parsed.data);
+  const { teamRotation, ...persisted } = parsed.data;
+  const settings = mergeContestLiveSettings(defaultContestLiveSettings, persisted);
+  if (settings.teamMode === 'single') settings.teamRotation = teamRotation ?? null;
   if (settings.freeze.at && parsed.data.freeze?.revealed === true) settings.freeze.revealed = true;
   return settings;
 }
@@ -195,7 +210,7 @@ export function readContestLiveConfig(stored: { settings: unknown; obsKeyHash: s
   const settings = readContestLiveSettings(stored?.settings);
   if (validContestFreezeTime(settings.freeze.at, timing)) return { settings, obsKeyHash: stored?.obsKeyHash ?? null };
   return {
-    settings: { ...settings, freeze: defaultContestLiveSettings.freeze, publicEnabled: false, publicMediaEnabled: false },
+    settings: { ...settings, teamRotation: null, freeze: defaultContestLiveSettings.freeze, publicEnabled: false, publicMediaEnabled: false },
     obsKeyHash: null,
   };
 }

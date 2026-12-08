@@ -28,6 +28,8 @@ export async function register() {
     startExternalBoardWorker();
     const { startLiveRelayWorker } = await import('./lib/live-relay');
     startLiveRelayWorker();
+    const { resumeContestLiveRotationCleanup } = await import('./lib/contest-live-rotation-cleanup');
+    resumeContestLiveRotationCleanup();
     const { startVoiceCallCleanup } = await import('./lib/voice-call');
     startVoiceCallCleanup();
   }

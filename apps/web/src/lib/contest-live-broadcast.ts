@@ -1,18 +1,14 @@
 import type { ContestLiveData } from './contest-live-contract';
 import type { contestLiveViewer } from './contest-live-access';
-import { digestContestLiveValue, normalizeContestLiveAccount } from './contest-live-access';
 import { broadcastRosterTeam, contestLiveOrganizationLogos, rosterOrganizationKey } from './contest-live-branding';
-import { prisma } from './db';
-import { monitorLiveStatus } from './monitor-live-status';
-import { contestLiveActiveTeams, contestLiveSessionStatuses, contestLiveTeamChannelAllowed } from './contest-live-media';
+import { readReadyContestLiveStreams, readContestLivePhotos } from './contest-live-media-sources';
+import { contestLiveActiveTeams, contestLiveTeamPhotoAllowed, contestLiveTeamChannelAllowed } from './contest-live-media';
 import { signContestLivePhotoTarget, signContestLiveTarget, type ContestLiveChannel } from './contest-live-media-token';
 import { applyContestLiveMedals } from './contest-live-medals';
 import type { ContestLiveResponse } from './contest-live-settings';
 import { normalizeReactionOrganizationName } from './reaction-branding-contract';
 
-export function contestLivePhotoAccountHash(account: string) {
-  return digestContestLiveValue(normalizeContestLiveAccount(account));
-}
+export { contestLivePhotoAccountHash } from './contest-live-media-sources';
 
 export function contestLiveApiPath(examId: string) {
   return `/api/exams/${encodeURIComponent(examId)}/contest-live`;
@@ -24,35 +20,12 @@ export async function contestLiveBroadcast(data: ContestLiveData, viewer: Awaite
   const base = contestLiveApiPath(examId);
   const active = contestLiveActiveTeams(settings);
   const visible = mediaAllowed ? data.teams.filter(team => manage || active.has(team.id)) : [];
-  const candidateIds = Array.from(new Set(visible.filter(team => manage ||
-    contestLiveTeamChannelAllowed(settings, team.id, 'DESKTOP_SCREEN') || contestLiveTeamChannelAllowed(settings, team.id, 'DESKTOP_CAMERA'))
-    .flatMap(team => team.candidateIds)));
-  const photoHashes = Array.from(new Set(visible.flatMap(team => [team.account, ...team.accounts]).filter(Boolean).map(contestLivePhotoAccountHash)));
-  const [sessions, photos, logos] = await Promise.all([
-    candidateIds.length ? prisma.clientSession.findMany({
-      where: {
-        examId, candidateId: { in: candidateIds }, revokedAt: null, desktopDeviceId: { not: null },
-        status: { in: [...contestLiveSessionStatuses] }, exam: { endAt: { gt: new Date() } },
-      },
-      orderBy: [{ lastDesktopSeenAt: 'desc' }, { createdAt: 'desc' }],
-      select: { id: true, candidateId: true, status: true },
-    }) : [],
-    photoHashes.length ? prisma.contestLivePhoto.findMany({
-      where: { examId, accountHash: { in: photoHashes } },
-      select: { id: true, accountHash: true, updatedAt: true },
-    }) : [],
+  const [readySession, teamPhoto, logos] = await Promise.all([
+    readReadyContestLiveStreams(examId, visible.filter(team => manage ||
+      contestLiveTeamChannelAllowed(settings, team.id, 'DESKTOP_SCREEN') || contestLiveTeamChannelAllowed(settings, team.id, 'DESKTOP_CAMERA'))),
+    readContestLivePhotos(examId, visible.filter(team => manage || contestLiveTeamPhotoAllowed(settings, team.id))),
     contestLiveOrganizationLogos(data.teams),
   ]);
-  const { bySession } = await monitorLiveStatus.readyChannels(sessions);
-  type Session = typeof sessions[number];
-  const byCandidate = new Map<string, Session[]>();
-  for (const session of sessions) {
-    if (!bySession.has(session.id)) continue;
-    const list = byCandidate.get(session.candidateId) || [];
-    list.push(session);
-    byCandidate.set(session.candidateId, list);
-  }
-  const photoByAccount = new Map(photos.map(photo => [photo.accountHash, photo]));
   return {
     settings: { ...settings, obsKeyActive },
     contest: {
@@ -60,12 +33,9 @@ export async function contestLiveBroadcast(data: ContestLiveData, viewer: Awaite
       standings: applyContestLiveMedals(data.standings, data.exam.scoring, settings.medals, data.exam.beforeStart),
       sourceError: manage ? data.sourceError : null,
       teams: data.teams.map(team => {
-        const candidateSessions = team.candidateIds.flatMap(id => byCandidate.get(id) || []);
-        const findChannel = (channel: ContestLiveChannel) => candidateSessions.find(session => bySession.get(session.id)?.includes(channel));
-        const primary = settings.mediaMode === 'camera' ? 'DESKTOP_CAMERA' : 'DESKTOP_SCREEN';
-        const preferredSession = settings.teamSlots ? undefined : findChannel(primary);
+        const preferred = settings.teamSlots ? undefined : settings.mediaMode === 'camera' ? 'DESKTOP_CAMERA' : 'DESKTOP_SCREEN';
         const stream = (channel: ContestLiveChannel) => {
-          const ready = preferredSession && bySession.get(preferredSession.id)?.includes(channel) ? preferredSession : findChannel(channel);
+          const ready = readySession(team, channel, preferred);
           if (!ready) return null;
           const params = new URLSearchParams({ sessionId: ready.id, channel });
           if (manage) return `/api/media/whep?${params}`;
@@ -75,7 +45,7 @@ export async function contestLiveBroadcast(data: ContestLiveData, viewer: Awaite
           if (key) params.set('key', key);
           return `${base}/whep?${params}`;
         };
-        const photo = [team.account, ...team.accounts].map(account => photoByAccount.get(contestLivePhotoAccountHash(account))).find(Boolean);
+        const photo = mediaAllowed && (manage || contestLiveTeamPhotoAllowed(settings, team.id)) ? teamPhoto(team) : undefined;
         const photoQuery = new URLSearchParams(photo ? { v: photo.updatedAt.getTime().toString() } : {});
         if (key) photoQuery.set('key', key);
         if (photo && access) {

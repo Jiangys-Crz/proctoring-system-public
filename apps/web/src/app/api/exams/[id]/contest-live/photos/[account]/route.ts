@@ -6,7 +6,8 @@ import { readContestLiveBody } from '@/lib/contest-live-body';
 import { contestLiveApiPath, contestLivePhotoAccountHash } from '@/lib/contest-live-broadcast';
 import { readContestLiveRoster, readSharedContestLiveRoster } from '@/lib/contest-live-data';
 import { readContestPhotoBytes, readContestPhotoMetadata } from '@/lib/contest-image-data';
-import { contestLiveActiveTeams } from '@/lib/contest-live-media';
+import { resolveContestLiveRotation } from '@/lib/contest-live-rotation-state';
+import { contestLiveTeamPhotoAllowed } from '@/lib/contest-live-media';
 import { assertContestLivePhotoTarget } from '@/lib/contest-live-media-token';
 import { prisma } from '@/lib/db';
 import { fail, ok, toErrorMessage } from '@/lib/http';
@@ -65,7 +66,7 @@ export async function GET(request: Request, { params }: Context) {
     const teamId = query.get('teamId') || '';
     let accountHashes: string[] | undefined;
     if (!viewer.manage) {
-      if (!viewer.access || !contestLiveActiveTeams(viewer.settings).has(teamId)) throw new AuthError('该队伍照片未在直播中展示', 403);
+      if (!viewer.access || !contestLiveTeamPhotoAllowed(await resolveContestLiveRotation(id, viewer.settings), teamId)) throw new AuthError('该队伍照片未在直播中展示', 403);
       assertContestLivePhotoTarget(query.get('target') || '', id, teamId, photoId, viewer.access);
       const source = await readSharedContestLiveRoster(id);
       const team = source?.roster.teams.find(team => team.id === teamId);
@@ -80,6 +81,7 @@ export async function GET(request: Request, { params }: Context) {
       contestLiveViewer(request, id), viewer.manage ? null : readSharedContestLiveRoster(id),
     ]);
     if (!contestLiveViewerUnchanged(viewer, latest)) throw new AuthError('队伍照片授权已失效', 403);
+    if (!viewer.manage && latest.settings.teamRotation && !contestLiveTeamPhotoAllowed(await resolveContestLiveRotation(id, latest.settings), teamId)) throw new AuthError('该队伍照片未在直播中展示', 403);
     if (!viewer.manage && !source?.roster.teams.some(team => team.id === teamId &&
       team.accounts.some(account => contestLivePhotoAccountHash(account) === photo.accountHash))) return fail('队伍照片不存在', 404);
     return new Response(image, { headers: { ...contestLiveHeaders, 'content-type': 'image/webp', 'content-length': String(image.byteLength) } });

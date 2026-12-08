@@ -6,9 +6,10 @@ import type { ContestLiveData } from '../src/lib/contest-live-contract';
 import { revokeInvalidContestLiveSchedule } from '../src/lib/contest-live-config';
 import { contestLiveSourceUnchanged, readContestLiveData } from '../src/lib/contest-live-data';
 import { allowContestLiveMediaSession, authorizeContestLiveMediaToken, canUseContestLiveMedia, pruneContestLiveRosterConnections } from '../src/lib/contest-live-media';
-import { defaultContestLiveSettings, mergeContestLiveSettings, readContestLiveConfig } from '../src/lib/contest-live-settings';
+import { defaultContestLiveSettings, mergeContestLiveSettings, readContestLiveConfig, type ContestLiveSettingsPatch } from '../src/lib/contest-live-settings';
 import { prisma } from '../src/lib/db';
 import { monitorLiveStatus } from '../src/lib/monitor-live-status';
+import { resolveContestLiveRotation } from '../src/lib/contest-live-rotation-state';
 import {
   assertContestLiveTarget, createContestLiveMediaToken, signContestLiveTarget, verifyContestLiveMediaToken,
   matchesContestDisplayHistoryLogo, signContestDisplayHistoryLogo,
@@ -16,6 +17,57 @@ import {
 
 const freezeAt = '2026-11-17T09:00:00.000Z';
 const timing = { startAt: new Date('2026-11-17T08:00:00Z'), endAt: new Date('2026-11-17T10:00:00Z') };
+
+test('the single-team rotation clock survives reload and presentation edits, and clears on manual cuts', () => {
+  const initial = mergeContestLiveSettings(defaultContestLiveSettings, {
+    freeze: { at: freezeAt }, teamRotation: { primary: 'screen', secondary: 'photo', showTimeLine: false },
+  });
+  const rotation = initial.teamRotation!;
+  assert.ok(Number.isFinite(Date.parse(rotation.startedAt)));
+  const restored = readContestLiveConfig({ settings: initial, obsKeyHash: null }, timing).settings;
+  assert.deepEqual(restored.teamRotation, rotation);
+  assert.equal(mergeContestLiveSettings(restored, { teamRotation: { primary: 'photo', secondary: 'empty' } }).teamRotation?.startedAt, rotation.startedAt);
+  assert.deepEqual(mergeContestLiveSettings(restored, { clock: { showSeconds: false } }).teamRotation, rotation);
+  for (const patch of [{ teamMode: 'pvp' }, { teamMode: 'split' }, { teamSlots: [] }, { selectedTeamIds: ['A'] },
+    { freeze: { at: null } }, { teamRotation: null }] satisfies ContestLiveSettingsPatch[]) {
+    assert.equal(mergeContestLiveSettings(restored, patch).teamRotation, null);
+  }
+  assert.equal(readContestLiveConfig({ settings: { ...initial, teamMode: 'split' }, obsKeyHash: null }, timing).settings.teamRotation, null);
+  assert.equal(readContestLiveConfig({ settings: { freeze: { at: freezeAt } }, obsKeyHash: null }, timing).settings.teamRotation, null);
+});
+
+test('concurrent viewers share a turn and only its selected camera or screen can be opened', async t => {
+  const teams = ['A', 'B', 'C'].map(id => ({ id, account: id, accounts: [id], candidateIds: [id],
+    name: id, organization: '', group: '', members: [], isOutOfContest: false }));
+  const settings = mergeContestLiveSettings(defaultContestLiveSettings, {
+    freeze: { at: freezeAt }, publicEnabled: true, publicMediaEnabled: true,
+    teamRotation: { primary: 'auto', secondary: 'empty' },
+  });
+  let now = Date.parse(settings.teamRotation!.startedAt);
+  t.mock.method(Date, 'now', () => now);
+  const sessions = prisma.clientSession.findMany, photos = prisma.contestLivePhoto.findMany;
+  t.after(() => { prisma.clientSession.findMany = sessions; prisma.contestLivePhoto.findMany = photos; });
+  prisma.clientSession.findMany = (async () => teams.map(({ id }) => ({ id, candidateId: id, status: 'IN_EXAM' }))) as never;
+  prisma.contestLivePhoto.findMany = (async () => []) as never;
+  const ready = t.mock.method(monitorLiveStatus, 'readyChannels', async () => ({
+    available: true, bySession: new Map([['A', ['DESKTOP_CAMERA']], ['C', ['DESKTOP_SCREEN', 'DESKTOP_CAMERA']]]),
+  }));
+  const resolve = () => resolveContestLiveRotation('rotation-grant-qa', settings, teams);
+  const [first, preview] = await Promise.all([resolve(), resolve()]);
+  assert.equal(ready.mock.callCount(), 1);
+  assert.deepEqual(first.teamSlots, preview.teamSlots);
+  const allowed = (scene: typeof settings, id: string, channel: string) =>
+    canUseContestLiveMedia({ settings: scene, obsKeyHash: null }, 'public', id, channel);
+  assert.equal(allowed(first, 'A', 'DESKTOP_CAMERA'), true);
+  assert.equal(allowed(first, 'C', 'DESKTOP_SCREEN'), false);
+  now += 10_000;
+  const second = await resolve();
+  assert.equal(ready.mock.callCount(), 2);
+  assert.deepEqual(second.selectedTeamIds, ['C']);
+  assert.equal(allowed(second, 'C', 'DESKTOP_SCREEN'), true);
+  assert.equal(allowed(second, 'C', 'DESKTOP_CAMERA'), false);
+  assert.equal(allowed(second, 'A', 'DESKTOP_CAMERA'), false);
+});
 
 test('two-team media keeps ready channels across member sessions for preview and signed viewers', async t => {
   const teams = ['A', 'B'].map(id => ({ id, account: id, accounts: [id], candidateIds: [id + '1', id + '2'],

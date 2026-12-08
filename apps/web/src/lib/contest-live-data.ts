@@ -9,7 +9,7 @@ import { readNovaJudgeBoard } from './novajudge-board';
 import { ContestEventFeedError, configuredContestEventFeed, readContestEventFeed } from './contest-live-event-feed';
 import { hydroStatusText } from './hydro-status';
 import { IGNORED_SUBMISSION_STATUS, problemLabel } from './contest-rules';
-import { isContestLiveSupported, type ContestLiveFreeze, type ContestLiveScoreboardVersion } from './contest-live-contract';
+import { isContestLiveSupported, type ContestLiveFreeze, type ContestLiveScoreboardVersion, type ContestLiveTeam } from './contest-live-contract';
 import { contestLivePresentation, liveRoster, type LiveRun, type LiveSnapshot, type LiveSource } from './contest-live-scoring';
 import { readContestLiveSettings } from './contest-live-settings';
 import { coalesceContestRead } from './contest-read-coalescing';
@@ -310,12 +310,15 @@ export function readSharedContestLiveRoster(examId: string) {
   return coalesceContestRead(rosterReads, examId, () => readBroadcastRoster(examId));
 }
 
-export async function readContestLiveData(examId: string, timelineTeamIds: string[] | 'all' = [], scoreboardVersion: ContestLiveScoreboardVersion = 'normal',
+export async function readContestLiveData(examId: string, timeline: string[] | 'all' | ((teams: ContestLiveTeam[]) => Promise<string[]>) = [], scoreboardVersion: ContestLiveScoreboardVersion = 'normal',
   manualFreeze?: ContestLiveFreeze, chartScenes?: readonly ContestDisplayChartScene[]) {
   const result = await readSharedContestLiveRoster(examId);
   if (!result) return null;
   const { exam, source, roster, accounts, revision } = result;
   const { snapshot, sourceError, eventFeed } = await readSnapshot(exam, source, accounts, revision, manualFreeze);
+  // External standings can be slower than a rotation slot. Choose the teams
+  // after the source read so the returned timeline belongs to the on-air slot.
+  const timelineTeamIds = typeof timeline === 'function' ? await timeline(roster.teams) : timeline;
   const now = new Date();
   const revealed = eventFeed && source === 'hydro' && manualFreeze?.revealed && manualFreeze.at && Date.parse(manualFreeze.at) <= +now;
   const visibleSnapshot = snapshot && revealed ? { ...snapshot, remoteFrozenAt: null } : snapshot;

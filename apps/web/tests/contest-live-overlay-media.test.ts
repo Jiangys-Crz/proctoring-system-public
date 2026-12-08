@@ -106,3 +106,28 @@ test('same-named colleges retain their own team logos in the live overlay', () =
   assert.deepEqual(teams.map(team => organizations.find(org => org.id === team.organizationId)?.logo.map(image => image.url)),
     [['/logos/north'], ['/logos/south'], []]);
 });
+
+test('single-team output preserves each primary and auxiliary media choice during rotation', () => {
+  const response = fixture();
+  response.contest.teams = [{
+    id: 'A', account: 'A', accounts: [], candidateIds: [], name: 'A', group: '', members: [], organization: '', isOutOfContest: false,
+    photoUrl: '/photos/A', organizationLogoUrl: null, media: { screenUrl: '/screen/A', cameraUrl: '/camera/A' },
+  }];
+  for (const [primary, secondary, primaryUrl, secondaryUrl] of [
+    ['screen', 'camera', '/screen/A', '/camera/A'],
+    ['camera', 'photo', '/camera/A', '/photos/A'],
+    ['photo', 'screen', '/photos/A', '/screen/A'],
+    ['empty', 'camera', null, '/camera/A'],
+    ['auto', 'screen', '/screen/A', null],
+  ] as const) {
+    response.settings.teamRotation = { startedAt: '2026-12-08T01:00:00Z', primary, secondary };
+    response.settings.teamSlots = [{ teamId: 'A', primary, secondary, showTaskStatus: false, showTimeLine: true }];
+    const view = makeOverlaySnapshot(response).widgets.map(item => item.widget).find(widget => widget.type === Widget.Type.TeamViewWidget);
+    assert.ok(view);
+    assert.equal(view.settings.position, TeamViewPosition.SINGLE);
+    assert.deepEqual(view.settings.primary.map(media => media.url), primaryUrl ? [primaryUrl] : []);
+    assert.deepEqual(view.settings.secondary.map(media => media.url), secondaryUrl ? [secondaryUrl] : []);
+    assert.equal(view.settings.showTaskStatus, false);
+    assert.equal(view.settings.showTimeLine, true);
+  }
+});

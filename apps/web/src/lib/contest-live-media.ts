@@ -1,6 +1,8 @@
 import type { Prisma } from '@prisma/client';
 import { AuthError } from './auth';
 import { prisma } from './db';
+import { resolveContestLiveRotation } from './contest-live-rotation-state';
+import { contestLiveSessionStatuses } from './contest-live-media-sources';
 import { deleteLiveWebRtcResource } from './live-webrtc';
 import { canPublishChannel } from './media-publish-access';
 import { publicContestLiveAccess } from './contest-live-access';
@@ -32,7 +34,11 @@ export function canUseContestLiveMedia({ settings, obsKeyHash }: ReturnType<type
   return !!settings.freeze.at && enabled && contestLiveTeamChannelAllowed(settings, teamId, channel);
 }
 
-export const contestLiveSessionStatuses = ['APPROVED', 'IN_EXAM', 'LOCKED', 'OFFLINE'] as const;
+export function contestLiveTeamPhotoAllowed(settings: ContestLiveSettings, teamId: string) {
+  if (!settings.teamRotation) return contestLiveActiveTeams(settings).has(teamId);
+  return (settings.spotlight.visible && settings.spotlight.teamIds.includes(teamId)) ||
+    !!settings.teamSlots?.some(slot => slot?.teamId === teamId && (slot.primary === 'photo' || slot.secondary === 'photo'));
+}
 
 const memberIdentity = { id: true, examNumber: true, memberOrder: true, teamName: true } as const;
 export async function allowContestLiveMediaSession(examId: string, teamId: string, sessionId: string, channel: string,
@@ -60,11 +66,16 @@ export async function allowContestLiveMediaSession(examId: string, teamId: strin
 }
 
 export async function allowContestLiveMediaGrant(examId: string, access: string, teamId: string, channel: string,
-  db: Pick<Prisma.TransactionClient, 'contestLiveSettings'> = prisma) {
+  db: Pick<Prisma.TransactionClient, 'contestLiveSettings'> = prisma, expectedRotation?: ContestLiveSettings['teamRotation']) {
   const settings = await db.contestLiveSettings.findUnique({ where: { examId },
     select: { settings: true, obsKeyHash: true, exam: { select: { platform: true, contestRule: true, startAt: true, endAt: true } } } });
-  return Boolean(settings && isContestLiveSupported(settings.exam.platform, settings.exam.contestRule)
-    && canUseContestLiveMedia(readContestLiveConfig(settings, settings.exam), access, teamId, channel));
+  if (!settings || !isContestLiveSupported(settings.exam.platform, settings.exam.contestRule)) return false;
+  const config = readContestLiveConfig(settings, settings.exam);
+  // A connection registered under the exam lock must use the same rotation
+  // whose deadline the WHEP handler will schedule after committing.
+  if (expectedRotation !== undefined && JSON.stringify(expectedRotation) !== JSON.stringify(config.settings.teamRotation)) return false;
+  const effective = await resolveContestLiveRotation(examId, config.settings);
+  return canUseContestLiveMedia({ ...config, settings: effective }, access, teamId, channel);
 }
 
 export async function authorizeContestLiveMediaToken(token: string, sessionId: string, channel: string) {

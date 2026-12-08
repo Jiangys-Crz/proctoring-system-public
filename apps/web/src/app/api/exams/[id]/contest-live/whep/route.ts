@@ -2,7 +2,8 @@ import { AuthError, requireTrustedMutation } from '@/lib/auth';
 import { browserIceAnswer } from '@/lib/browser-ice';
 import { contestLiveHeaders, contestLiveViewer } from '@/lib/contest-live-access';
 import { readContestLiveBody } from '@/lib/contest-live-body';
-import { allowContestLiveMediaGrant, allowContestLiveMediaSession, contestLiveActiveTeams, contestLiveTeamChannelAllowed } from '@/lib/contest-live-media';
+import { allowContestLiveMediaGrant, allowContestLiveMediaSession } from '@/lib/contest-live-media';
+import { scheduleContestLiveRotationCleanup } from '@/lib/contest-live-rotation-cleanup';
 import { assertContestLiveTarget, contestLiveChannels, createContestLiveMediaToken, type ContestLiveChannel } from '@/lib/contest-live-media-token';
 import { prisma } from '@/lib/db';
 import { fail, toErrorMessage } from '@/lib/http';
@@ -38,12 +39,8 @@ async function handle(request: Request, { params }: Context) {
     }
     const viewer = await contestLiveViewer(request, examId);
     const access = viewer.access;
-    if (!access || !viewer.mediaAllowed || !contestLiveActiveTeams(viewer.settings).has(teamId)) throw new AuthError('XCPC Live 画面未开放', 403);
+    if (!access || !viewer.mediaAllowed) throw new AuthError('XCPC Live 画面未开放', 403);
     assertContestLiveTarget(url.searchParams.get('target') || '', examId, teamId, sessionId, channel, access);
-    if (request.method !== 'DELETE' && !contestLiveTeamChannelAllowed(viewer.settings, teamId, channel)) {
-      throw new AuthError('该队伍机位未开放', 403);
-    }
-
     const base = (process.env.MEDIA_WHIP_INTERNAL_BASE || 'http://127.0.0.1:8889').replace(/\/+$/, '');
     const stream = mediaStreamPath(sessionId, channel);
     if (offer !== undefined) {
@@ -63,12 +60,13 @@ async function handle(request: Request, { params }: Context) {
       const answer = browserIceAnswer(await upstream.text());
       await prisma.$transaction(async tx => {
         await tx.$queryRaw`SELECT id FROM Exam WHERE id = ${examId} FOR UPDATE`;
-        if (!await allowContestLiveMediaGrant(examId, access, teamId, channel, tx)
+        if (!await allowContestLiveMediaGrant(examId, access, teamId, channel, tx, viewer.settings.teamRotation)
           || !await allowContestLiveMediaSession(examId, teamId, sessionId, channel, tx)) {
           throw new AuthError('观看授权已失效', 403);
         }
         await tx.contestLiveConnection.create({ data: { id, examId, teamId, sessionId, channel, access } });
       });
+      scheduleContestLiveRotationCleanup(examId, viewer.settings.teamRotation);
       url.searchParams.set('resource', id);
       return new Response(answer, { status: 201, headers: {
         ...contestLiveHeaders, 'content-type': 'application/sdp', location: url.pathname + url.search, etag: upstream.headers.get('etag') || '*',
