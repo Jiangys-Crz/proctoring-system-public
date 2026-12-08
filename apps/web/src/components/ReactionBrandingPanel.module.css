@@ -15,8 +15,6 @@
 .header h2 { font-size: 1.28rem; }
 .directory h3, .defaultLogo h3 { font-size: .98rem; }
 .header p, .defaultBody p, .time { margin: 5px 0 0; font-size: .84rem; color: var(--muted); line-height: 1.6; }
-.header a { display: inline-flex; align-items: center; gap: 3px; margin-inline: 3px; color: var(--accent); }
-.header a:hover { text-decoration: underline; }
 .header button, .defaultLogo > button { flex-shrink: 0; }
 
 .defaultLogo {

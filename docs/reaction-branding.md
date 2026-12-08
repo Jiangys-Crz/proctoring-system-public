@@ -4,7 +4,7 @@
 
 ## 同步来源
 
-系统从环境变量 `CWNUPAA_EXTERNAL_API_BASE` 所指向的协会网站读取学校及其下属学院。对设有 LOGO 的条目，系统按官网文件编号下载图片，验证并转为 PNG，存入监考平台配置的本地或 S3 存储。接口不需要协会登录账号或 AppKey。学校列表使用 API 下的 `common/universities`。
+监考服务器从环境变量 `CWNUPAA_EXTERNAL_API_BASE` 指向的协会网站读取学校和学院目录，按文件编号下载组织 LOGO，将图片验证并转为 PNG。学校列表使用 API 下的 `common/universities`。内网浏览器通过监考系统自己的地址查看已同步的 LOGO，只有服务器同步目录或下载新图时需要访问协会网站。
 
 Recorder 启动时检查目录，之后每 5 分钟检查一次。上次成功同步超过 24 小时后重新拉取。管理员也可以在官网更新后立即同步。一次同步成功后，Web 与 Recorder 共同使用新目录。官网暂时不可用或图片下载失败时继续使用上一次成功的目录。
 
@@ -26,3 +26,5 @@ Recorder 启动时检查目录，之后每 5 分钟检查一次。上次成功�
 | `GET /api/settings/reaction-branding/logos/{id}` | 读取组织 PNG 原图，`builtin` 返回中性占位图。列表使用 `?size=thumbnail` 获取最长边 128 像素的 WebP 预览 |
 
 目录使用现有的 SystemSetting 和 ReactionLogo，无需数据库迁移。首次成功同步前，系统显示空目录，使用中性占位图。旧版考试素材列表也读取官网目录，历史手工配置和按 ID 引用的素材保留用于回溯。
+
+组织 LOGO 保存在本地上传目录的 `reactions/logo-library/assets/` 下。Web 与 Recorder 需挂载同一份持久化目录，即使其他文件使用 S3 也如此。历史 LOGO 仅存于 S3 时，系统在检查目录或首次读取图片时将其复制到本地，保留原素材 ID 和访问地址。

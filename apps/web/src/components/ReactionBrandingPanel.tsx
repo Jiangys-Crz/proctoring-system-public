@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { AlertCircle, Building2, CheckCircle2, ChevronLeft, ChevronRight, Clock3, ExternalLink, Pencil, RefreshCw, Search } from 'lucide-react';
+import { AlertCircle, Building2, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Pencil, RefreshCw, Search } from 'lucide-react';
 import type { ReactionBrandingView } from '@/lib/reaction-branding-contract';
 import { api } from './api';
 import styles from './ReactionBrandingPanel.module.css';
@@ -91,7 +91,7 @@ export function ReactionBrandingPanel() {
     <header className={styles.header}>
       <div>
         <h2>组织管理</h2>
-        <p>从<a href="https://example.org" target="_blank" rel="noreferrer">协会官网<ExternalLink size={12} aria-hidden="true" /></a>同步学校、学院和组织 LOGO。</p>
+        <p>从协会官网同步学校和学院。组织 LOGO 保存在监考服务器，内网可直接查看。</p>
       </div>
       <button className="button" type="button" disabled={busy !== null} onClick={() => void update('sync')}>
         <RefreshCw size={16} className={busy === 'sync' ? styles.spin : ''} aria-hidden="true" />{busy === 'sync' ? '同步中…' : '同步组织'}

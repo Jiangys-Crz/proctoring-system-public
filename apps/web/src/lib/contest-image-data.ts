@@ -1,8 +1,6 @@
-import { createHash } from 'node:crypto';
 import { coalesceContestRead } from './contest-read-coalescing';
 import { prisma } from './db';
 import { readReactionAsset } from './reaction-presentation';
-import { getStorageSettings } from './settings';
 
 type Photo = { id: string; accountHash: string; updatedAt: Date };
 type Image = Uint8Array<ArrayBuffer>;
@@ -62,9 +60,7 @@ export function readContestPhotoBytes(examId: string, { id, accountHash, updated
 }
 
 export async function readContestLogoBytes(objectPath: string) {
-  const storage = await getStorageSettings();
-  const destination = createHash('sha256').update(JSON.stringify(storage)).digest('base64url');
-  const bytes = await readImageBytes(JSON.stringify(['logo', destination, objectPath]), async () =>
-    new Uint8Array(await readReactionAsset('logo-library', objectPath, storage)));
+  const bytes = await readImageBytes(JSON.stringify(['logo', objectPath]), async () =>
+    new Uint8Array(await readReactionAsset('logo-library', objectPath)));
   return bytes!;
 }

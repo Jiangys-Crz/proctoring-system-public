@@ -2,9 +2,8 @@ import sharp from 'sharp';
 import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
 import { prisma } from './db';
-import { storeReactionAsset, reactionAssetFilename } from './reaction-presentation';
-import { reactionObjectBytes } from './reaction-storage-budget';
-import { getStorageSettings } from './settings';
+import { ensureLocalOrganizationLogo, organizationLogoLocalStorage, storeReactionAsset, reactionAssetFilename } from './reaction-presentation';
+import { getStorageSettings, type StorageSettings } from './settings';
 import { queueFailedMedia } from './unpublished-media';
 import { UploadSecurityError } from './upload-security';
 import { reactionLogoSelection, type OrganizationContext } from './reaction-render-settings';
@@ -61,36 +60,56 @@ export async function selectDefaultOrganizationLogo(logoId: string | null) {
   });
 }
 
-async function syncCatalog(actor: string) {
-  const before = await getReactionBranding();
-  const rows = await readAssociationOrganizations();
-  const requestedFiles = new Set(rows.map(item => item.fileId));
-  const previousIds = [...new Set(before.organizations.filter(item => requestedFiles.has(item.fileId)).map(item => item.logoId))];
-  const existing = await prisma.reactionLogo.findMany({
-    where: { id: { in: previousIds }, archivedAt: null }, select: { id: true, objectPath: true },
+async function existingCatalogFiles(catalog: Catalog, storage: StorageSettings) {
+  const logoIds = [...new Set(catalog.organizations.map(item => item.logoId))];
+  const entries = await prisma.reactionLogo.findMany({
+    where: { id: { in: logoIds }, archivedAt: null }, select: { id: true, objectPath: true },
   });
-  const available = new Set(await inBatches(existing, async logo => {
-    try { return await reactionObjectBytes(logo.objectPath) > 0n ? logo.id : null; }
-    catch (cause) {
-      const error = cause as NodeJS.ErrnoException & { $metadata?: { httpStatusCode?: number } };
-      if (error.code === 'ENOENT' || error.$metadata?.httpStatusCode === 404) return null;
-      throw cause;
+  const localStorage = organizationLogoLocalStorage(storage);
+  const byId = new Map(await inBatches(entries, async row => {
+    let local: boolean;
+    try {
+      local = await ensureLocalOrganizationLogo(row.objectPath, storage);
+    } catch (error) {
+      if (storage.provider !== 'S3') throw error;
+      // During sync the official file ID is a second source for a missing
+      // local copy if the old bucket is unavailable. Local I/O errors still fail.
+      local = await ensureLocalOrganizationLogo(row.objectPath, localStorage);
     }
+    return [row.id, { ...row, local }] as const;
   }));
-  const reusable = new Map(before.organizations.filter(item => available.has(item.logoId)).map(item => [item.fileId, item.logoId]));
-  const missing = [...requestedFiles].filter(id => !reusable.has(id));
-  const storage = await getStorageSettings();
+  const files = new Map<number, { id: string; objectPath: string; local: boolean }>();
+  for (const item of catalog.organizations) {
+    const logo = byId.get(item.logoId);
+    if (logo && (!files.has(item.fileId) || logo.local)) files.set(item.fileId, logo);
+  }
+  return files;
+}
+
+async function syncCatalog(actor: string) {
+  const [before, storage] = await Promise.all([getReactionBranding(), getStorageSettings()]);
+  // Existing objects can be copied from the previous storage even when the
+  // association directory is unreachable. Published identifiers stay valid.
+  const existing = await existingCatalogFiles(before, storage);
+  const rows = await readAssociationOrganizations();
+  const fileIds = [...new Set(rows.map(item => item.fileId))];
+  const local = organizationLogoLocalStorage(storage);
   const staged = new Map<number, string>();
   try {
-    await inBatches(missing, async fileId => {
+    await inBatches(fileIds.filter(id => !existing.get(id)?.local), async fileId => {
+      const previous = existing.get(fileId);
       const file = await readAssociationLogo(fileId);
-      const { path } = await storeReactionAsset('logo-library', file, 'logo', { storage, officialLogo: true });
-      staged.set(fileId, path);
+      const { path } = await storeReactionAsset('logo-library', file, 'logo', {
+        storage: local, officialLogo: true, officialLogoPath: previous?.objectPath,
+      });
+      // A repaired path already belongs to its original row, even if this
+      // catalog refresh loses a race or fails before committing.
+      if (!previous) staged.set(fileId, path);
     });
     await mutateCatalog(async (value, tx) => {
       if (value.syncedAt !== before.syncedAt) throw new UploadSecurityError('组织目录刚刚由其他任务更新，请刷新', 409);
       const defaultOrg = value.organizations.find(item => item.logoId === value.defaultLogoId);
-      const ids = new Map(reusable);
+      const ids = new Map([...existing].map(([fileId, row]) => [fileId, row.id]));
       const firstByFile = new Map(rows.map(row => [row.fileId, row]));
       const entries = [...staged];
       for (let index = 0; index < entries.length; index += 200) {
@@ -113,7 +132,7 @@ async function syncCatalog(actor: string) {
       value.syncedAt = new Date().toISOString();
     });
   } catch (error) {
-    await queueFailedMedia([...staged.values()], storage, undefined, actor);
+    await queueFailedMedia([...staged.values()], local, undefined, actor);
     throw error;
   }
 }
@@ -124,9 +143,24 @@ export function syncOrganizationCatalog(actor: string) {
   return activeSync;
 }
 
+let verifiedLocalCatalog: string | undefined;
+
 export async function refreshOrganizationCatalogIfDue() {
-  const { syncedAt } = await getReactionBranding();
-  if (!syncedAt || Date.now() - Date.parse(syncedAt) >= 86400000) await syncOrganizationCatalog('association-organization-sync');
+  const catalog = await getReactionBranding();
+  const actor = 'association-organization-sync';
+  if (!catalog.syncedAt || Date.now() - Date.parse(catalog.syncedAt) >= 86400000) {
+    await syncOrganizationCatalog(actor);
+    return;
+  }
+  const storage = await getStorageSettings();
+  const revision = JSON.stringify([catalog.syncedAt, storage.provider, storage.localUploadDir]);
+  if (verifiedLocalCatalog === revision) return;
+  const existing = await existingCatalogFiles(catalog, storage);
+  if (catalog.organizations.some(item => !existing.get(item.fileId)?.local)) {
+    await syncOrganizationCatalog(actor);
+  } else {
+    verifiedLocalCatalog = revision;
+  }
 }
 
 export async function resolveReactionBrandingLogo(organizationName: string | null, context?: OrganizationContext) {

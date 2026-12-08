@@ -21,6 +21,14 @@ try {
   const admin = await prisma.user.findFirstOrThrow({ where: { role: 'SUPER_ADMIN', status: 'ACTIVE' } });
   browser = await chromium.launch({ executablePath: process.env.REACTION_CHROME_PATH, headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 1080 }, reducedMotion: 'reduce' });
+  const origin = new URL(base).origin;
+  const externalOrigins = new Set<string>();
+  await context.route('**/*', route => {
+    const target = new URL(route.request().url()).origin;
+    if (target === origin) return route.continue();
+    externalOrigins.add(target);
+    return route.abort();
+  });
   await context.addCookies([{ name: 'cwnupaa_proctor_session', value: createSessionToken(admin), url: base, httpOnly: true }]);
   const page = await context.newPage();
   page.setDefaultNavigationTimeout(90_000);
@@ -31,7 +39,7 @@ try {
   assert.equal(response?.status(), 200);
   await panel.getByRole('heading', { name: '组织管理', exact: true }).waitFor();
   assert.equal(await panel.locator('input[type=file]').count(), 0);
-  assert.equal(await panel.getByRole('link', { name: '协会官网' }).getAttribute('href'), 'https://example.org');
+  assert.equal(await panel.getByRole('link', { name: '协会官网' }).count(), 0);
 
   const synchronize = panel.getByRole('button', { name: '同步组织', exact: true });
   const [syncResponse] = await Promise.all([
@@ -54,6 +62,8 @@ try {
   let thumbnailBytes = 0, originalBytes = 0;
   for (const source of new Set(view.organizations.map(item => item.previewUrl))) {
     const fullUrl = new URL(source, base), thumbUrl = new URL(source + '?size=thumbnail', base);
+    assert.equal(fullUrl.origin, origin);
+    assert.equal(thumbUrl.origin, origin);
     const original = await fetch(fullUrl, { headers: { cookie } });
     assert.equal(original.status, 200);
     assert.equal(original.headers.get('content-type'), 'image/png');
@@ -97,17 +107,20 @@ try {
   await page.reload();
   await firstLogo.waitFor();
 
-  await panel.getByRole('img').evaluateAll(async elements => {
+  const origins = await panel.getByRole('img').evaluateAll(async elements => {
     await Promise.all(elements.map(async element => {
       const image = element as HTMLImageElement;
       image.loading = 'eager';
       await image.decode();
     }));
+    return elements.map(element => new URL((element as HTMLImageElement).currentSrc).origin);
   });
+  assert.ok(origins.length > 0 && origins.every(source => source === origin));
   await panel.screenshot({ path: path.join(output, 'system-organizations.png') });
   await page.setViewportSize({ width: 390, height: 844 });
   assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'Organization panel must fit narrow viewport');
   await panel.screenshot({ path: path.join(output, 'system-organizations-mobile.png') });
+  assert.deepEqual([...externalOrigins], [], 'Organization management must work using the proctoring origin alone');
   assert.deepEqual(errors, []);
   console.log(`Verified ${view.organizations.length} synchronized organizations, LOGO preview, directory search, default options, sync failure and mobile layout.`);
 } finally {

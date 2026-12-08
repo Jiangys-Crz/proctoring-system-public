@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { open, realpath } from 'node:fs/promises';
+import path from 'node:path';
 import sharp from 'sharp';
 import { z } from 'zod';
-import type { StorageSettings } from './settings';
+import { getStorageSettings, type StorageSettings } from './settings';
 import { readStoredImage, StoredImageReadError } from './stored-image-read';
 import { processMedia } from './media-processing';
 import { storeBuffer } from './storage';
@@ -67,18 +70,98 @@ export async function resolveReactionLogoAsset(examId: string, reference?: React
   return { path: row.objectPath, logoId: row.id, archived: Boolean(row.archivedAt) };
 }
 
+const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex');
+const pngEnd = Buffer.from('0000000049454e44ae426082', 'hex');
+
+export function organizationLogoLocalStorage({ localUploadDir }: StorageSettings): StorageSettings {
+  return { provider: 'LOCAL', localUploadDir, s3: { region: 'auto', forcePathStyle: true } };
+}
+
+function localFileMissing(error: unknown) {
+  return (error as NodeJS.ErrnoException | null)?.code === 'ENOENT';
+}
+
+function s3ObjectMissing(error: unknown) {
+  const e = error as { name?: string; $metadata?: { httpStatusCode?: number } } | null;
+  return e?.$metadata?.httpStatusCode === 404 && (e.name === 'NoSuchKey' || e.name === 'NotFound');
+}
+
+async function readPng(key: string, storage?: StorageSettings) {
+  const data = await readStoredImage(key, REACTION_ASSET_MAX_BYTES, storage);
+  if (!data.subarray(0, pngSignature.length).equals(pngSignature)) throw new UploadSecurityError('素材无效，请重新上传', 400);
+  return data;
+}
+
+/** Preserve the original key and bytes so that even archived exam bindings survive migration. */
+async function copyLegacyLogo(key: string, filename: string, storage: StorageSettings, replaceIncomplete: boolean) {
+  const data = await readPng(key, storage);
+  if (!data.subarray(-pngEnd.length).equals(pngEnd)) throw new UploadSecurityError('组织 LOGO 文件不完整', 400);
+  await processMedia(async () => {
+    try {
+      await sharp(data, { limitInputPixels: MAX_PIXELS, failOn: 'warning' }).raw().toBuffer();
+    } catch { throw new UploadSecurityError('组织 LOGO 文件无法解码', 400); }
+  });
+  await storeBuffer(data, { prefix: 'reactions/logo-library/assets', filename, contentType: 'image/png', stableName: true, immutable: !replaceIncomplete }, organizationLogoLocalStorage(storage));
+  return data;
+}
+
+/** A catalog refresh checks only the PNG boundaries for already local files. */
+async function localLogoState(key: string, storage: StorageSettings) {
+  try {
+    const root = await realpath(path.resolve(/* turbopackIgnore: true */ process.cwd(), storage.localUploadDir || './uploads'));
+    const file = await realpath(path.join(root, key));
+    if (!file.startsWith(root + path.sep)) throw new UploadSecurityError('素材存储路径无效', 403);
+    const handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile()) throw new UploadSecurityError('素材存储路径无效', 400);
+      if (info.size < pngSignature.length + pngEnd.length || info.size > REACTION_ASSET_MAX_BYTES) return 'incomplete';
+      const head = Buffer.alloc(pngSignature.length), tail = Buffer.alloc(pngEnd.length);
+      await handle.read(head, 0, head.length, 0);
+      await handle.read(tail, 0, tail.length, info.size - tail.length);
+      return head.equals(pngSignature) && tail.equals(pngEnd) ? 'complete' : 'incomplete';
+    } finally { await handle.close(); }
+  } catch (error) {
+    if (localFileMissing(error)) return 'missing';
+    throw error;
+  }
+}
+
+export async function ensureLocalOrganizationLogo(key: string, storage: StorageSettings): Promise<boolean> {
+  const filename = reactionAssetFilename('logo-library', key);
+  const state = await localLogoState(key, storage);
+  if (state === 'complete') return true;
+  if (storage.provider !== 'S3') return false;
+  try { await copyLegacyLogo(key, filename, storage, state === 'incomplete'); return true; }
+  catch (error) { if (s3ObjectMissing(error)) return false; throw error; }
+}
+
 /** Bounded, authorized callers only. The URL never chooses a raw storage key. */
 export async function readReactionAsset(examId: string, key: string, storage?: StorageSettings) {
-  reactionAssetFilename(examId, key);
-  let buffer: Buffer;
-  try { buffer = await readStoredImage(key, REACTION_ASSET_MAX_BYTES, storage); }
+  const filename = reactionAssetFilename(examId, key);
+  try {
+    if (examId !== 'logo-library') return await readPng(key, storage);
+    const settings = storage ?? await getStorageSettings();
+    try {
+      const data = await readPng(key, organizationLogoLocalStorage(settings));
+      if (!data.subarray(-pngEnd.length).equals(pngEnd)) throw new UploadSecurityError('组织 LOGO 文件不完整', 400);
+      return data;
+    } catch (error) {
+      if (settings.provider !== 'S3') throw error;
+      if (localFileMissing(error)) return await copyLegacyLogo(key, filename, settings, false);
+      // Only malformed or empty image data qualifies for replacement. A local
+      // permission error, directory, read timeout, or unsafe path must surface.
+      const invalidImage = error instanceof UploadSecurityError && error.status === 400
+        || error instanceof StoredImageReadError && (error.status === 404 || error.status === 413);
+      if (!invalidImage || await localLogoState(key, settings) !== 'incomplete') throw error;
+      return await copyLegacyLogo(key, filename, settings, true);
+    }
+  }
   catch (error) {
     if (error instanceof StoredImageReadError) throw new UploadSecurityError(error.message, error.status);
     if (error && typeof error === 'object' && ('code' in error && ['ENOENT', 'ENOTDIR'].includes(String(error.code)) || '$metadata' in error && (error.$metadata as { httpStatusCode?: number })?.httpStatusCode === 404)) throw new UploadSecurityError('素材不存在，请重新上传', 404);
     throw error;
   }
-  if (buffer.length > REACTION_ASSET_MAX_BYTES || buffer.length < 8 || !buffer.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) throw new UploadSecurityError('素材无效，请重新上传', 400);
-  return buffer;
 }
 export async function validateReactionPresentationAssets(examId: string, value: ReactionPresentation) {
   // Sequential bounded reads avoid decoding/loading a hundred files at once.
@@ -98,7 +181,12 @@ export async function validateReactionPresentationAssets(examId: string, value: 
   }
 }
 
-export async function storeReactionAsset(examId: string, file: File, kind: 'background' | 'logo', options: { storage?: StorageSettings; signal?: AbortSignal; officialLogo?: boolean } = {}) {
+export async function storeReactionAsset(examId: string, file: File, kind: 'background' | 'logo', options: { storage?: StorageSettings; signal?: AbortSignal; officialLogo?: boolean; officialLogoPath?: string } = {}) {
+  const library = examId === 'logo-library';
+  const restore = options.officialLogoPath !== undefined;
+  if (restore && (!library || kind !== 'logo' || !options.officialLogo)) throw new UploadSecurityError('只能按原路径恢复官网组织 LOGO', 400);
+  const filename = restore ? reactionAssetFilename('logo-library', options.officialLogoPath!) : `${randomUUID()}.png`;
+  reactionAssetKey(examId, filename);
   const mimeFormats: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpeg', 'image/webp': 'webp' };
   if (options.officialLogo) mimeFormats['image/gif'] = 'gif';
   if (!mimeFormats[file.type] || file.size === 0) throw new UploadSecurityError('仅支持 PNG、JPEG、WebP 图片');
@@ -120,8 +208,7 @@ export async function storeReactionAsset(examId: string, file: File, kind: 'back
     }
   }, options.signal);
   if (image.length > REACTION_ASSET_MAX_BYTES) throw new UploadSecurityError('处理后的图片超过 4 MiB，请降低图片尺寸', 413);
-  const filename = `${randomUUID()}.png`;
-  reactionAssetKey(examId, filename);
-  const stored = await storeBuffer(image, { filename, contentType: 'image/png', prefix: `reactions/${examId}/assets`, stableName: true, immutable: true }, options.storage);
+  const destination = library ? organizationLogoLocalStorage(options.storage ?? await getStorageSettings()) : options.storage;
+  const stored = await storeBuffer(image, { filename, contentType: 'image/png', prefix: `reactions/${examId}/assets`, stableName: true, immutable: !restore }, destination);
   return { path: stored.objectPath, assetId: filename, previewUrl: `/api/exams/${encodeURIComponent(examId)}/reactions/assets?asset=${filename}` };
 }
