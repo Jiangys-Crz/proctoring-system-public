@@ -165,7 +165,16 @@ async function main() {
       assert.equal(data.find((row: any) => row.id === rows[9].id).code, rows[9].code);
       assert.equal(data.find((row: any) => row.id === rows[9].id).status, 22);
     }
-    await prisma.exam.update({ where: { id: examId }, data: { contestRule: 'KS' } });
+    const patch = (endpoint: string, body: object) => fetch(base + path + endpoint, {
+      method: 'PATCH', headers: { ...headers, origin: base, 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const changed = await patch('', { contestRule: 'KS' });
+    assert.equal(changed.status, 200, await changed.clone().text());
+    assert.equal((await changed.json()).data.contestRule, 'KS');
+    assert.equal((await fetch(base + path + '/grading', { headers })).status, 403);
+    const ended = await patch('', { durationMinutes: 1 });
+    assert.equal(ended.status, 200, await ended.clone().text());
+    await prisma.candidate.update({ where: { id: candidates[0].id }, data: { ranked: false } });
     const grading = await fetch(`${base}${path}/grading`, { headers });
     assert.equal(grading.status, 200, await grading.clone().text());
     const { data } = await grading.json();
@@ -174,6 +183,20 @@ async function main() {
     assert.equal(latest.submissionId, rows[9].id);
     assert.equal(latest.status, 22, 'latest pending KS submission cannot fall back to an older score');
     assert.equal(latest.code, rows[9].code);
+    const grade = (submissionId: string, score: number | null) => patch('/grading', { submissionId, score });
+    assert.equal((await grade(rows[8].id, 75)).status, 409);
+    for (const score of [72.25, 0, null]) {
+      const saved = await grade(latest.submissionId, score);
+      assert.equal(saved.status, 200, await saved.clone().text());
+      const reread: Response = await fetch(base + path + '/grading', { headers });
+      assert.equal(reread.status, 200);
+      const row = (await reread.json()).data.rows.find((item: any) => item.candidate.id === candidates[0].id);
+      assert.equal(row.rank, null);
+      assert.equal(row.cells[0].manualScore, score);
+      assert.equal(row.totalScore, score ?? row.cells[0].systemScore);
+    }
+    await prisma.examProblem.update({ where: { id: problem.id }, data: { problemType: 'objective' } });
+    assert.equal((await grade(latest.submissionId, 1)).status, 400);
     for (const endpoint of ['submissions', 'grading']) {
       assert.equal((await fetch(`${base}${path}/${endpoint}`, { headers: outsiderHeaders })).status, 403);
       assert.equal((await fetch(`${base}${path}/${endpoint}`)).status, 401);

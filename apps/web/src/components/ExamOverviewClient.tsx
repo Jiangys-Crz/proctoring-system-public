@@ -223,7 +223,10 @@ export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRec
       { id: 'submissions', label: '所有提交', icon: Flag, href: base + '/submissions', current: view === 'submissions' },
       { id: 'leaderboard', label: '排行榜', icon: BarChart3, href: base + '/leaderboard', current: view === 'leaderboard' },
       { id: 'code-check', label: '代码查重', icon: CopyCheck, href: base + '/code-check' },
-      ...(exam.contestRule === 'KS' ? [{ id: 'grading', label: '人工评卷', icon: FileCheck, href: base + '/grading' }] : []),
+      ...(exam.contestRule === 'KS' ? [{
+        id: 'grading', label: remaining > 0 ? '人工评分（考试结束后开放）' : '人工评分',
+        icon: FileCheck, href: base + '/grading', disabled: remaining > 0,
+      }] : []),
     ] });
     if (!browser) {
       const hint = remaining > 0 ? '考试结束后可导出' : undefined;

@@ -16,7 +16,7 @@ export async function saveExam(input: ExamSettingsInput & { reactionLogoMatchBy?
   const userId = typeof actor === 'string' ? actor : actor.id;
   const { administratorIds, problemIds, scoreboardFrozenAt: _frozen, ...fields } = input;
   const nativeRule = ContestRuleSchema.safeParse(input.contestRule).success;
-  if (!examId && !nativeRule) throw new ExamSettingsError('新考试仅支持 OI、IOI、GPLT 和 XCPC 赛制');
+  if (!examId && !nativeRule) throw new ExamSettingsError(`新考试仅支持 ${ContestRuleSchema.options.join('、')} 赛制`);
   const settings = normalizeExamSettings(input);
   const browser = isBrowserExam(input.platform);
   const hydro = input.platform === 'HYDRO_BROWSER' ? await getHydroSettings() : null;

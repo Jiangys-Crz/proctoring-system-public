@@ -67,6 +67,23 @@ async function getGrading(_request: Request, context: { params: Promise<{ id: st
     const rankByExamNumber = new Map(ranking.rows.map(row => [row.username, row]));
     const rows = exam.candidates.map(candidate => {
       const ranked = rankByExamNumber.get(candidate.examNumber);
+      const cells = exam.problems.map(problem => {
+        const submission = latest.get(`${candidate.id}:${problem.id}`);
+        if (!submission) return null;
+        const systemScore = scaledSubmissionScore('KS', submission.score, problem.score, problem.hydroScore);
+        return {
+          submissionId: submission.id,
+          status: submission.status,
+          statusText: submission.statusText,
+          systemScore,
+          manualScore: submission.manualScore,
+          effectiveScore: submission.manualScore ?? systemScore,
+          manualScoreUpdatedAt: submission.manualScoreUpdatedAt,
+          lang: submission.lang,
+          code: submission.code,
+          createdAt: submission.createdAt,
+        };
+      });
       return {
         candidate: {
           id: candidate.id,
@@ -77,24 +94,8 @@ async function getGrading(_request: Request, context: { params: Promise<{ id: st
           institution: candidate.school || candidate.college || '',
         },
         rank: ranked?.rank ?? null,
-        totalScore: ranked?.score ?? 0,
-        cells: exam.problems.map(problem => {
-          const submission = latest.get(`${candidate.id}:${problem.id}`);
-          if (!submission) return null;
-          const systemScore = scaledSubmissionScore('KS', submission.score, problem.score, problem.hydroScore);
-          return {
-            submissionId: submission.id,
-            status: submission.status,
-            statusText: submission.statusText,
-            systemScore,
-            manualScore: submission.manualScore,
-            effectiveScore: submission.manualScore ?? systemScore,
-            manualScoreUpdatedAt: submission.manualScoreUpdatedAt,
-            lang: submission.lang,
-            code: submission.code,
-            createdAt: submission.createdAt,
-          };
-        }),
+        totalScore: cells.reduce((total, cell) => total + (cell?.effectiveScore ?? 0), 0),
+        cells,
       };
     }).sort((a, b) => (a.rank ?? Number.MAX_SAFE_INTEGER) - (b.rank ?? Number.MAX_SAFE_INTEGER)
       || (a.candidate.examNumber < b.candidate.examNumber ? -1 : a.candidate.examNumber > b.candidate.examNumber ? 1 : 0));

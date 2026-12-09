@@ -127,15 +127,15 @@ test('event formats enforce their account models and preserve LANQIAO', () => {
   assert.equal(canViewTeamSubmissions({ contestRule: 'GPLT', contestType: 'TEAM', teamAccountMode: 'MEMBER_ACCOUNTS', allowTeamSubmissionView: true }), true);
   assert.equal(canViewTeamSubmissions({ contestRule: 'XCPC', contestType: 'TEAM', teamAccountMode: 'MEMBER_ACCOUNTS', allowTeamSubmissionView: true }), true);
 });
-test('new exams accept four native rules and legacy solo formats remain individual', () => {
+test('new exams accept KS and the existing native rules while solo formats remain individual', () => {
   for (const contestRule of ['KS', 'OI', 'IOI', 'LANQIAO'] as const) {
     const result = normalizeExamSettings({ ...base, contestRule, contestType: 'TEAM', teamAccountMode: 'TEAM_ACCOUNT', allowTeamSubmissionView: true, leaderOnlySubmission: true });
     assert.deepEqual([result.contestType, result.teamAccountMode, result.allowTeamSubmissionView, result.leaderOnlySubmission], ['INDIVIDUAL', 'MEMBER_ACCOUNTS', false, false]);
   }
-  for (const rule of ['OI', 'IOI', 'GPLT', 'XCPC']) {
+  for (const rule of ['OI', 'IOI', 'GPLT', 'XCPC', 'KS']) {
     assert.equal(CreateExamSchema.parse({ ...base, contestRule: rule }).contestRule, rule);
   }
-  for (const rule of ['LANQIAO', 'KS', 'ACM', 'OTHER']) {
+  for (const rule of ['LANQIAO', 'ACM', 'OTHER']) {
     assert.equal(CreateExamSchema.safeParse({ ...base, contestRule: rule }).success, false);
   }
 });

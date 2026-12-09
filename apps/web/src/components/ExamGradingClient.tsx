@@ -86,6 +86,7 @@ export function ExamGradingClient({ examId }: { examId: string }) {
   function closeGrade() {
     if (saving) return;
     setSelected(null);
+    setError('');
     setMessage('');
   }
 
@@ -126,7 +127,7 @@ export function ExamGradingClient({ examId }: { examId: string }) {
   return <div className="exam-workspace-page ks-grading-page">
     <main className="exam-workspace-content" aria-label="KS 评卷">
       {back}
-      {error ? <div className="exam-editor-error" role="alert">{error}</div> : null}
+      {error && !selection ? <div className="exam-editor-error" role="alert">{error}</div> : null}
       <section className="exam-overview-card ks-grade-sheet">
         <div className="exam-card-heading"><FileCheck size={19} /><h2>考试成绩表</h2><span>点击非客观题分数进入评卷</span></div>
         <div className="ks-grade-table-wrap"><table className="ks-grade-table"><thead><tr><th className="ks-grade-rank">Rk</th><th className="ks-grade-candidate">考生</th><th className="ks-grade-total">总分</th>{data.problems.map(problem => <th key={problem.id}><span>{problem.label}</span><small>{formatScore(problem.score)} 分</small></th>)}</tr></thead><tbody>{data.rows.map(row => <tr key={row.candidate.id}><td className="ks-grade-rank">{row.rank ?? '—'}</td><td className="ks-grade-candidate"><strong>{row.candidate.teamName || row.candidate.name || row.candidate.examNumber}</strong><small>{row.candidate.examNumber}{row.candidate.institution ? ` · ${row.candidate.institution}` : ''}</small></td><td className="ks-grade-total">{formatScore(row.totalScore)}</td>{data.problems.map((problem, index) => {
@@ -142,6 +143,7 @@ export function ExamGradingClient({ examId }: { examId: string }) {
       <div className="ks-grading-split">
         <article className="ks-grading-problem"><div className="ks-grading-pane-title"><span>PROBLEM</span><h3>题目内容</h3></div><div className="ks-grading-statement"><HydroProblemStatement content={selection.problem.content} html={selection.problem.html} problemId={selection.problem.hydroProblemId} /></div></article>
         <aside className="ks-grading-submission"><div className="ks-grading-score-panel"><div><span>系统评测分</span><strong>{formatScore(selection.cell.systemScore)} / {formatScore(selection.problem.score)}</strong></div><label><span>人工评分</span><div><input type="number" min="0" max={selection.problem.score} step="0.01" value={draft} onChange={event => setDraft(event.target.value)} placeholder={`0 - ${selection.problem.score}`} disabled={saving} /><em>/ {formatScore(selection.problem.score)}</em></div></label><button type="button" className="ks-grade-save" onClick={() => void saveGrade(Number(draft))} disabled={saving || !draft.trim()}>{saving ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />}{saving ? '保存中…' : '保存评分'}</button><button type="button" className="ks-grade-reset" onClick={() => void saveGrade(null)} disabled={saving || selection.cell.manualScore === null}><RotateCcw size={15} />恢复系统分</button></div>
+          {error ? <div className="exam-editor-error" role="alert">{error}</div> : null}
           {message ? <div className="ks-grade-message">{message}</div> : null}
           <div className="ks-grading-pane-title code"><span>SUBMISSION</span><h3>提交代码</h3><small>{languageName(selection.cell.lang)} · {selection.cell.lang}</small></div>
           <CodePreview code={selection.cell.code || '暂无提交内容'} language={selection.cell.lang} showLineNumbers copyable className="ks-grading-code" />

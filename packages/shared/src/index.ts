@@ -24,7 +24,7 @@ export type ContestType = z.infer<typeof ContestTypeSchema>;
 export const TeamAccountModeSchema = z.enum(['MEMBER_ACCOUNTS', 'TEAM_ACCOUNT']);
 export type TeamAccountMode = z.infer<typeof TeamAccountModeSchema>;
 
-export const NATIVE_CONTEST_RULES = ['OI', 'IOI', 'GPLT', 'XCPC'] as const;
+export const NATIVE_CONTEST_RULES = ['OI', 'IOI', 'GPLT', 'XCPC', 'KS'] as const;
 export const ContestRuleSchema = z.enum(NATIVE_CONTEST_RULES);
 export type ContestRule = z.infer<typeof ContestRuleSchema>;
 
