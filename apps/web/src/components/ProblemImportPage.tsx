@@ -44,7 +44,9 @@ export function ProblemImportPage({ maxBytes }: { maxBytes: number }) {
     <div className={styles.layout}>
       <form onSubmit={submit} className={styles.panel} aria-busy={busy}>
         <label htmlFor="hydro-package"><FileArchive size={19} aria-hidden="true" />选择题包</label>
-        <p id="hydro-package-format">HydroOJ 格式的 ZIP 文件，最大 {limit} MiB。</p>
+        <p id="hydro-package-format">HydroOJ 格式的 ZIP 文件，最大 {limit} MiB。
+          <a href="/guide/《题目导入格式要求》.md" download="《题目导入格式要求》.md">下载《题目导入格式要求》</a>
+        </p>
         <input id="hydro-package" aria-describedby="hydro-package-format" ref={input} type="file" accept=".zip,application/zip" disabled={busy}
           onChange={event => {
             const selected = event.currentTarget.files?.[0];
