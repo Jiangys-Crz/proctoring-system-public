@@ -8,6 +8,7 @@ import { ExamSubmissionDetail } from './ExamSubmissionDetail';
 import styles from './ExamSubmissionsPanel.module.css';
 import { startVisiblePolling } from './monitor-polling';
 import { problemLabel } from '@/lib/contest-rules';
+import { submissionVerdictOptions } from '@/lib/submission-verdicts';
 
 import { resultText, resultTone, type Submission, type Cursor, type Page } from './exam-submission-list';
 
@@ -19,6 +20,7 @@ export function ExamSubmissionsPanel({ examId, total, problems }: { examId: stri
   const [keyword, setKeyword] = useState('');
   const [composing, setComposing] = useState(false);
   const [problemId, setProblemId] = useState('');
+  const [status, setStatus] = useState('');
   const [cursors, setCursors] = useState<(Cursor | null)[]>([null]);
   const [selected, setSelected] = useState<Submission | null>(null);
   const closeDetail = useCallback(() => setSelected(null), []);
@@ -38,6 +40,7 @@ export function ExamSubmissionsPanel({ examId, total, problems }: { examId: stri
   const params = new URLSearchParams({ view: 'page', ...cursor });
   if (keyword) params.set('q', keyword);
   if (problemId) params.set('problemId', problemId);
+  if (status) params.set('status', status);
   const url = base + '?' + params.toString();
   const [result, setResult] = useState<{ url: string; page: Page }>();
   const page = result?.url === url ? result.page : undefined;
@@ -62,6 +65,11 @@ export function ExamSubmissionsPanel({ examId, total, problems }: { examId: stri
     poller.current = task;
     return () => { task.stop(); poller.current = null; };
   }, [url, detailOpen]);
+
+  function resetFilteredPage() {
+    if (!composing) setKeyword(draft.trim());
+    setCursors([null]);
+  }
   async function actOnSubmission(submission: Submission, action: 'rejudge' | 'ignore') {
     if (submissionAction || bulkRejudging) return;
     if (action === 'ignore' && !window.confirm('确认取消这条递交的成绩？该记录会保留，但不再计入排行榜。')) return;
@@ -109,8 +117,7 @@ export function ExamSubmissionsPanel({ examId, total, problems }: { examId: stri
         <div className="exam-list-filters">
           <select aria-label="筛选题目" value={problemId} onChange={event => {
             setProblemId(event.target.value);
-            setKeyword(draft.trim());
-            setCursors([null]);
+            resetFilteredPage();
           }}>
             <option value="">全部题目</option>
             {problems.map(problem => <option key={problem.id} value={problem.id}>
@@ -118,8 +125,17 @@ export function ExamSubmissionsPanel({ examId, total, problems }: { examId: stri
             </option>)}
           </select>
         </div>
-        {(draft || problemId) && <button type="button" className="button secondary" onClick={() => {
-          setDraft(''); setKeyword(''); setProblemId(''); setCursors([null]);
+        <div className="exam-list-filters">
+          <select aria-label="筛选判题结果" value={status} onChange={event => {
+            setStatus(event.target.value);
+            resetFilteredPage();
+          }}>
+            <option value="">全部判题结果</option>
+            {submissionVerdictOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+          </select>
+        </div>
+        {(draft || problemId || status) && <button type="button" className="button secondary" onClick={() => {
+          setDraft(''); setKeyword(''); setProblemId(''); setStatus(''); setCursors([null]);
         }}>清除筛选</button>}
       </div>
       {(error || readError) && <div className="exam-editor-error" role="alert">{error || readError}</div>}
@@ -151,7 +167,7 @@ export function ExamSubmissionsPanel({ examId, total, problems }: { examId: stri
           <td>{submission.passedTestCases} / {submission.totalTestCases}</td>
           <td><button type="button" className={styles.view} aria-haspopup="dialog" onClick={() => setSelected(submission)}>查看提交内容</button></td>
         </tr>;
-      })}</tbody></table>{page && !submissions.length ? <div className="exam-overview-empty">{keyword || problemId ? '没有符合筛选条件的提交' : '暂无递交记录'}</div> : null}</div>}
+      })}</tbody></table>{page && !submissions.length ? <div className="exam-overview-empty">{keyword || problemId || status ? '没有符合筛选条件的提交' : '暂无递交记录'}</div> : null}</div>}
       {(cursors.length > 1 || page?.next) && <nav className="exam-card-heading-actions" aria-label="提交记录翻页">
         <button type="button" disabled={cursors.length === 1} onClick={() => setCursors(previous => previous.slice(0, -1))}>上一页</button>
         <span>第 {cursors.length} 页</span>

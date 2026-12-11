@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
 
 function escapeHtml(value: string) { return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 const keywordGroups: Record<string, string> = {
@@ -31,41 +31,59 @@ export function highlightCode(source: string, language = '') {
   return html + escapeHtml(source.slice(cursor));
 }
 
-export function CodePreview({ code, language, className = '', copyable = false, toolbarLabel, languageLabel, showLineNumbers = false }: { code: string; language?: string; className?: string; copyable?: boolean; toolbarLabel?: string; languageLabel?: string; showLineNumbers?: boolean }) {
-  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
-  function legacyCopy() {
-    const textarea = document.createElement('textarea');
-    textarea.value = code;
-    textarea.setAttribute('readonly', '');
-    textarea.style.position = 'fixed';
-    textarea.style.left = '-9999px';
-    textarea.style.top = '0';
-    document.body.appendChild(textarea);
-    textarea.focus();
+function copyWithSelection(text: string, button: HTMLButtonElement) {
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.readOnly = true;
+  textarea.style.cssText = 'position:fixed;left:-9999px;top:0';
+  // Elements outside the active modal dialog are inert and cannot be selected.
+  (button.closest('dialog[open]') ?? document.body).appendChild(textarea);
+  try {
+    textarea.focus({ preventScroll: true });
     textarea.select();
-    textarea.setSelectionRange(0, textarea.value.length);
-    const succeeded = document.execCommand('copy');
+    return document.execCommand('copy');
+  } finally {
     textarea.remove();
-    return succeeded;
+    button.focus({ preventScroll: true });
   }
-  async function copy() {
-    let succeeded = false;
+}
+
+export function CopyTextButton({ text, label = '复制', className = 'code-copy-button' }: {
+  text: string; label?: string; className?: string;
+}) {
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const reset = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(reset.current), []);
+
+  async function copy(event: MouseEvent<HTMLButtonElement>) {
+    event.preventDefault();
+    event.stopPropagation();
+    const button = event.currentTarget;
+    let copied = false;
     try {
       if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(code);
-        succeeded = true;
+        await navigator.clipboard.writeText(text);
+        copied = true;
       }
-    } catch { /* Use the synchronous fallback below. */ }
-    if (!succeeded) {
-      try { succeeded = legacyCopy(); } catch { succeeded = false; }
+    } catch { /* Use selection copying when clipboard access is denied. */ }
+    if (!copied) {
+      try { copied = copyWithSelection(text, button); } catch { /* Show failure feedback. */ }
     }
-    setCopyState(succeeded ? 'copied' : 'failed');
-    window.setTimeout(() => setCopyState('idle'), 1600);
+    if (!button.isConnected) return;
+    setState(copied ? 'copied' : 'failed');
+    window.clearTimeout(reset.current);
+    reset.current = window.setTimeout(() => setState('idle'), 1600);
   }
+
+  return <button type="button" className={`${className} ${state}`} onClick={copy} aria-live="polite">
+    {state === 'copied' ? '已复制' : state === 'failed' ? '复制失败' : label}
+  </button>;
+}
+
+export function CodePreview({ code, language, className = '', copyable = false, toolbarLabel, languageLabel, showLineNumbers = false }: { code: string; language?: string; className?: string; copyable?: boolean; toolbarLabel?: string; languageLabel?: string; showLineNumbers?: boolean }) {
   const hasToolbar = Boolean(toolbarLabel || languageLabel);
   const lines = code.split('\n');
-  const copyLabel = copyState === 'copied' ? '已复制' : copyState === 'failed' ? '复制失败' : '复制';
-  const copyButton = copyable ? <button type="button" className={`code-copy-button ${copyState}`} onClick={event => { event.preventDefault(); event.stopPropagation(); void copy(); }}>{copyLabel}</button> : null;
+  const copyButton = copyable ? <CopyTextButton text={code} /> : null;
   return <div className={`code-preview-shell${copyable ? ' code-preview-shell-copyable' : ''}${hasToolbar ? ' code-preview-shell-toolbar' : ''} ${className}`}>{hasToolbar ? <div className="code-preview-toolbar">{toolbarLabel ? <span className="code-preview-toolbar-label">{toolbarLabel}</span> : <span />}{languageLabel ? <span className="code-preview-toolbar-language">{languageLabel}</span> : null}{copyButton}</div> : null}<pre className={`code-preview${showLineNumbers ? ' code-preview-with-lines' : ''}`}>{showLineNumbers ? <span className="code-line-numbers" aria-hidden="true">{lines.map((_, index) => <span key={index}>{index + 1}</span>)}</span> : null}<code dangerouslySetInnerHTML={{ __html: highlightCode(code, language) || '&nbsp;' }} /></pre>{copyable && !hasToolbar ? copyButton : null}</div>;
 }
 

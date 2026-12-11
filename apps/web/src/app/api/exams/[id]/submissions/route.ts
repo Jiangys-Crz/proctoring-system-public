@@ -5,7 +5,8 @@ import { prisma } from '@/lib/db';
 import { AuthError, requireUser } from '@/lib/auth';
 import { canManageExam } from '@/lib/permissions';
 import { fail, ok, options, toErrorMessage } from '@/lib/http';
-import { IGNORED_SUBMISSION_STATUS, scaledSubmissionScore } from '@/lib/contest-rules';
+import { scaledSubmissionScore } from '@/lib/contest-rules';
+import { submissionVerdictOptions } from '@/lib/submission-verdicts';
 
 export async function GET(request: Request, context: { params: Promise<{ id: string }> }) {
   try {
@@ -20,6 +21,9 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
       const query = (params.get('q') ?? '').trim();
       const problemId = (params.get('problemId') ?? '').trim();
       if (query.length > 200 || problemId.length > 191) return fail('提交记录筛选条件过长', 400);
+      const status = params.get('status');
+      const verdict = status ? submissionVerdictOptions.find(option => option.value === status) : undefined;
+      if (status && !verdict) return fail('判题结果筛选条件无效', 400);
       // Prisma implements contains with SQL LIKE. Treat wildcard characters in a name or student ID literally.
       const contains = query.replace(/[\\%_]/g, '\\$&');
       const timestamp = params.get('before');
@@ -61,6 +65,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
           examId: id,
           ...history,
           ...(problemId ? { problemId } : {}),
+          ...(verdict ? { status: { in: verdict.statuses } } : {}),
           ...(query ? { candidate: { examId: id, OR: [
             { name: { contains } }, { studentId: { contains } },
             { teamMembers: { contains } }, { teamMemberStudentIds: { contains } },

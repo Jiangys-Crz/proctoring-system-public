@@ -1,3 +1,5 @@
+import { submissionVerdictOptions } from '@/lib/submission-verdicts';
+
 export type Submission = {
   id: string; lang: string; status: number; statusText: string | null; score: number;
   passedTestCases: number; totalTestCases: number; createdAt: string;
@@ -9,8 +11,8 @@ export type Cursor = { before: string; beforeId: string };
 export type Page = { rows: Submission[]; next: Cursor | null };
 
 export function resultText(submission: Submission) {
-  if ([0, 20, 21, 22].includes(submission.status)) return submission.statusText || '等待评测';
-  return submission.statusText || (submission.status === 1 ? '答案正确' : `状态 ${submission.status}`);
+  return submission.statusText || submissionVerdictOptions.find(option => option.statuses.includes(submission.status))?.label
+    || `状态 ${submission.status}`;
 }
 
 export function resultTone(status: number) {

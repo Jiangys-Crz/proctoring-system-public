@@ -1,3 +1,5 @@
+export { getBoardScoreLevel } from './boardScoreColors';
+
 export const GPLT_GROUPS = ['星芒初绽', '长风破浪', '凌霄问鼎'] as const;
 export const LANQIAO_GROUPS = ['C/C++程序设计', 'Python程序设计', 'Java软件开发'] as const;
 export const XCPC_PARTICIPATION = [

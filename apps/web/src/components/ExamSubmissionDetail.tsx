@@ -5,7 +5,7 @@ import { ArrowLeft, LoaderCircle } from 'lucide-react';
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { problemLabel } from '@/lib/contest-rules';
 import { api } from './api';
-import { CodePreview } from './CodeHighlight';
+import { CodePreview, CopyTextButton } from './CodeHighlight';
 import type { Submission } from './exam-submission-list';
 import styles from './ExamSubmissionDetail.module.css';
 
@@ -68,7 +68,10 @@ export function ExamSubmissionDetail({ url, submission, result, onClose }: {
         <div><dt>得分</dt><dd>{formatScore(submission.score)}</dd></div>
         <div><dt>测试点</dt><dd>{submission.passedTestCases} / {submission.totalTestCases}</dd></div>
       </dl>
-      <div className={styles.sourceHeading}><h3>提交内容</h3><span>{submission.lang === '_' ? '提交答案' : submission.lang}</span></div>
+      <div className={styles.sourceHeading}>
+        <h3>提交内容</h3><span>{submission.lang === '_' ? '提交答案' : submission.lang}</span>
+        {code && <CopyTextButton text={code} label="复制提交内容" className={styles.back} />}
+      </div>
       {error ? <div className={styles.feedback} role="alert">{error}
         <button type="button" className={styles.back} onClick={() => setAttempt(value => value + 1)}>重新加载</button>
       </div> : code === undefined ? <div className={styles.feedback} role="status"><LoaderCircle size={17} className="spin" />正在加载提交内容…</div>

@@ -214,7 +214,11 @@ async function main() {
     }
     assert.deepEqual((await submissionPage({ problemId: otherProblem.id })).rows.map(row => row.id), [rows[0].id]);
     assert.equal((await submissionPage({ q: 'Candidate', problemId: otherProblem.id })).rows.length, 0);
-    const filters = { q: 'Candidate', problemId: problem.id };
+    const pendingFilters = { q: '0012_34', problemId: problem.id, status: 'pending' };
+    assert.deepEqual((await submissionPage(pendingFilters)).rows.map(row => row.id), [rows[9].id]);
+    assert.equal((await submissionPage({ ...pendingFilters, problemId: otherProblem.id })).rows.length, 0);
+    assert.equal((await submissionPage({ ...pendingFilters, status: '1' })).rows.length, 8);
+    const filters = { q: 'Candidate', problemId: problem.id, status: '1' };
     const first = await submissionPage(filters);
     assert.ok(first.next);
     const second = await submissionPage({ ...filters, ...first.next });

@@ -355,6 +355,33 @@ test('paged submission reads are bounded and fetch code only for an authorized s
   assert.equal(loads, 4);
 });
 
+test('submission verdict filters reach the database with search, problem and cursor constraints', async () => {
+  const reads: any[] = [];
+  const route = loader({
+    '@/lib/auth': { requireUser: async () => ({ id: 'admin' }), AuthError: class extends Error {} },
+    '@/lib/permissions': { canManageExam: async () => true },
+    '@/lib/contest-rejudge': {},
+    '@/lib/db': { prisma: {
+      exam: { findUnique: async () => ({ id: 'exam' }) },
+      contestSubmission: { findMany: async ({ where }: any) => { reads.push(where); return []; } },
+    } },
+  })('app/api/exams/[id]/submissions/route.ts');
+  const page = (status: string) => {
+    const filters = new URLSearchParams({ view: 'page', q: '1234', problemId: 'p1', status, before: '2026-01-02', beforeId: 'last' });
+    return route.GET(new Request('http://localhost/api/test?' + filters), context);
+  };
+  for (const status of ['pending', '1', '30', '']) assert.equal((await page(status)).status, 200);
+  assert.deepEqual(reads.map(where => where.status), [{ in: [0, 20, 21, 22] }, { in: [1] }, { in: [30] }, undefined]);
+  for (const where of reads) {
+    assert.equal(where.examId, 'exam');
+    assert.equal(where.problemId, 'p1');
+    assert.ok(where.candidate.OR.some((field: any) => field.studentId?.contains === '1234'));
+    assert.deepEqual(where.OR[1], { createdAt: new Date('2026-01-02'), id: { lt: 'last' } });
+  }
+  assert.equal((await page('1,2')).status, 400);
+  assert.equal(reads.length, 4);
+});
+
 test('room proctors cannot broadcast globally or see other-room targeted announcements', async () => {
   const f = fixture(); const route = f.load('app/api/exams/[id]/qa/route.ts');
   assert.equal((await route.GET(request(), context)).status, 200);

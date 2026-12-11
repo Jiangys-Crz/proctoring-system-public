@@ -10,10 +10,10 @@ import { examWorkspaceParent } from './exam-workspace-parent';
 import styles from './ExamWorkspaceNavigation.module.css';
 import { ExamSectionMenu, type ExamMenuGroup } from './ExamSectionMenu';
 import { examMonitorGroups, examSettingsGroups } from './exam-monitor-menu';
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import {
   BarChart3, CalendarClock, Clock3, CopyCheck, Download, FileCheck, FileText, Flag, List, LoaderCircle,
-  Trophy, Users
+  PanelLeftOpen, Trophy, Users, X
 } from 'lucide-react';
 import { MarkdownContent } from './MarkdownComposer';
 import { api } from './api';
@@ -26,6 +26,7 @@ import type { LeaderboardData } from '@cwnupaa/proctor-shared/leaderboard';
 
 type Rule = 'GPLT' | 'XCPC' | 'LANQIAO' | 'ACM' | 'OI' | 'IOI' | 'KS';
 type View = 'details' | 'problems' | 'leaderboard' | 'submissions';
+const viewTitles: Record<View, string> = { details: '考试说明', problems: '题目列表', leaderboard: '排行榜', submissions: '所有提交' };
 type Problem = { id: string; order: number; label?: string | null; sourceDeleted?: boolean; hydroProblemId: string; title: string; problemType: string; score: number };
 type Overview = {
   serverNow: string;
@@ -63,6 +64,54 @@ function statusFor(startAt: string, endAt: string, now: number) {
   if (now < +new Date(startAt)) return { text: '马上开始', tone: 'upcoming' };
   if (now < +new Date(endAt)) return { text: '进行中', tone: 'running' };
   return { text: '已结束', tone: 'ended' };
+}
+
+function ResultsWorkspace({ parent, examName, groups, view, children }: {
+  parent: ReturnType<typeof examWorkspaceParent>; examName?: string; groups: ExamMenuGroup[]; view: View; children: ReactNode;
+}) {
+  const [compact, setCompact] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const drawer = useRef<HTMLDialogElement>(null);
+  const drawerId = useId();
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 900px)');
+    const update = () => {
+      if (!media.matches) {
+        drawer.current?.close();
+        setDrawerOpen(false);
+      }
+      setCompact(media.matches);
+    };
+    update();
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  }, []);
+
+  const navigation = <>
+    <div className={styles.resultsNavHeader}>
+      <DashboardBackLink href={parent.href}>{parent.label}</DashboardBackLink>
+      {compact && <button type="button" className={styles.drawerClose} aria-label="关闭考试导航" onClick={() => drawer.current?.close()}><X size={18} /></button>}
+      {examName && <strong className={styles.resultsExamName}>{examName}</strong>}
+    </div>
+    <ExamSectionMenu label="考试功能导航" groups={groups} compact />
+  </>;
+  return <div className={`exam-workspace-page ${styles.overviewWorkspace}`}>
+    <div className={`exam-workspace-content ${styles.resultsLayout}`}>
+      {compact ? <>
+        <button type="button" className={styles.drawerTrigger} aria-label="打开考试导航" aria-haspopup="dialog"
+          aria-expanded={drawerOpen} aria-controls={drawerId} onClick={() => { drawer.current?.showModal(); setDrawerOpen(true); }}>
+          <PanelLeftOpen size={17} aria-hidden="true" />考试导航
+        </button>
+        <dialog ref={drawer} id={drawerId} className={styles.resultsDrawer} aria-label="考试导航" onClose={() => setDrawerOpen(false)}
+          onClick={event => {
+            if (event.target === event.currentTarget || (event.target instanceof Element && event.target.closest('a[href]'))) drawer.current?.close();
+          }}>
+          <div className={styles.drawerContent}>{navigation}</div>
+        </dialog>
+      </> : <aside className={styles.resultsSidebar} aria-label="考试导航">{navigation}</aside>}
+      <main className={styles.resultsContent} aria-label={viewTitles[view]}>{children}</main>
+    </div>
+  </div>;
 }
 
 export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRecords = false, initialView = 'details', fullScreen = false }: { examId: string; initialCanManage: boolean; canViewProctorRecords?: boolean; initialView?: View; fullScreen?: boolean }) {
@@ -188,12 +237,11 @@ export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRec
 
   const parent = examWorkspaceParent(examId, fullScreen ? 'results' : 'overview', canManage);
   const back = <DashboardBackLink href={parent.href} className={styles.workspaceBack}>{parent.label}</DashboardBackLink>;
-  if (loading || !data || !status) return <div className={fullScreen ? `exam-workspace-page ${styles.overviewWorkspace}` : ''}>
-    <div className={fullScreen ? 'exam-workspace-content' : ''}>{back}
-      {loading ? <div className="exam-overview-loading"><LoaderCircle className="spin" size={22} /> 正在加载考试详情…</div> :
-        <div className="exam-editor-error" role="alert">{error || '考试不存在或无权访问'}</div>}
-    </div>
-  </div>;
+  if (loading || !data || !status) {
+    const feedback = loading ? <div className="exam-overview-loading"><LoaderCircle className="spin" size={22} /> 正在加载考试详情…</div> :
+      <div className="exam-editor-error" role="alert">{error || '考试不存在或无权访问'}</div>;
+    return fullScreen ? <ResultsWorkspace parent={parent} view={view} groups={[]}>{feedback}</ResultsWorkspace> : <div>{back}{feedback}</div>;
+  }
   const exam = data.exam;
   const browser = isBrowserExam(exam.platform);
   const platformName = browserExamPlatformName(exam.platform);
@@ -201,7 +249,6 @@ export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRec
   const remaining = +new Date(exam.endAt) - now;
   const countdownTitle = beginsIn > 0 ? '距离考试开始' : remaining > 0 ? '考试剩余时间' : '考试剩余时间';
   const countdownValue = countdown(beginsIn > 0 ? beginsIn : remaining);
-  const viewTitles: Record<View, string> = { details: '考试说明', problems: '题目列表', leaderboard: '排行榜', submissions: '所有提交' };
   const viewContent = <>
     {browser && view !== 'details' ? <section className="exam-overview-card"><p>本场考试的题目、提交和排行榜由 {platformName} 管理。</p><a className="button" href={`${exam.platformBaseUrl}/contest/${exam.platformContestId}`} target="_blank" rel="noreferrer">打开 {platformName} 比赛</a></section> : null}
     {view === 'details' ? <section className="exam-overview-card exam-description-card">
@@ -248,15 +295,9 @@ export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRec
     }
   }
 
-  if (fullScreen) return <div className={`exam-workspace-page ${styles.overviewWorkspace}`}>
-    <main className="exam-workspace-content" aria-label={viewTitles[view]}>
-      <div className={styles.overviewParent}>{back}<span>{exam.name}</span></div>
-      <details className={styles.workspaceMenu}>
-        <summary>考试导航 · {viewTitles[view]}</summary>
-        <ExamSectionMenu label="考试功能导航" groups={groups} compact />
-      </details>
-      {error ? <div className="exam-editor-error" role="alert">{error}</div> : null}{viewContent}</main>
-  </div>;
+  if (fullScreen) return <ResultsWorkspace parent={parent} examName={exam.name} groups={groups} view={view}>
+    {error ? <div className="exam-editor-error" role="alert">{error}</div> : null}{viewContent}
+  </ResultsWorkspace>;
 
   return <div className="exam-overview-page">
     {back}

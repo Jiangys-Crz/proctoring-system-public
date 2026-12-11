@@ -45,7 +45,8 @@
 .metadata { display: flex; flex-wrap: wrap; gap: 12px 26px; margin: 0 0 24px; }
 .metadata dt, .sourceHeading span { color: #506076; font-size: .875rem; }
 .metadata dd { margin: 3px 0 0; overflow-wrap: anywhere; }
-.sourceHeading { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; }
+.sourceHeading { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 8px; }
+.sourceHeading button { margin-inline-start: auto; }
 .sourceHeading h3 { font-size: 1rem; }
 .source pre, .plainSource {
   max-height: none;
