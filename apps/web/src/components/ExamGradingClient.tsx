@@ -8,6 +8,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { Check, FileCheck, LoaderCircle, RotateCcw, X } from 'lucide-react';
 import { api } from './api';
 import { CodePreview } from './CodeHighlight';
+import { AiGradeSuggestion } from './AiGradeSuggestion';
+import styles from './ExamGrading.module.css';
 import { HydroProblemStatement } from './HydroProblemStatement';
 
 type Problem = {
@@ -160,7 +162,24 @@ export function ExamGradingClient({ examId }: { examId: string }) {
       <header><div><span>{selection.problem.label} · {formatScore(selection.problem.score)} 分</span><h2>{selection.problem.title}</h2><p>{selection.row.candidate.name || selection.row.candidate.examNumber} · {selection.row.candidate.examNumber}</p></div><button type="button" onClick={closeGrade} disabled={saving} aria-label="关闭评卷"><X size={20} /></button></header>
       <div className="ks-grading-split">
         <article className="ks-grading-problem"><div className="ks-grading-pane-title"><span>PROBLEM</span><h3>题目内容</h3></div><div className="ks-grading-statement"><HydroProblemStatement content={selection.problem.content} html={selection.problem.html} problemId={selection.problem.hydroProblemId} /></div></article>
-        <aside className="ks-grading-submission"><div className="ks-grading-score-panel"><div><span>系统评测分</span><strong style={scoreStyle(selection.cell.systemScore, selection.problem.score)}>{formatScore(selection.cell.systemScore)} / {formatScore(selection.problem.score)}</strong></div><label><span>人工评分</span><div className={selection.cell.manualScore != null ? 'ks-grade-manual-input' : undefined}><input type="number" min="0" max={selection.problem.score} step="0.01" value={draft} onChange={event => setDraft(event.target.value)} placeholder={`0 - ${selection.problem.score}`} disabled={saving} /><em>/ {formatScore(selection.problem.score)}</em></div></label><button type="button" className="ks-grade-save" onClick={() => void saveGrade(Number(draft))} disabled={saving || !draft.trim()}>{saving ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />}{saving ? '保存中…' : '保存评分'}</button><button type="button" className="ks-grade-reset" onClick={() => void saveGrade(null)} disabled={saving || selection.cell.manualScore === null}><RotateCcw size={15} />恢复系统分</button></div>
+        <aside className="ks-grading-submission">
+          <div className={`ks-grading-score-panel ${styles.scorePanel}`}>
+            <div><span>系统评测分</span><strong style={scoreStyle(selection.cell.systemScore, selection.problem.score)}>{formatScore(selection.cell.systemScore)} / {formatScore(selection.problem.score)}</strong></div>
+            <label><span>人工评分</span><div className={selection.cell.manualScore != null ? 'ks-grade-manual-input' : undefined}>
+              <input type="number" min="0" max={selection.problem.score} step="0.01" value={draft} onChange={event => setDraft(event.target.value)} placeholder={`0 - ${selection.problem.score}`} disabled={saving} /><em>/ {formatScore(selection.problem.score)}</em>
+            </div></label>
+            <div className={styles.actions}>
+              <button type="button" className="ks-grade-save" onClick={() => void saveGrade(Number(draft))} disabled={saving || !draft.trim()}>
+                {saving ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />}{saving ? '保存中…' : '保存评分'}
+              </button>
+              <AiGradeSuggestion key={selection.cell.submissionId} examId={examId} submissionId={selection.cell.submissionId}
+                maximum={selection.problem.score} disabled={saving} onAdopt={score => { setDraft(formatScore(score)); setMessage('已填入建议分数，请核对后保存'); setError(''); }} />
+              <button type="button" className="ks-grade-reset" onClick={() => void saveGrade(null)} disabled={saving || selection.cell.manualScore === null}>
+                <RotateCcw size={15} />恢复系统分
+              </button>
+            </div>
+            <p className={styles.requestHint}>点击「AI评分」会将题面和本次提交发送至系统配置的 AI 服务。</p>
+          </div>
           {error ? <div className="exam-editor-error" role="alert">{error}</div> : null}
           {message ? <div className="ks-grade-message">{message}</div> : null}
           <div className="ks-grading-pane-title code"><span>SUBMISSION</span><h3>提交代码</h3><small>{languageName(selection.cell.lang)} · {selection.cell.lang}</small></div>

@@ -421,3 +421,79 @@ test('warning and voice reject a session belonging to another candidate before a
   assert.equal((await voice.POST(new Request('http://localhost:4031/api/voice', { method: 'POST', body: form }))).status, 403);
   assert.equal(f.writes(), 0);
 });
+
+test('AI grade suggestions require an ended KS exam and its latest non-objective submission, and never write grades', async () => {
+  let allowed = false;
+  const exam = { contestRule: 'KS', startAt: new Date(0), endAt: new Date(1) };
+  let latest = 'sub', dispatched = 0, reads = 0;
+  let settings: {model: string} | null = null;
+  const problem = { examId: 'exam', problemType: 'default', title: '题目', score: 18 };
+  let rateLimited = false;
+  let onSuggest: (() => Promise<void>) | undefined;
+  class TestRateError extends Error { status = 429; }
+  const tx = {
+    exam: { findUnique: async () => exam },
+    contestSubmission: { findFirst: async (query: any) => {
+      reads++;
+      assert.deepEqual(query.where.createdAt, { gte: exam.startAt, lt: exam.endAt });
+      assert.deepEqual(query.where.status, { not: 30 });
+      assert.equal(query.select.candidate, undefined);
+      return query.where.examId === 'exam' && query.where.id === 'sub'
+        ? { id: 'sub', problemId: 'p', candidateId: 'private-id', lang: 'cpp', problem, answerFile: null } : null;
+    } },
+    $queryRaw: async () => [{ id: latest, answer: 'cout << 1;', statement: '输出1' }],
+  };
+  const auth = { requireUser: async () => ({ id: 'grader' }), AuthError: class extends Error { constructor(message: string, public status: number) { super(message); } } };
+  const route = loader({
+    '@/lib/auth': auth,
+    './auth': auth,
+    '@/lib/permissions': { canManageExam: async () => allowed },
+    '@/lib/db': { prisma: { $transaction: (work: (tx: unknown) => unknown) => work(tx) } },
+    '@/lib/ai-grading-settings': { getAiGradingSettings: async () => settings },
+    '@/lib/ai-grading-suggestion': { MAX_GRADING_INPUT_BYTES: 98304, AiGradingError: class extends Error {},
+      suggestGrade: async (_settings: unknown, input: unknown) => {
+        dispatched++;
+        assert.deepEqual(input, { title: '题目', statement: '输出1', maximum: 18, language: 'cpp', answer: 'cout << 1;' });
+        await onSuggest?.();
+        return { score: 0, reason: '评阅建议' };
+      } },
+    '@/lib/upload-security': { consumeRateLimit: async () => { if (rateLimited) throw new TestRateError(); }, UploadSecurityError: TestRateError },
+  })('app/api/exams/[id]/grading/ai/route.ts');
+  const suggest = (submissionId = 'sub', extras = {}) => route.POST(request({ submissionId, ...extras }), context);
+  assert.equal((await suggest()).status, 403);
+  allowed = true;
+  exam.endAt = new Date(Date.now() + 100_000);
+  assert.equal((await suggest()).status, 403);
+  exam.endAt = new Date(1);
+  exam.contestRule = 'OI';
+  assert.equal((await suggest()).status, 400);
+  assert.equal(reads, 0);
+  exam.contestRule = 'KS';
+  assert.equal((await suggest('other')).status, 404);
+  assert.equal((await suggest('sub', { score: 17 })).status, 400);
+  problem.problemType = 'objective';
+  assert.equal((await suggest()).status, 400);
+  problem.problemType = 'default';
+  latest = 'newer';
+  assert.equal((await suggest()).status, 409);
+  latest = 'sub';
+  assert.equal((await suggest()).status, 409);
+  settings = { model: 'fixture' };
+  rateLimited = true;
+  assert.equal((await suggest()).status, 429);
+  assert.equal(dispatched, 0);
+  rateLimited = false;
+  assert.deepEqual((await (await suggest()).json()).data, { score: 0, reason: '评阅建议' });
+  assert.equal(dispatched, 1);
+
+  let unblock!: () => void, ready!: () => void;
+  const held = new Promise<void>(resolve => { unblock = resolve; });
+  const saturated = new Promise<void>(resolve => { ready = resolve; });
+  onSuggest = async () => { if (dispatched === 5) ready(); await held; };
+  const inFlight = Array.from({ length: 4 }, () => suggest());
+  await saturated;
+  try { assert.equal((await suggest()).status, 429); }
+  finally { unblock(); }
+  assert.deepEqual((await Promise.all(inFlight)).map(response => response.status), [200, 200, 200, 200]);
+  assert.equal((await suggest()).status, 200);
+});

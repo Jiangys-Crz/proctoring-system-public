@@ -12,6 +12,7 @@ import { LiveApiKeysPanel } from './LiveApiKeysPanel';
 import styles from './SystemPageClient.module.css';
 
 const panelLoading = () => <p className="muted" role="status">正在加载设置…</p>;
+const AiInterfaceSettings = dynamic(() => import('./AiInterfaceSettings').then(module => module.AiInterfaceSettings), { loading: panelLoading });
 const DesktopReleasePanel = dynamic(() => import('./DesktopReleasePanel').then(module => module.DesktopReleasePanel), { loading: panelLoading });
 const ContestEventFeedSettings = dynamic(() => import('./ContestEventFeedSettings').then(module => module.ContestEventFeedSettings), { loading: panelLoading });
 const ReactionBrandingPanel = dynamic(() => import('./ReactionBrandingPanel').then(module => module.ReactionBrandingPanel), { loading: panelLoading });
@@ -96,6 +97,7 @@ export function SystemPageClient() {
         {current && active !== 'live-api-keys' && active !== 'organizations' && <h2 className={styles.panelTitle}>{current.title}</h2>}
         {active === 'live-api-keys' && <LiveApiKeysPanel />}
         {active === 'organizations' && <ReactionBrandingPanel />}
+        {active === 'ai-interface' && <AiInterfaceSettings />}
         {active === 'native-judge' && <NativeJudgeNodesPanel />}
         {active === 'desktop-releases' && <div className="form"><DesktopReleasePanel /></div>}
         {active === 'contest-event-feed' && <ContestEventFeedSettings />}

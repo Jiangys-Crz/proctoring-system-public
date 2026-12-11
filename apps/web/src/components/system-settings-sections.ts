@@ -1,9 +1,10 @@
 import { useSyncExternalStore } from 'react';
-import { Building2, Database, KeyRound, Laptop, Radio, Server, ShieldCheck } from 'lucide-react';
+import { Bot, Building2, Database, KeyRound, Laptop, Radio, Server, ShieldCheck } from 'lucide-react';
 
 export const sections = [
   { id: 'live-api-keys', title: '直播 API Key 管理', icon: KeyRound },
   { id: 'organizations', title: '组织管理', icon: Building2 },
+  { id: 'ai-interface', title: 'AI 接口管理', icon: Bot },
   { id: 'native-judge', title: '判题机管理', icon: Server },
   { id: 'desktop-releases', title: '客户端发布与安装包管理', icon: Laptop },
   { id: 'contest-event-feed', title: 'NovaJudge Event Feed 凭据', icon: Radio },
