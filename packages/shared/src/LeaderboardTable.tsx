@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useMemo, useState } from 'react';
-import { filterLeaderboardRows, isXcpcLeaderboard, leaderboardGroups, type LeaderboardData, type ParticipationFilter } from './leaderboard';
+import { filterLeaderboardRows, isXcpcLeaderboard, leaderboardGroups, type LeaderboardData, type LeaderboardRow, type ParticipationFilter } from './leaderboard';
 import ExternalBoardStandings from './ExternalBoardStandings';
 import { BOARD_SCORE_LEVELS } from './boardScoreColors';
 import { BOARD_RESULT_COLORS } from './boardResultColors';
@@ -11,9 +11,16 @@ import { useBoardDesktopLayout } from './useBoardDesktopLayout';
 import { leaderboardExportTable } from './leaderboard-export';
 
 type Problem = { id: string; label: string; title: string; score: number };
+export type LeaderboardProblemSelection = {
+  row: LeaderboardRow;
+  problem: Problem;
+  boardKey: string;
+  scope: 'personal' | 'team';
+};
 type Props = {
   leaderboard: LeaderboardData; rule: string; title: string; problems: Problem[];
   startAt?: string; endAt?: string; now: number | null; onRefresh?: () => void; refreshing?: boolean;
+  onProblemSelect?: (selection: LeaderboardProblemSelection) => void;
   onTimeChange?: (timePoint: number | null) => void;
   isTeam?: boolean; exportScope?: 'all' | 'visible'; onDownload?: (blob: Blob, name: string) => void;
 };
@@ -21,7 +28,7 @@ const identity = (row: {groupName?:string;username:string}) => JSON.stringify([r
 const duration = (seconds: number) => [Math.floor(seconds / 3600), Math.floor(seconds % 3600 / 60), Math.floor(seconds % 60)].map(value => String(value).padStart(2, '0')).join(':');
 
 /** The admin and candidate boards use the same controls and cells. */
-export function LeaderboardTable({ leaderboard, rule, title, problems, startAt, endAt, now, onRefresh, refreshing, onTimeChange, isTeam = false, exportScope = 'all', onDownload }: Props) {
+export function LeaderboardTable({ leaderboard, rule, title, problems, startAt, endAt, now, onRefresh, refreshing, onTimeChange, isTeam = false, exportScope = 'all', onDownload, onProblemSelect }: Props) {
   const boards = leaderboard.boards?.length ? leaderboard.boards : [{ key: 'main', label: '排行榜', rows: leaderboard.rows }];
   const [boardKey, setBoardKey] = useState('team');
   const [group, setGroup] = useState('');
@@ -49,7 +56,7 @@ export function LeaderboardTable({ leaderboard, rule, title, problems, startAt, 
         ? { status: accepted ? 'AC' : cell?.pending ? 'PENDING' : cell?.wrong ? 'WA' : 'NONE', time: Math.floor((cell?.seconds || 0) / 60), tryCount: accepted ? (cell?.wrong || 0) + 1 : cell?.pending || cell?.wrong || 0, isFirstAc: cell?.firstBlood }
         : { status: score !== null ? 'Scored' : cell?.pending ? 'PENDING' : 'NONE', score: score ?? undefined, maxScore: cell?.maxScore ?? problem.score };
     });
-    return { itemId: row.username, rank: row.rank, name: row.displayName || row.username, organization: row.institution,
+    return { sourceRow: row, itemId: row.username, rank: row.rank, name: row.displayName || row.username, organization: row.institution,
       members: row.members, advisor: row.advisor, group: row.groupName, isStar: row.isStar, isGirl: row.isGirl, medal: row.medal,
       solved: row.solved, penalty: Math.floor(row.penalty / 60), totalScore: row.score, problemStatus,
       boardRowKey: `rank-${identity(row)}`, boardPosition: index + 1, isPinned: false, identity: identity(row) };
@@ -57,6 +64,9 @@ export function LeaderboardTable({ leaderboard, rule, title, problems, startAt, 
   const standings = useMemo(() => [...displayRows.filter(row => pinnedKeys.has(row.identity)).map(row => ({ ...row, boardRowKey: `pinned-${row.identity}`, isPinned: true })), ...displayRows], [displayRows, pinnedKeys]);
   const standingProblems = useMemo(() => problems.map((problem, index) => ({ ...problem, name: problem.title, ...(leaderboard.problemStats?.[index] || { submitted: 0, attempted: 0, accepted: 0, firstSolved: -1, lastSolved: -1 }) })), [problems, leaderboard.problemStats]);
   const getProblemHoverProps = useCallback((row: {name:string}, problem: {label:string;title:string}) => ({ title: `${row.name} · ${problem.label} · ${problem.title}` }), []);
+  const openHistory = useCallback((row: { sourceRow: LeaderboardRow }, problem: Problem) => {
+    onProblemSelect?.({ row: row.sourceRow, problem, boardKey: board.key, scope: team ? 'team' : 'personal' });
+  }, [onProblemSelect, board.key, team]);
   const { viewportRef, contentRef: tableRef, fit } = useBoardDesktopLayout(`${rule}:${board.key}:${group}:${filter}`);
   const start = startAt ? +new Date(startAt) : 0;
   const end = endAt ? +new Date(endAt) : 0;
@@ -113,7 +123,7 @@ export function LeaderboardTable({ leaderboard, rule, title, problems, startAt, 
         </div>
         {pinned.length ? <div className="rank-pinned-tags">{rows.filter(row => pinnedKeys.has(identity(row))).map(row => <button type="button" key={identity(row)} onClick={() => setPinned(previous => previous.filter(key => key !== identity(row)))}>{row.displayName} ×</button>)}</div> : null}
         {error ? <div role="alert" className="cwnu-rank-empty">{error}</div> : null}
-        {scoreBoard && !group ? <div className="cwnu-rank-empty">Select a group to view the leaderboard</div> : <ExternalBoardStandings rows={standings} problems={standingProblems} isTeam={team} scored={!xcpc} showSummary={rule !== 'GPLT' || !team} getProblemHoverProps={getProblemHoverProps} />}
+        {scoreBoard && !group ? <div className="cwnu-rank-empty">Select a group to view the leaderboard</div> : <ExternalBoardStandings rows={standings} problems={standingProblems} isTeam={team} scored={!xcpc} showSummary={rule !== 'GPLT' || !team} getProblemHoverProps={getProblemHoverProps} onProblemClick={onProblemSelect ? openHistory : undefined} />}
       </div>
     </div></div>
   </section>;

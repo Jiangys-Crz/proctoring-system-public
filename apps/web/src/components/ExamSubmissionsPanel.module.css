@@ -1,0 +1,28 @@
+.filters {
+  padding: 12px clamp(14px, 3vw, 28px);
+  border-bottom: 1px solid var(--nova-line);
+}
+
+.filters > div {
+  min-width: 0;
+  max-width: min(100%, 24rem);
+}
+
+.filters select {
+  max-width: 100%;
+}
+
+.view {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--nova-primary, #2563a1);
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.view:hover,
+.view:focus-visible {
+  text-decoration: underline;
+}

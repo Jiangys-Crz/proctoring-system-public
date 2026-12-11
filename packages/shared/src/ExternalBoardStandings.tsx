@@ -69,8 +69,9 @@ function useFloatingHeader() {
 
 /** Adapted from cwnupaaweb/frontend/src/app/components/ExternalBoardStandings.tsx.
  * Presentation only: rankings, frozen cells and summary values come from the board. */
-function ExternalBoardStandings<R extends StandingRow, P extends StandingProblem>({ rows, problems, isTeam, scored = false, showSummary = true, getProblemHoverProps }: {
+function ExternalBoardStandings<R extends StandingRow, P extends StandingProblem>({ rows, problems, isTeam, scored = false, showSummary = true, getProblemHoverProps, onProblemClick }: {
   rows: R[]; problems: P[]; isTeam: boolean; scored?: boolean; showSummary?: boolean; getProblemHoverProps: (row: R, problem: P) => { title: string };
+  onProblemClick?: (row: R, problem: P) => void;
 }) {
   const { sectionRef, headerRef, floating } = useFloatingHeader();
   const style = { ...BOARD_RESULT_STYLE, '--standing-problems': Math.max(1, problems.length), '--standing-metric-columns': scored ? '58px minmax(0,1fr)' : '58px 57px minmax(0,1fr)' } as CSSProperties;
@@ -108,20 +109,22 @@ function ExternalBoardStandings<R extends StandingRow, P extends StandingProblem
         </div>
         <div className="external-standing-problems">{problems.map(problem => {
           const status = row.problemStatus[problem.id];
+          const openHistory = onProblemClick ? () => onProblemClick(row, problem) : undefined;
+          const historyHint = openHistory ? '，查看提交记录' : '';
           if (scored) {
             const hasScore = status?.status === 'Scored' && status.score != null;
             const frozen = status?.status === 'PENDING';
             const score = status?.score ?? 0;
             const maximum = status?.maxScore ?? problem.score ?? 100;
             const level = getBoardScoreLevel(score, maximum);
-            return <button key={problem.id} type="button" className={`external-standing-problem score${hasScore ? '' : frozen ? ' frozen' : ' empty'}`} style={hasScore ? { background: level.color, color: level.textColor } : undefined} {...getProblemHoverProps(row, problem)} aria-label={`${row.name}，${problem.label}，${hasScore ? `${formatScore(score)} / ${formatScore(maximum)} 分` : frozen ? '封榜待揭晓' : '未提交'}，悬停查看提交记录`}>
+            return <button key={problem.id} type="button" className={`external-standing-problem score${hasScore ? '' : frozen ? ' frozen' : ' empty'}`} style={hasScore ? { background: level.color, color: level.textColor } : undefined} {...getProblemHoverProps(row, problem)} onClick={openHistory} aria-haspopup={openHistory ? 'dialog' : undefined} aria-label={`${row.name}，${problem.label}，${hasScore ? `${formatScore(score)} / ${formatScore(maximum)} 分` : frozen ? '封榜待揭晓' : '未提交'}${historyHint}`}>
               {hasScore ? <strong>{formatScore(score)}</strong> : frozen ? '?' : problem.label}
             </button>;
           }
           const attempted = status && status.status !== 'NONE';
           const kind = !attempted ? 'empty' : status.status === 'AC' ? status.isFirstAc ? 'first-ac' : 'ac' : status.status === 'WA' ? 'wa' : status.status === 'PENDING' ? 'frozen' : 'empty';
           const verdict = kind === 'first-ac' ? '首答' : kind === 'ac' ? '通过' : kind === 'wa' ? '未通过' : kind === 'frozen' ? '封榜待揭晓' : '未提交';
-          return <button key={problem.id} type="button" className={`external-standing-problem ${kind}`} {...getProblemHoverProps(row, problem)} aria-label={`${row.name}，${problem.label}，${verdict}，悬停查看提交记录`}>
+          return <button key={problem.id} type="button" className={`external-standing-problem ${kind}`} {...getProblemHoverProps(row, problem)} onClick={openHistory} aria-haspopup={openHistory ? 'dialog' : undefined} aria-label={`${row.name}，${problem.label}，${verdict}${historyHint}`}>
             {kind === 'empty' ? <span>{problem.label}</span> : <><span className="external-standing-attempts">{status?.tryCount ?? 0}</span><span className="external-standing-minute">{status?.time ?? 0}′</span></>}
             {kind === 'first-ac' && <span className="external-standing-first-solve" aria-hidden="true">★</span>}
           </button>;

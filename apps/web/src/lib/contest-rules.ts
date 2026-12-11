@@ -57,10 +57,12 @@ export function compareSubmissionOrder(a: Pick<ScoreRecord, 'id' | 'createdAt'>,
   return +a.createdAt - +b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 export type RankingCandidate = {
+  historyCandidateId?: string;
   id: string; examNumber: string; name: string | null; teamName: string | null;
   groupName?: string | null; school?: string | null; college?: string | null; advisor?: string | null; ranked?: boolean; gender?: string | null; teamMembers?: string | null; memberOrder?: number; isTeamLeader?: boolean;
 };
 export type ScoreRow = {
+  historyCandidateId?: string;
   rank: number; username: string; displayName: string; groupName: string; teamName: string | null;
   institution: string; members?: string; advisor?: string | null; hasSubmission: boolean; isStar: boolean; isGirl: boolean; medal?: 'Gold' | 'Silver' | 'Bronze'; penaltyMillis: number;
   score: number; solved: number; penalty: number; problemScores: Array<number | null>;
@@ -184,6 +186,7 @@ export function scoreRows(exam: Timing & { scoreboardFrozenAt?: Date | null },
       rank: 0,
       hasSubmission: byCandidate.has(candidate.id),
       username: candidate.examNumber,
+      ...(candidate.historyCandidateId ? { historyCandidateId: candidate.historyCandidateId } : {}),
       displayName: exam.contestRule === 'GPLT' ? candidate.name || candidate.examNumber : candidate.teamName || candidate.name || candidate.examNumber,
       groupName: normalizeParticipationGroup(exam.contestRule, candidate.groupName) || '未分组',
       isStar: candidate.ranked === false || normalizeParticipationGroup(exam.contestRule, candidate.groupName) === 'star',

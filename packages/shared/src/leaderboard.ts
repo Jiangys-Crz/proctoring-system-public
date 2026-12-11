@@ -31,6 +31,7 @@ export function isFemale(gender?: string | null) { return ['女', 'female', '2']
 export type LeaderboardCell = { score: number | null; accepted: boolean; wrong: number; pending: number; seconds: number; penalty: number; firstBlood: boolean; maxScore?: number };
 export type LeaderboardProblemStats = { submitted: number; attempted: number; accepted: number; firstSolved: number; lastSolved: number; avgScore: number; maxScore: number; minScore: number };
 export type LeaderboardRow = {
+  historyCandidateId?: string;
   rank: number; username: string; displayName: string; institution?: string; groupName?: string; teamName?: string | null;
   members?: string; advisor?: string | null; hasSubmission?: boolean; isStar?: boolean; isGirl?: boolean; medal?: 'Gold' | 'Silver' | 'Bronze';
   score: number; solved: number; penalty: number; penaltyMillis?: number;

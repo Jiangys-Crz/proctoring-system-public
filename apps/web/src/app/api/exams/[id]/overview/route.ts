@@ -66,7 +66,7 @@ async function loadOverview(request: Request, context: { params: Promise<{ id: s
     const leaderboard = calculateLeaderboards(
       exam,
       exam.problems,
-      exam.candidates,
+      exam.candidates.map(candidate => ({ ...candidate, historyCandidateId: candidate.id })),
       submissions,
       snapshot,
       true

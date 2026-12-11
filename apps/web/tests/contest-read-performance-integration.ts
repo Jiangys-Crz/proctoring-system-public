@@ -197,6 +197,50 @@ async function main() {
     }
     await prisma.examProblem.update({ where: { id: problem.id }, data: { problemType: 'objective' } });
     assert.equal((await grade(latest.submissionId, 1)).status, 400);
+    const submissionPage = async (params: Record<string, string>) => {
+      const url = base + path + '/submissions?' + new URLSearchParams({ view: 'page', ...params });
+      const response = await fetch(url, { headers });
+      assert.equal(response.status, 200, await response.clone().text());
+      return (await response.json()).data as { rows: { id: string; candidate: { studentId: string | null } }[]; next: Record<string, string> | null };
+    };
+    const otherProblem = await prisma.examProblem.create({ data: { examId, order: 1, hydroProblemId: '2', title: 'Other', content: '' } });
+    await prisma.contestSubmission.update({ where: { id: rows[0].id }, data: { problemId: otherProblem.id } });
+    await prisma.candidate.update({ where: { id: candidates[0].id },
+      data: { name: '测试考生', studentId: '0012_34', teamMembers: '张三、李四', teamMemberStudentIds: 'ID%5、ID\\6' } });
+    for (const q of ['试考', '0012', '张三', 'ID%5', '%', '_', '\\']) {
+      const page = await submissionPage({ q, problemId: problem.id });
+      assert.deepEqual(page.rows.map(row => row.id).sort(), rows.slice(1, 10).map(row => row.id).sort());
+      assert.ok(page.rows.every(row => row.candidate.studentId === '0012_34'));
+    }
+    assert.deepEqual((await submissionPage({ problemId: otherProblem.id })).rows.map(row => row.id), [rows[0].id]);
+    assert.equal((await submissionPage({ q: 'Candidate', problemId: otherProblem.id })).rows.length, 0);
+    const filters = { q: 'Candidate', problemId: problem.id };
+    const first = await submissionPage(filters);
+    assert.ok(first.next);
+    const second = await submissionPage({ ...filters, ...first.next });
+    assert.equal(new Set([...first.rows, ...second.rows].map(row => row.id)).size, 100);
+    await prisma.exam.update({ where: { id: examId }, data: { contestRule: 'GPLT', contestType: 'TEAM' } });
+    const teamName = candidates[4].examNumber;
+    for (const [index, groupName] of [[1, 'A'], [2, 'A'], [3, 'B']] as const) {
+      await prisma.candidate.update({ where: { id: candidates[index].id }, data: { teamName, groupName } });
+    }
+    await prisma.candidate.update({ where: { id: candidates[4].id }, data: { groupName: 'A' } });
+    const overview = await fetch(base + path + '/overview', { headers });
+    assert.equal(overview.status, 200);
+    const boards = (await overview.json()).data.leaderboard.boards;
+    const teamRows = boards.find((board: { key: string }) => board.key === 'team').rows;
+    type TeamRow = { groupName: string; teamName: string | null; historyCandidateId: string };
+    const team = teamRows.find((row: TeamRow) => row.teamName === teamName && row.groupName === 'A');
+    const solo = teamRows.find((row: TeamRow) => !row.teamName && row.historyCandidateId === candidates[4].id);
+    assert.ok(team && solo);
+    const history = (candidateId: string, scope: string, timePoint?: number) => submissionPage({
+      candidateId, scope, problemId: problem.id, ...(timePoint !== undefined ? { timePoint: String(timePoint) } : {}),
+    });
+    assert.deepEqual((await history(team.historyCandidateId, 'team')).rows.map(row => row.id).sort(), rows.slice(10, 30).map(row => row.id).sort());
+    assert.deepEqual((await history(solo.historyCandidateId, 'team')).rows.map(row => row.id).sort(), rows.slice(40, 50).map(row => row.id).sort());
+    assert.equal((await history(candidates[1].id, 'personal', +startAt + 5000)).rows.length, 5);
+    await prisma.exam.update({ where: { id: examId }, data: { contestRule: 'XCPC' } });
+    assert.equal((await history(candidates[1].id, 'team')).rows.length, 30);
     for (const endpoint of ['submissions', 'grading']) {
       assert.equal((await fetch(`${base}${path}/${endpoint}`, { headers: outsiderHeaders })).status, 403);
       assert.equal((await fetch(`${base}${path}/${endpoint}`)).status, 401);

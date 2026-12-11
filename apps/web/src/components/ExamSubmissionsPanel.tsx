@@ -1,59 +1,44 @@
 'use client';
 
 import { formatContestDateTime as dateTime, formatScore } from '@cwnupaa/proctor-shared';
-import { useEffect, useRef, useState } from 'react';
-import { Ban, Flag, LoaderCircle, RotateCcw } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Ban, Flag, LoaderCircle, RotateCcw, Search } from 'lucide-react';
 import { api } from './api';
+import { ExamSubmissionDetail } from './ExamSubmissionDetail';
+import styles from './ExamSubmissionsPanel.module.css';
 import { startVisiblePolling } from './monitor-polling';
 import { problemLabel } from '@/lib/contest-rules';
 
-type Submission = {
-  id: string; lang: string; status: number; statusText: string | null; score: number;
-  passedTestCases: number; totalTestCases: number; time: number; memory: number; createdAt: string;
-  candidate: { examNumber: string; name: string | null; teamName: string | null };
-  problem: { order: number; label?: string | null; title: string; sourceDeleted?: boolean };
-};
+import { resultText, resultTone, type Submission, type Cursor, type Page } from './exam-submission-list';
 
-type Cursor = { before: string; beforeId: string };
-type Page = { rows: Submission[]; next: Cursor | null };
+type ProblemOption = { id: string; order: number; label?: string | null; title: string };
 
-function resultText(submission: Submission) {
-  if ([0, 20, 21, 22].includes(submission.status)) return submission.statusText || '等待评测';
-  return submission.statusText || (submission.status === 1 ? '答案正确' : `状态 ${submission.status}`);
-}
-
-function resultTone(status: number) {
-  if ([0, 20, 21, 22].includes(status)) return 'pending';
-  if ([1, 32].includes(status)) return 'accepted';
-  if ([9, 30, 31].includes(status)) return 'ignored';
-  return 'failed';
-}
-
-function SubmissionCode({ url }: { url: string }) {
-  const [open, setOpen] = useState(false);
-  const [code, setCode] = useState<string>();
-  const [error, setError] = useState('');
-  useEffect(() => {
-    if (!open || code !== undefined) return;
-    const controller = new AbortController();
-    setError('');
-    api<{ code: string }>(url, { signal: controller.signal }).then(value => {
-      if (!controller.signal.aborted) setCode(value.code);
-    }).catch(err => { if (!controller.signal.aborted) setError(err.message || '读取提交内容失败'); });
-    return () => controller.abort();
-  }, [url, open, code]);
-  return <details onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>查看提交内容</summary>
-    {open && (error ? <span role="alert">{error}</span> : code === undefined ? <span>正在加载…</span> : <pre><code>{code}</code></pre>)}
-  </details>;
-}
-
-export function ExamSubmissionsPanel({ examId, total }: { examId: string; total: number }) {
+export function ExamSubmissionsPanel({ examId, total, problems }: { examId: string; total: number; problems: ProblemOption[] }) {
   const base = '/api/exams/' + encodeURIComponent(examId) + '/submissions';
+  const [draft, setDraft] = useState('');
+  const [keyword, setKeyword] = useState('');
+  const [composing, setComposing] = useState(false);
+  const [problemId, setProblemId] = useState('');
   const [cursors, setCursors] = useState<(Cursor | null)[]>([null]);
+  const [selected, setSelected] = useState<Submission | null>(null);
+  const closeDetail = useCallback(() => setSelected(null), []);
+  const detailOpen = selected !== null;
+
+  useEffect(() => {
+    const next = draft.trim();
+    if (composing || next === keyword) return;
+    const timer = setTimeout(() => {
+      setKeyword(next);
+      setCursors([null]);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [draft, keyword, composing]);
+
   const cursor = cursors[cursors.length - 1];
-  const query = cursor ? '&' + new URLSearchParams(cursor).toString() : '';
-  const url = base + '?view=page' + query;
+  const params = new URLSearchParams({ view: 'page', ...cursor });
+  if (keyword) params.set('q', keyword);
+  if (problemId) params.set('problemId', problemId);
+  const url = base + '?' + params.toString();
   const [result, setResult] = useState<{ url: string; page: Page }>();
   const page = result?.url === url ? result.page : undefined;
   const submissions = page?.rows ?? [];
@@ -65,6 +50,7 @@ export function ExamSubmissionsPanel({ examId, total }: { examId: string; total:
   const poller = useRef<ReturnType<typeof startVisiblePolling> | null>(null);
   useEffect(() => {
     setReadError('');
+    if (detailOpen) return;
     const task = startVisiblePolling(async signal => {
       try {
         const snapshot = await api<Page>(url, { signal });
@@ -75,7 +61,7 @@ export function ExamSubmissionsPanel({ examId, total }: { examId: string; total:
     }, 2000);
     poller.current = task;
     return () => { task.stop(); poller.current = null; };
-  }, [url]);
+  }, [url, detailOpen]);
   async function actOnSubmission(submission: Submission, action: 'rejudge' | 'ignore') {
     if (submissionAction || bulkRejudging) return;
     if (action === 'ignore' && !window.confirm('确认取消这条递交的成绩？该记录会保留，但不再计入排行榜。')) return;
@@ -112,17 +98,66 @@ export function ExamSubmissionsPanel({ examId, total }: { examId: string; total:
   }
 
   return <section className="exam-overview-card">
-      <div className="exam-card-heading"><Flag size={19} /><h2>所有提交</h2><div className="exam-card-heading-actions">{bulkRejudgeMessage ? <span>{bulkRejudgeMessage}</span> : null}<button type="button" onClick={() => void rejudgeAllSubmissions()} disabled={bulkRejudging || Boolean(submissionAction) || !submissions.length}>{bulkRejudging ? <LoaderCircle className="spin" size={15} /> : <RotateCcw size={15} />}{bulkRejudging ? '重测中…' : '重测所有提交'}</button><span>{total} 条记录</span></div></div>
+      <div className="exam-card-heading"><Flag size={19} /><h2>所有提交</h2><div className="exam-card-heading-actions">{bulkRejudgeMessage ? <span>{bulkRejudgeMessage}</span> : null}<button type="button" onClick={() => void rejudgeAllSubmissions()} disabled={bulkRejudging || Boolean(submissionAction) || (!total && !submissions.length)}>{bulkRejudging ? <LoaderCircle className="spin" size={15} /> : <RotateCcw size={15} />}{bulkRejudging ? '重测中…' : '重测所有提交'}</button><span>全场 {total} 条记录</span></div></div>
+      <div className={`management-toolbar ${styles.filters}`} role="search" aria-label="筛选提交记录">
+        <div className="management-search">
+          <Search size={17} aria-hidden="true" />
+          <input type="search" value={draft} maxLength={200} placeholder="搜索姓名或学号" aria-label="搜索姓名或学号"
+            onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
+            onChange={event => setDraft(event.target.value)} />
+        </div>
+        <div className="exam-list-filters">
+          <select aria-label="筛选题目" value={problemId} onChange={event => {
+            setProblemId(event.target.value);
+            setKeyword(draft.trim());
+            setCursors([null]);
+          }}>
+            <option value="">全部题目</option>
+            {problems.map(problem => <option key={problem.id} value={problem.id}>
+              {problem.label || problemLabel(problem.order)} · {problem.title}
+            </option>)}
+          </select>
+        </div>
+        {(draft || problemId) && <button type="button" className="button secondary" onClick={() => {
+          setDraft(''); setKeyword(''); setProblemId(''); setCursors([null]);
+        }}>清除筛选</button>}
+      </div>
       {(error || readError) && <div className="exam-editor-error" role="alert">{error || readError}</div>}
       {(!page && !readError) ? <div className="exam-overview-empty"><LoaderCircle className="spin" size={18} /> 正在加载递交记录…</div> : <div className="exam-overview-table-wrap"><table className="exam-overview-table exam-submissions-table"><thead><tr><th>操作</th><th>提交时间</th><th>考生 / 队伍</th><th>题目</th><th>语言</th><th>结果</th><th>得分</th><th>测试点</th><th>提交内容</th></tr></thead><tbody>{submissions.map(submission => {
         const rejudging = submissionAction?.id === submission.id && submissionAction.action === 'rejudge';
         const ignoring = submissionAction?.id === submission.id && submissionAction.action === 'ignore';
-        return <tr key={submission.id}><td><div className="submission-admin-actions"><button type="button" onClick={() => void actOnSubmission(submission, 'rejudge')} disabled={bulkRejudging || Boolean(submissionAction) || submission.problem.sourceDeleted}>{rejudging ? <LoaderCircle className="spin" size={14} /> : <RotateCcw size={14} />}{rejudging ? '重测中…' : '重测'}</button><button className="danger" type="button" onClick={() => void actOnSubmission(submission, 'ignore')} disabled={bulkRejudging || Boolean(submissionAction) || submission.status === 30}>{ignoring ? <LoaderCircle className="spin" size={14} /> : <Ban size={14} />}{ignoring ? '取消中…' : '取消成绩'}</button></div></td><td><time dateTime={submission.createdAt}>{dateTime(submission.createdAt)}</time></td><td><strong>{submission.candidate.teamName || submission.candidate.name || submission.candidate.examNumber}</strong><small>{submission.candidate.examNumber}</small></td><td>{(submission.problem.label || problemLabel(submission.problem.order))} · {submission.problem.title}</td><td>{submission.lang}</td><td><span className={`submission-result-tag ${resultTone(submission.status)}`}>{resultText(submission)}</span></td><td><strong>{formatScore(submission.score)}</strong></td><td>{submission.passedTestCases} / {submission.totalTestCases}</td><td><SubmissionCode url={base + '/' + encodeURIComponent(submission.id)} /></td></tr>;
-      })}</tbody></table>{page && !submissions.length ? <div className="exam-overview-empty">暂无递交记录</div> : null}</div>}
+        const { candidate, problem } = submission;
+        return <tr key={submission.id}>
+          <td><div className="submission-admin-actions">
+            <button type="button" onClick={() => void actOnSubmission(submission, 'rejudge')}
+              disabled={bulkRejudging || Boolean(submissionAction) || problem.sourceDeleted}>
+              {rejudging ? <LoaderCircle className="spin" size={14} /> : <RotateCcw size={14} />}{rejudging ? '重测中…' : '重测'}
+            </button>
+            <button className="danger" type="button" onClick={() => void actOnSubmission(submission, 'ignore')}
+              disabled={bulkRejudging || Boolean(submissionAction) || submission.status === 30}>
+              {ignoring ? <LoaderCircle className="spin" size={14} /> : <Ban size={14} />}{ignoring ? '取消中…' : '取消成绩'}
+            </button>
+          </div></td>
+          <td><time dateTime={submission.createdAt}>{dateTime(submission.createdAt)}</time></td>
+          <td>
+            <strong>{candidate.teamName || candidate.name || candidate.examNumber}</strong>
+            {candidate.teamName && candidate.name && <small>{candidate.name}</small>}
+            <small>{candidate.studentId && `学号 ${candidate.studentId} · `}考号 {candidate.examNumber}</small>
+          </td>
+          <td>{problem.label || problemLabel(problem.order)} · {problem.title}</td>
+          <td>{submission.lang}</td>
+          <td><span className={`submission-result-tag ${resultTone(submission.status)}`}>{resultText(submission)}</span></td>
+          <td><strong>{formatScore(submission.score)}</strong></td>
+          <td>{submission.passedTestCases} / {submission.totalTestCases}</td>
+          <td><button type="button" className={styles.view} aria-haspopup="dialog" onClick={() => setSelected(submission)}>查看提交内容</button></td>
+        </tr>;
+      })}</tbody></table>{page && !submissions.length ? <div className="exam-overview-empty">{keyword || problemId ? '没有符合筛选条件的提交' : '暂无递交记录'}</div> : null}</div>}
       {(cursors.length > 1 || page?.next) && <nav className="exam-card-heading-actions" aria-label="提交记录翻页">
         <button type="button" disabled={cursors.length === 1} onClick={() => setCursors(previous => previous.slice(0, -1))}>上一页</button>
         <span>第 {cursors.length} 页</span>
         <button type="button" disabled={!page?.next} onClick={() => { if (page?.next) setCursors(previous => [...previous, page.next]); }}>下一页</button>
       </nav>}
+      {selected && <ExamSubmissionDetail key={selected.id} url={base + '/' + encodeURIComponent(selected.id)}
+        submission={selected} result={resultText(selected)} onClose={closeDetail} />}
     </section>;
 }

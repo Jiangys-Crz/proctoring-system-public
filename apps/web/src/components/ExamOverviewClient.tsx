@@ -10,7 +10,7 @@ import { examWorkspaceParent } from './exam-workspace-parent';
 import styles from './ExamWorkspaceNavigation.module.css';
 import { ExamSectionMenu, type ExamMenuGroup } from './ExamSectionMenu';
 import { examMonitorGroups, examSettingsGroups } from './exam-monitor-menu';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import {
   BarChart3, CalendarClock, Clock3, CopyCheck, Download, FileCheck, FileText, Flag, List, LoaderCircle,
   Trophy, Users
@@ -19,8 +19,9 @@ import { MarkdownContent } from './MarkdownComposer';
 import { api } from './api';
 import { startVisiblePolling } from './monitor-polling';
 import { ExamSubmissionsPanel } from './ExamSubmissionsPanel';
+import { ExamLeaderboardCellSubmissions } from './ExamLeaderboardCellSubmissions';
 import { problemTypeLabel } from '@cwnupaa/proctor-shared';
-import { LeaderboardTable } from '@cwnupaa/proctor-shared/leaderboard-table';
+import { LeaderboardTable, type LeaderboardProblemSelection } from '@cwnupaa/proctor-shared/leaderboard-table';
 import type { LeaderboardData } from '@cwnupaa/proctor-shared/leaderboard';
 
 type Rule = 'GPLT' | 'XCPC' | 'LANQIAO' | 'ACM' | 'OI' | 'IOI' | 'KS';
@@ -65,7 +66,15 @@ function statusFor(startAt: string, endAt: string, now: number) {
 }
 
 export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRecords = false, initialView = 'details', fullScreen = false }: { examId: string; initialCanManage: boolean; canViewProctorRecords?: boolean; initialView?: View; fullScreen?: boolean }) {
-  const [data, setData] = useState<Overview | null>(null);
+  const [data, setData] = useState<(Overview & { timePoint: number | null }) | null>(null);
+  const [cellHistory, setCellHistory] = useState<Omit<ComponentProps<typeof ExamLeaderboardCellSubmissions>, 'onClose'> | null>(null);
+  const closeCellHistory = useCallback(() => setCellHistory(null), []);
+  const loadedTimePoint = data?.timePoint ?? null;
+  const selectCell = useCallback(({ row, problem, scope }: LeaderboardProblemSelection) => {
+    if (!row.historyCandidateId) return;
+    setCellHistory({ examId, candidateId: row.historyCandidateId, scope, displayName: row.displayName || row.username,
+      problemId: problem.id, problemTitle: `${problem.label} · ${problem.title}`, timePoint: loadedTimePoint });
+  }, [examId, loadedTimePoint]);
   const view = initialView;
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -115,7 +124,7 @@ export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRec
         const current = clock.now();
         if (!Number.isFinite(current)) throw new Error('无法获取服务器时间');
         setNow(current);
-        setData(result);
+        setData({ ...result, timePoint: selected });
         setError('');
       } catch (err) {
         if (!signal.aborted) setError(err instanceof Error ? err.message : '考试详情加载失败');
@@ -206,10 +215,12 @@ export function ExamOverviewClient({ examId, initialCanManage, canViewProctorRec
     </section> : null}
 
     {view === 'leaderboard' && !browser && data.leaderboard ? <section className="exam-overview-card">
-      <LeaderboardTable key={examId} leaderboard={data.leaderboard} rule={exam.contestRule} isTeam={exam.contestType === 'TEAM'} title={exam.name} startAt={exam.startAt} endAt={exam.endAt} now={now} problems={boardProblems} onRefresh={() => void refreshBoard()} onTimeChange={timePoint => void refreshBoard(timePoint)} />
+      <LeaderboardTable key={examId} leaderboard={data.leaderboard} rule={exam.contestRule} isTeam={exam.contestType === 'TEAM'} title={exam.name} startAt={exam.startAt} endAt={exam.endAt} now={now} problems={boardProblems} onRefresh={() => void refreshBoard()} onTimeChange={timePoint => void refreshBoard(timePoint)} onProblemSelect={canManage ? selectCell : undefined} />
+      {canManage && cellHistory?.examId === examId && <ExamLeaderboardCellSubmissions
+        key={JSON.stringify([cellHistory.candidateId, cellHistory.scope, cellHistory.problemId])} {...cellHistory} onClose={closeCellHistory} />}
     </section> : null}
 
-    {view === 'submissions' && !browser && canManage && <ExamSubmissionsPanel key={examId} examId={examId} total={exam.submissionCount} />}
+    {view === 'submissions' && !browser && canManage && <ExamSubmissionsPanel key={examId} examId={examId} total={exam.submissionCount} problems={exam.problems} />}
   </>;
 
   const base = '/dashboard/exams/' + encodeURIComponent(examId);
